@@ -23,7 +23,7 @@ measures it. The code is `src/dnn_benchmarking/execution/timing.py`
 The default mode is `staged`. Each timed iteration does these steps on the
 execution stream:
 
-1. Arm a stall gate (`hipStreamWaitValue32`). The stream stops at the gate.
+1. Arm a stall gate. The stream stops at the gate.
 2. Record the start event.
 3. Read the host clock, call `enqueue()` (one launch of the graph), read the
    host clock again.
@@ -37,25 +37,31 @@ host enqueues all work before the gate opens. Thus the span has no host
 launch gaps between the kernels of a multi-kernel graph. It is the device
 time of one launch, with the kernels back to back.
 
-The `staged` mode needs the HIP timer (`hipdnn_frontend` with the
-`HipStallGate` binding, including its watchdog state `timed_out`) and a
-device with stream wait-value support. When this is not available, the tool
-uses `events` mode and records the reason in `timing.fallback_reason`:
+On ROCm, staging requires the HIP timer, the `HipStallGate` binding with
+watchdog state, and device support for `hipStreamWaitValue32`. On NVIDIA,
+staging uses PyTorch CUDA events and a one-thread CUDA gate kernel before
+the start event. The NVIDIA gate polls mapped pinned host memory and exits
+on release or after 250 ms of device time. It does not depend on a Python
+watchdog thread or on stream memory operation support. It requires compute
+capability 7.0 or later, host memory mapping, and `cuda-bindings`.
+
+When staging is not available, the tool uses `events` mode and records the
+reason in `timing.fallback_reason`:
 
 | Reason | Cause |
 |---|---|
-| `staged timing requires the hip timer` | PyTorch runtime on CUDA, or on ROCm without `hipdnn_frontend`. |
+| `staged timing requires the hip timer` | No usable HIP timer and no NVIDIA CUDA stream. |
+| `CUDA stall gate unavailable: ...` | CUDA bindings, capability, module loading or signal allocation are unavailable. |
 | `hipdnn_frontend is missing staging bindings: ...` | An old `hipdnn_frontend` (for example, one without `HipStallGate.timed_out`). |
 | `device does not support hipStreamWaitValue32` | The device or driver has no stream wait-value support. |
 | `host sync in enqueue: ...` | The PyTorch graph reads a device value on the host. A stalled stream would then never complete. |
 | `stall gate failed in this graph; every row remeasured unstalled` | See below. |
 | `another row in this graph fell back to events; every row remeasured in events mode` | One row on the graph fell back to `events` mode, so every row on that graph was remeasured in `events` mode. |
 
-The stall gate has a watchdog. If the gate cannot arm, cannot be created, or
-the watchdog releases it before the host finished the enqueue, that sample
-includes host gaps and is invalid. The tool then discards every row of the
-graph and measures the whole graph again in `events` mode. A warning on
-stderr gives the cause.
+The stall gate has a watchdog. If the gate cannot arm or the watchdog
+expires, the tool discards the sample and measures every row of the graph
+again in `events` mode. A warning on stderr gives the cause. The same rerun
+applies to HIP if gate creation fails.
 
 The same graph-wide rerun applies when a per-row fallback (for example,
 `host sync in enqueue: ...` on a PyTorch reference row or a PyTorch/rocKE
@@ -66,8 +72,9 @@ rows share one timing mode. Rows that did not fail their own probe record
 
 These cases can still produce different modes:
 
-- With `--oracle`, the tuned child can use a different mode than the OOTB
-  plan. The oracle verdict is then `mixed-timing` (see `docs/usage.md`).
+- On ROCm, the tuned child can use a different mode than the OOTB plan.
+  The oracle verdict is then `mixed-timing`. On CUDA, this triggers a
+  graph-wide `events` rerun, including the tuned search.
 - `--timing-block N` (N > 1) times every row of the run in `block` mode.
 
 Read `timing.mode` and `timing.launch_mode` of each row before you compare

@@ -10,7 +10,7 @@ loads JSON-serialized hipDNN graphs, runs them through hipDNN engine plugins,
 measures each engine, and optionally compares the outputs with a PyTorch
 reference.
 
-`--runtime pytorch` runs the same graphs through PyTorch on ROCm or CUDA. Both
+`--runtime pytorch` runs the same graphs through PyTorch on ROCm or CUDA. The
 runtimes share the suite path, the timed loop (`execution/timing.measure`)
 and the result schema. A CUDA host without hipDNN can thus produce a result
 file that `dnn-benchmark compare` can compare with a ROCm result. The package
@@ -33,7 +33,7 @@ engines, or why none applies. `suite_runner.run_graph` composes any planners:
 one input set and one reference per graph, then the rows of each runtime. To
 add a runtime, add a `RuntimeName` member, its options in
 `benchmark_config.RUNTIME_OPTIONS`, a planner, and a starter in
-`runtimes._STARTERS`.
+`runtimes.start_runtime`.
 
 User documentation:
 
@@ -51,7 +51,7 @@ option, a result key, the timing method or an exit code.
 
 ```bash
 python3 setup_env.py --workspace .workspace     # ROCm host: venv, ROCm torch, hipDNN, plugins
-python3 setup_env.py --torch-mode cuda          # CUDA host: PyTorch runtime only
+python3 setup_env.py --torch-mode cuda          # CUDA host: PyTorch and cuDNN runtimes
 pip install -e ".[test]"                         # package only, into an existing env
 source .workspace/.venv/bin/activate             # sets ROCM_PATH and LD_LIBRARY_PATH
 ```
@@ -180,9 +180,9 @@ Rules that keep the design intact:
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
   OOTB build.
-- Run every tuned run in a child process: hipDNN in
-  `cli/hipdnn_tuned_child.py`, PyTorch in `cli/pytorch_tuned_child.py`
-  (`execution/oracle.py` starts both). MIOpen reads `MIOPEN_USER_DB_PATH`
+- Run every tuned run in a child process: hipDNN in `cli/hipdnn_tuned_child.py`,
+  PyTorch in `cli/pytorch_tuned_child.py`, and cuDNN in `cli/cudnn_tuned_child.py`.
+  `execution/oracle.py` starts them. MIOpen reads `MIOPEN_USER_DB_PATH`
   once per process, and PyTorch's conv algorithm cache is process-wide.
   Each tuned run gets its own child: two MIOpen tuning searches in one
   process can deadlock (seen on MI210), and `--oracle-timeout` then costs

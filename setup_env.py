@@ -1046,9 +1046,8 @@ def build_parser() -> argparse.ArgumentParser:
             "(or --rocm-version latest / VERSION), use ROCm libraries/toolchain "
             "from the torch wheel's bundled ROCm SDK packages, and build local "
             "hipDNN/provider artifacts when absent.\n"
-            "  cuda: install CUDA torch from PyPI (or --torch-index-url) for the "
-            "PyTorch execution backend only. hipDNN bindings, engine plugins, "
-            "and ROCm setup are skipped.\n"
+            "  cuda: install CUDA torch from PyPI (or --torch-index-url) and "
+            "cuDNN Frontend. Skip hipDNN bindings, plugins, and ROCm setup.\n"
             "  cpu:  install CPU-only torch and build bindings against installed "
             "ROCm/hipDNN.\n"
             "  existing: reuse torch already present in the venv. ROCm torch uses "
@@ -1139,6 +1138,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--no-cudnn-frontend",
+        action="store_true",
+        help="Skip cuDNN Frontend installation in a CUDA environment.",
+    )
+    parser.add_argument(
         "--clean",
         action="store_true",
         help=(
@@ -1206,6 +1210,7 @@ class Setup:
         self.torch_mode = args.torch_mode
         self.reuse_artifacts = args.reuse_artifacts
         self.with_aiter = args.aiter
+        self.with_cudnn_frontend = not args.no_cudnn_frontend
         self.auto_yes = args.yes
         self.clean = args.clean
         self.rocm_prefix = args.rocm_prefix
@@ -2692,6 +2697,18 @@ class Setup:
             sys.stderr.write(result.stderr)
             fail("dnn-benchmark CLI failed to run.")
 
+    def install_cudnn_frontend(self) -> None:
+        self.pip("install", "nvidia-cudnn-frontend==1.33.0", "cuda-bindings>=12.8,<14")
+        result = self.probe(
+            "import cudnn; from cuda.bindings import driver; print(cudnn.__version__)"
+        )
+        if result.returncode:
+            fail(
+                "Could not import cuDNN Frontend or CUDA bindings.",
+                result.stderr.strip(),
+            )
+        print(f"cuDNN Frontend {result.stdout.strip()}")
+
     # -- top-level flow -----------------------------------------------------
 
     def unify_wheel_rocprofiler_libs(self) -> None:
@@ -2815,8 +2832,7 @@ class Setup:
                         or "Remove torch from this venv before reusing it.",
                     )
         self.workspace.mkdir(parents=True, exist_ok=True)
-        # CUDA torch supports only the PyTorch execution backend: no hipDNN
-        # Python bindings, engine plugins, amdsmi, or ROCm prefix.
+        # CUDA torch needs no hipDNN bindings, engine plugins or ROCm prefix.
         cuda = self.torch_mode == "cuda" or (
             self.torch_mode == "existing" and self.installed_torch_mode == "cuda"
         )
@@ -2838,6 +2854,8 @@ class Setup:
                 "CUDA torch: skipping hipDNN/provider builds, hipDNN Python "
                 "bindings, and ROCm environment setup."
             )
+            if self.with_cudnn_frontend:
+                stages.append(("cuDNN Frontend", self.install_cudnn_frontend))
         else:
             if self.do_build:
                 stages += [
@@ -2882,6 +2900,10 @@ class Setup:
         if cuda:
             print("Run PyTorch-backend benchmarks with:")
             print("  python -m dnn_benchmarking --graph <graph.json> --runtime pytorch")
+            if self.with_cudnn_frontend:
+                print(
+                    "  python -m dnn_benchmarking --graph <graph.json> --runtime cudnn --validate pytorch --oracle"
+                )
             return
 
         print("Run benchmarks with:")

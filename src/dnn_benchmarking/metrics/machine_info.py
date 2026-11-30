@@ -201,6 +201,15 @@ def collect_environment_info() -> Dict[str, Any]:
         "amdsmi_available": amdsmi_available,
     }
     info.update(_torch_info())
+    cudnn = sys.modules.get("cudnn")
+    if cudnn is not None and info.get("cuda_version"):
+        info["cudnn_frontend_version"] = getattr(cudnn, "__version__", None)
+        try:
+            info["cudnn_frontend_backend_version"] = _format_cudnn_version(
+                cudnn.backend_version()
+            )
+        except Exception as e:
+            warn_once("machine_info", f"cuDNN Frontend version probe failed: {e}")
     for key, value in GpuSmiProbe().static_info().items():
         # amdsmi wins where it reports; torch fills e.g. CU count, which
         # some amdsmi builds omit from asic_info.

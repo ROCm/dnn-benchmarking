@@ -1,0 +1,136 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier: MIT
+
+import json
+import time
+
+import pytest
+
+from dnn_benchmarking.cli.main import main
+from dnn_benchmarking.execution.cuda_stall_gate import CudaStallGate
+from tests.conftest import skip_if_no_cuda_torch
+from tests.integration.conftest import GRAPHS_DIR
+
+pytestmark = [pytest.mark.gpu, pytest.mark.cuda]
+
+
+def test_cuda_gate_blocks_work_and_device_watchdog_releases_it():
+    skip_if_no_cuda_torch()
+    import torch
+
+    stream = torch.cuda.Stream()
+    values = torch.zeros(4, device="cuda")
+    torch.cuda.synchronize()
+    gate = CudaStallGate(stream)
+    try:
+        with torch.cuda.stream(stream):
+            gate.arm()
+            values.fill_(2)
+            done = stream.record_event()
+            time.sleep(0.01)
+            assert not done.query()
+            gate.release()
+            done.synchronize()
+            assert not gate.complete()
+            assert values.sum().item() == 8
+
+            gate.arm()
+            values.fill_(3)
+            # The GPU must release itself even while the host waits for work
+            # queued behind the gate. The watchdog marks this sample invalid.
+            start = time.monotonic()
+            stream.synchronize()
+            assert time.monotonic() - start < 2.0
+            assert gate.complete()
+            assert values.sum().item() == 12
+    finally:
+        gate.close()
+
+
+def test_cuda_staging_excludes_host_gap():
+    skip_if_no_cuda_torch()
+    import torch
+
+    from dnn_benchmarking.config import TimingPolicy
+    from dnn_benchmarking.execution.timing import measure
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        values = torch.zeros(4, device="cuda")
+
+        def enqueue():
+            values.fill_(1)
+            time.sleep(0.025)
+            values.add_(1)
+
+        def run(stall_gate):
+            return measure(
+                enqueue,
+                stream=stream.cuda_stream,
+                torch_stream=stream,
+                timer="torch",
+                policy=TimingPolicy(warmup_iters=2, iters=3, stall_gate=stall_gate),
+            )
+
+        staged, events = run(True), run(False)
+    assert staged.mode == "staged", staged.fallback_reason
+    assert events.mode == "events"
+    assert min(staged.host_ms) >= 20
+    assert max(staged.kernel_ms) < min(events.kernel_ms) / 2
+    assert values.sum().item() == 8
+
+
+@pytest.mark.parametrize(
+    "sample", ["sample_matmul_batched.json", "sample_conv_fwd.json"]
+)
+def test_cuda_cli_collects_both_plans_and_validates_outputs(tmp_path, sample):
+    skip_if_no_cuda_torch()
+    pytest.importorskip("cudnn")
+    result = tmp_path / "result.json"
+    code = main(
+        [
+            "--graph",
+            str(GRAPHS_DIR / sample),
+            "--runtime",
+            "cudnn",
+            "--validate",
+            "pytorch",
+            "--oracle",
+            "--warmup",
+            "2",
+            "--iters",
+            "5",
+            "--output",
+            str(result),
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
+        ]
+    )
+    assert code == 0
+    (graph,) = json.loads(result.read_text())["graphs"]
+    ref, cudnn = graph["results"]
+    assert (ref["runtime"], ref["role"], cudnn["runtime"], cudnn["role"]) == (
+        "pytorch",
+        "reference",
+        "cudnn",
+        "engine",
+    )
+    assert cudnn["verdict"] == "passed"
+    assert cudnn["oracle"] is not None, cudnn["oracle_error"]
+    assert cudnn["oracle"]["correctness"]["match"] is True
+    assert cudnn["ootb"]["selection"]["source"] == "heuristic"
+    assert cudnn["oracle"]["selection"]["source"] == "search"
+    assert cudnn["oracle"]["selection"]["candidates_timed"] >= 1
+    assert ref["oracle"] is not None, ref["oracle_error"]
+    modes = {
+        row[mode]["timing"]["mode"]
+        for row in (ref, cudnn)
+        for mode in ("ootb", "oracle")
+    }
+    assert modes == {"staged"} or modes == {"events"}
+    if modes == {"events"}:
+        assert all(
+            row[mode]["timing"]["fallback_reason"]
+            for row in (ref, cudnn)
+            for mode in ("ootb", "oracle")
+        )

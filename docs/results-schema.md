@@ -106,6 +106,8 @@ The CLI collects these values one time, at suite start.
 | `rocm_version` | string | The `hip` value of the installed `torch/version.py`. The tool reads the file without an import of PyTorch. `null` without a ROCm PyTorch. |
 | `cuda_version` | string | The `cuda` value of `torch/version.py` for a CUDA PyTorch. `null` for a ROCm PyTorch. |
 | `cudnn_version` | string | cuDNN version. Set only for a CUDA PyTorch that the process has already imported. |
+| `cudnn_frontend_version` | string or null | cuDNN Frontend version when the runtime is loaded. |
+| `cudnn_frontend_backend_version` | string or null | Backend version reported by cuDNN Frontend. |
 | `hipdnn_version` | string | `hipdnn_frontend.__version__`. |
 | `rocm_build_version` | string | The ROCm wheel version that `setup_env.py` installed in `--torch-mode rocm`, for example `10.3.0a20261123`. The tool reads it from `dnn-bench-rocm-build.json` in the venv of the running Python (`sys.prefix`). `null` when the venv has no such record: ROCm came from somewhere else, or setup did not install ROCm PyTorch. See [setup.md](setup.md#rocm-nightly-selection). |
 | `rocm_build_date` | string | `YYYYMMDD` build date of that ROCm build, from `rocm-pin.json` or its Quartz `status.json`. `null` without a record, or when Quartz has no `status.json` for the version. |
@@ -177,10 +179,10 @@ NaN or infinity has no `graph_id`, and its `status` is `error`.
 |3|`graph_id` is the 64-character geometry hash. A rename or a `metadata` change keeps it. Also adds `run.config` (`rotate_buffers`, `input_recipe`, `input_recipe_version`), `graph.input_fingerprint`, `metrics.flops_formula_version`, `timing` (`launch_mode`, `requested_warmup_iters`, `flush_method`, `flush_bytes`, `rotated_buffers`, `timed_work_notes`), and in-run `metrics.clocks_after` telemetry (`in_run_samples`, `throttle_any`, `power_max_w`, `sclk_min_mhz`, `sclk_max_mhz`).|
 |2|`graph_id` is the first 12 hex characters of the SHA-256 of the whole canonical graph JSON, `name` and `metadata` included.|
 
-All other keys are the same in versions 2 and 3. One exception: files
-written before `run.config.pytorch_dispatch` and the plan key `dispatch` were
-added do not have them. Read them as `null`. `dnn-benchmark compare` joins a
-version 2 file and a version 3 file on `graph_name`. It treats a missing
+Older files can omit keys added after their release, including `dispatch`,
+`selection` and the cuDNN Frontend version fields. Read absent optional keys
+as `null`. `dnn-benchmark compare` joins a version 2 file and a version 3
+file on `graph_name`. It treats a missing
 `input_recipe` in older files as `"legacy"`. It does not pair a `graph_name`
 that occurs more than once in either file, and reports that name as ambiguous.
 See [usage.md](usage.md#compare).
@@ -189,7 +191,7 @@ See [usage.md](usage.md#compare).
 
 | Key | Type | Meaning |
 |---|---|---|
-| `runtime` | string | Runtime that produced the row: `hipdnn`, `pytorch`, `rocke` or `aiter`. A `rocke` row has `engine.id` and `engine.name` `rocke:<hipDNN variant>` or `rocke:auto:<kernel>`, and `engine.version` the `rocke` package version. An `aiter` row has `engine.id` and `engine.name` `aiter:<backend>` (`aiter:auto`, `aiter:ck`, ...), and `engine.version` the `amd-aiter` package version. |
+| `runtime` | string | `hipdnn`, `pytorch`, `cudnn`, `rocke` or `aiter`. rocKE rows use `rocke:<variant>` or `rocke:auto:<kernel>`. AITER rows use `aiter:<backend>`, for example `aiter:auto`. |
 | `role` | string | `engine` for a benchmarked engine. `reference` for the timed reference row that `--validate pytorch` adds. |
 | `engine` | object | See [engine](#engine). |
 | `status` | string | `success`, `error` or `skipped`. |
@@ -208,9 +210,9 @@ See [usage.md](usage.md#compare).
 
 | Key | Type | Meaning |
 |---|---|---|
-| `id` | string or null | hipDNN rows: engine ID as `0x` plus 16 upper-case hex digits. rocKE and AITER rows: the row name, which is stable across runs. `null` for PyTorch rows. |
-| `name` | string or null | Engine name, for example `MIOPEN_ENGINE`. `pytorch` on PyTorch rows. |
-| `version` | string | Plugin version, or `"unavailable"`. On PyTorch rows, the torch version. |
+| `id` | string or null | hipDNN engine ID as `0x` plus 16 upper-case hex digits. For rocKE, AITER and cuDNN, the stable row name. `null` for PyTorch. |
+| `name` | string or null | Engine name, for example `MIOPEN_ENGINE`. `pytorch` or `cudnn` for those runtimes. |
+| `version` | string | Plugin or runtime package version, or `"unavailable"`. For cuDNN, the Frontend version. |
 
 hipDNN engine IDs are signed 64-bit integers. JSON readers that use
 floating-point numbers lose precision above 2^53. For this reason the file
@@ -224,15 +226,23 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 
 | Key | Type | Meaning |
 |---|---|---|
-| `build_ms` | float or null | CPU time of the runtime's prepare/build phase: for hipDNN, `create_execution_plan_ext`, `check_support` and `build_plans` after priming; for rocKE variants, code-object load; for rocKE auto and AITER, initial prepare launch; `null` for PyTorch. Because phases differ across runtimes, do not compare `build_ms` across runtimes as one phase. |
+| `build_ms` | float or null | CPU build time. For cuDNN this includes validation, heuristic query and plan build, but not workspace allocation or execution. For hipDNN it covers the timed build after priming. For rocKE and AITER see [methodology.md](methodology.md). `null` for PyTorch. Build phases differ by runtime. |
 | `timing` | object or null | How the samples were measured (`null` only on an untimed plan object). See [timing](#timing). |
 | `kernel` | object or null | Device event span per launch (milliseconds). See [stats](#stats). |
 | `host` | object or null | Host submit time per launch (Python callback wall time around enqueue, milliseconds). See [stats](#stats). |
-| `workspace_bytes` | int or null | Workspace that hipDNN reserved for the plan. `null` for PyTorch. |
+| `workspace_bytes` | int or null | Workspace required by the selected hipDNN or cuDNN plan when metrics are enabled. |
 | `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
 | `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
-| `dispatch` | object or null | PyTorch rows with `--pytorch-dispatch`: the SDPA backend and the GPU kernels that the plan ran. See [dispatch](#dispatch). `null` without `--pytorch-dispatch`, on hipDNN, rocKE and AITER rows, and when the capture failed (the row then has a warning). Files written before this key do not have it; read it as `null`. |
+| `dispatch` | object or null | PyTorch rows with `--pytorch-dispatch`: see [dispatch](#dispatch). Otherwise `null`. |
+| `selection` | object or null | cuDNN plan provenance. `null` on other runtimes. |
+
+For cuDNN, `selection` contains the source (`heuristic` or `search`),
+`plan_name`, zero-based `plan_index`, `plan_count`, `provider` (`backend`
+or `frontend`), `engine_id` and `knobs`. The tuned plan also records
+`candidates_timed`, `candidates_declined`, `search_ms` (total search wall
+time, including builds) and `search_timing_mode`. `first_call_ms` measures
+only the first call in the final benchmark, not the search.
 
 ### timing
 
@@ -367,7 +377,7 @@ the reason and `oracle` is `null`.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `tuning_available` | bool | hipDNN: `true` when the engine exposes the `global.benchmarking` knob. PyTorch: `true` when the graph has a convolution or matmul node. `false` means the tuned run re-measured the OOTB plan, so the ratio is noise. `true` does not prove that a search ran: a provider can answer from its own database. |
+| `tuning_available` | bool | hipDNN: the engine exposes `global.benchmarking`. PyTorch: the graph contains a convolution or matmul. cuDNN: more than one candidate completed search timing. |
 
 - hipDNN rows: the tuned plan is a second plan of the same engine, built with
   `global.benchmarking=1` right after the OOTB plan. Its first launch samples
@@ -375,6 +385,8 @@ the reason and `oracle` is `null`.
 - PyTorch rows: the tuned run comes from a child process (MIOpen exhaustive
   conv search and TunableOp). `build_ms` and `correctness` are `null`.
   `dispatch` is the record of the child process.
+- cuDNN rows: the lowest measured candidate median selects the winner. The
+  tool reports only that plan, remeasured with the run's timing policy.
 
 The file does not store a speedup. Use `ootb.kernel.median_ms /
 oracle.kernel.median_ms`. Do not report a speedup when either `correctness`

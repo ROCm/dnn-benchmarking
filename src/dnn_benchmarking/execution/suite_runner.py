@@ -53,6 +53,7 @@ from ..execution.timing import (
     MixedModeFallbackError,
     StallFallbackError,
     Timer,
+    is_cuda_torch,
     _detect_flush_bytes,
     measure,
     query_free_vram_bytes,
@@ -79,7 +80,7 @@ from ..reporting.suite_results import (
 from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRegistry
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
-from .oracle import run_hipdnn_tuned, run_pytorch_tuned
+from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
 from .pytorch_dispatch import DISPATCH_NOT_RECORDED
 from .rocke_sdpa import (
     Catalog,
@@ -1432,9 +1433,10 @@ def _run_graph(
         graph.results.extend(plan.rows(ctx))
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
         modes = {
-            r.ootb.timing.mode
+            plan.timing.mode
             for r in graph.results
-            if r.status == "success" and r.ootb.timing is not None
+            for plan in (r.ootb, r.oracle if is_cuda_torch() else None)
+            if r.status == "success" and plan is not None and plan.timing is not None
         }
         if "staged" in modes and "events" in modes:
             raise MixedModeFallbackError(
@@ -1595,6 +1597,44 @@ def pytorch_plan(
     )
 
 
+def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
+    """Emit one row containing the cuDNN heuristic and optional tuned plans."""
+
+    def plan(graph_path, graph_json, tensor_infos, config, reporter):
+        from .cudnn_executor import CudnnExecutor
+
+        def run(ctx):
+            def make_executor():
+                executor = CudnnExecutor(
+                    graph_json, config.timing_policy, frontend, handle
+                )
+                executor.build()
+                return executor
+
+            row = _run_executor_row(
+                ctx, "cudnn", "cudnn", frontend.__version__, make_executor
+            )
+            if row.status == "success" and config.oracle:
+                _release_torch_cache()
+                run_cudnn_tuned(
+                    row=row,
+                    graph_path=ctx.graph_path,
+                    config=config,
+                    validate=_tuned_validator(ctx),
+                    rotate_count=row.ootb.timing.rotated_buffers,
+                )
+            return row
+
+        return RuntimePlan(
+            "cudnn",
+            engine_ids=[0],
+            needs_inputs=True,
+            rows=lambda ctx: [_report_row(reporter, "cudnn", lambda: run(ctx))],
+        )
+
+    return plan
+
+
 @dataclass(frozen=True)
 class RockeSession:
     """Per-suite rocKE state: the shipped-kernel catalog and the device.
@@ -1741,6 +1781,10 @@ def _run_executor_row(
         if rot_warnings:
             row.warnings = (row.warnings or []) + rot_warnings
         executor = make_executor()
+        if runtime == "cudnn":
+            row.ootb.selection = executor.selection
+            if ctx.config.metrics.basic:
+                row.ootb.workspace_bytes = executor.workspace_size
         with ExitStack() as stack:
             bms = [
                 stack.enter_context(

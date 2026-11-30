@@ -63,10 +63,16 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("b", metavar="B.json")
     p.add_argument(
         "--by",
-        choices=("best", "ref", "engine"),
+        choices=("best", "default", "ref", "engine"),
         default="best",
-        help="best: fastest usable engine per graph; ref: reference rows; "
-        "engine: same engine in both files (default: best)",
+        help="best: fastest usable engine; default: first-ranked hipDNN vs cuDNN; "
+        "ref: PyTorch reference rows; engine: same engine in both files (default: best)",
+    )
+    p.add_argument(
+        "--mode",
+        choices=("ootb", "tuned"),
+        default="ootb",
+        help="which plan to compare (default: ootb)",
     )
     p.add_argument("--metric", choices=("kernel", "host"), default="kernel")
     p.add_argument(
@@ -164,6 +170,39 @@ def _pick(graph: Dict[str, Any], by: str, metric: str) -> Optional[Dict[str, Any
             else failed[0]
         )
     return None
+
+
+def _default(graph: dict, config: dict) -> Optional[dict]:
+    """Keep the heuristic first choice distinct from a measured best engine."""
+    use_hipdnn = config.get("engine_filter") is None and not config.get("autotune")
+    runtimes = ("hipdnn", "cudnn") if use_hipdnn else ("cudnn",)
+    return next(
+        (
+            row
+            for row in graph["results"]
+            if row["role"] == "engine" and row["runtime"] in runtimes
+        ),
+        None,
+    )
+
+
+def _tuned_rows(graph: Dict[str, Any]) -> Dict[str, Any]:
+    """Use only measured tuned data and the tuned output's own verdict."""
+    rows = []
+    for row in graph["results"]:
+        plan = row.get("oracle")
+        verdict = row["verdict"]
+        if plan is None:
+            verdict = "skipped" if verdict != "error" else verdict
+        elif verdict not in ("skipped", "error", "reference"):
+            match = (plan.get("correctness") or {}).get("match")
+            verdict = (
+                "passed"
+                if match is True
+                else "failed" if match is False else "unchecked"
+            )
+        rows.append({**row, "ootb": plan, "verdict": verdict})
+    return {**graph, "results": rows}
 
 
 def _keyed(rows: List[Dict[str, Any]]) -> Dict[Tuple[Any, ...], Dict[str, Any]]:
@@ -315,6 +354,7 @@ def compare(
     metric: str = "kernel",
     threshold: float = 5.0,
     allow_mismatch: bool = False,
+    mode: str = "ootb",
 ) -> Dict[str, Any]:
     """Compare two loaded v2 or v3 documents; returns the JSON-shaped report."""
     matched, only_a, only_b, ambiguous = _match_graphs(a, b, _join_key(a, b))
@@ -322,8 +362,15 @@ def compare(
     timer_mismatches = 0
     for ga, gb in matched:
         name = ga["graph_name"]
+        if mode == "tuned":
+            ga, gb = _tuned_rows(ga), _tuned_rows(gb)
         if by != "engine":
-            ra, rb = _pick(ga, by, metric), _pick(gb, by, metric)
+            if by == "default":
+                ra, rb = _default(ga, a["run"]["config"]), _default(
+                    gb, b["run"]["config"]
+                )
+            else:
+                ra, rb = _pick(ga, by, metric), _pick(gb, by, metric)
             kind = "ref" if by == "ref" else "engine"
             if ra is not None and rb is not None and metric == "kernel":
                 _, ta, _ = _timing_meta(ra)
@@ -369,6 +416,7 @@ def compare(
     return {
         "convention": CONVENTION,
         "by": by,
+        "mode": mode,
         "metric": metric,
         "threshold_pct": threshold,
         "pairs": [asdict(p) for p in pairs],
@@ -422,7 +470,7 @@ def _print_table(
     out, width = sys.stdout, _width()
     print(_clip(_describe("A", *a), width), file=out)
     print(_clip(_describe("B", *b), width), file=out)
-    heading = f"{CONVENTION}; metric={report['metric']} median; threshold {report['threshold_pct']:g}%"
+    heading = f"{CONVENTION}; {report['mode']} {report['metric']} median; threshold {report['threshold_pct']:g}%"
     for line in textwrap.wrap(heading, width):
         print(line, file=out)
     pairs = report["pairs"]
@@ -575,6 +623,7 @@ def main(argv: List[str]) -> int:
             metric=args.metric,
             threshold=args.threshold,
             allow_mismatch=args.allow_mismatch,
+            mode=args.mode,
         )
         if report["mixed_timing"]:
             print(

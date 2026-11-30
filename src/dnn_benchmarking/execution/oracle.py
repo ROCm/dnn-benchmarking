@@ -40,6 +40,7 @@ from .pytorch_dispatch import DISPATCH_NOT_RECORDED
 from .timing import (
     STALL_RERUN_REASON,
     Measurement,
+    MixedModeFallbackError,
     StallFallbackError,
     release_flush_buffers,
 )
@@ -294,6 +295,81 @@ def _run_hipdnn_tuned_child(
             f"tuned hipDNN child exited {proc.returncode}: {_child_failure(proc)}"
         )
     return json.loads(result_path.read_text())
+
+
+def run_cudnn_tuned(
+    *,
+    row: ProviderEngineResult,
+    graph_path: Path,
+    config: SuiteConfig,
+    validate: Optional[Callable[[Any], CorrectnessResult]],
+    rotate_count: int,
+) -> None:
+    """Attach one independently measured cuDNN tuning winner."""
+    with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
+        out_dir = Path(state)
+        timeout_s = config.oracle_timeout_s or None
+        try:
+            release_flush_buffers()
+            argv = [
+                sys.executable,
+                "-m",
+                "dnn_benchmarking.cli.cudnn_tuned_child",
+                "--graph",
+                str(graph_path),
+                "--seed",
+                str(config.seed),
+                "--input-recipe",
+                config.input_recipe,
+                "--timing-policy",
+                json.dumps(asdict(config.timing_policy)),
+                "--out-dir",
+                str(out_dir),
+                "--rotate-count",
+                str(rotate_count),
+            ]
+            if validate is not None:
+                argv.append("--save-outputs")
+            try:
+                proc = run_capped(argv, timeout_s)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(
+                    f"tuned cuDNN child timed out after {timeout_s} s (--oracle-timeout)"
+                ) from None
+            failure_path = out_dir / FAILURE_FILE
+            if failure_path.is_file():
+                failure = json.loads(failure_path.read_text())
+                if failure["kind"] == "mixed":
+                    raise MixedModeFallbackError(failure["message"])
+                if failure["kind"] == "stall":
+                    raise StallFallbackError(failure["message"])
+                raise RuntimeError(failure["message"])
+            result_path = out_dir / RESULT_FILE
+            if proc.returncode or not result_path.is_file():
+                raise RuntimeError(
+                    f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
+                )
+            result = json.loads(result_path.read_text())
+            m = Measurement(**result["measurement"])
+            oracle = OracleResult(
+                tuning_available=result["tuning_available"],
+                cpu_build_time_ms=result["build_ms"],
+                timing=TimingInfo.from_measurement(m),
+                gpu_kernel_stats=BenchmarkStats.from_timings(m.kernel_ms),
+                host_stats=BenchmarkStats.from_timings(m.host_ms),
+                workspace_bytes=(
+                    result["workspace_bytes"] if config.metrics.basic else None
+                ),
+                selection=result["selection"],
+            )
+            _set_throughputs(oracle, row)
+            if validate is not None:
+                oracle.correctness = validate(_SavedOutputs(out_dir))
+            row.oracle = oracle
+        except StallFallbackError:
+            raise
+        except Exception as e:
+            _record_error(row, f"cuDNN on {graph_path.stem}", e)
 
 
 def _pytorch_tuned_argv(

@@ -474,3 +474,40 @@ def test_table_fits_terminal_width(tmp_path, capsys, monkeypatch, columns):
     assert max(len(line) for line in out.splitlines()) <= columns
     # Same units as the run table.
     assert "123.456 ms" in out and "1.00 µs" in out
+
+
+def test_compare_ranked_tuned_and_reference_are_independent(tmp_path, capsys):
+    from dnn_benchmarking.reporting.suite_results import OracleResult
+
+    first, faster, amd_ref = (
+        _row("first", 8),
+        _row("best", 3),
+        _row("pytorch", 5, role="reference"),
+    )
+    nv, nv_ref = _row("cudnn", 4), _row("pytorch", 2, role="reference")
+    nv.runtime = "cudnn"
+    amd_ref.runtime = nv_ref.runtime = "pytorch"
+    for row, median in ((first, 6), (nv, 2), (amd_ref, 4), (nv_ref, 1)):
+        row.oracle = OracleResult(
+            tuning_available=True,
+            gpu_kernel_stats=_stats(median),
+            correctness=row.ootb.correctness,
+        )
+    a = _write(tmp_path, "a.json", [("g", "id", [first, faster, amd_ref])])
+    b = _write(tmp_path, "b.json", [("g", "id", [nv, nv_ref])])
+    for flags, winner, speedup in (
+        (["--by", "default"], "first", 2),
+        (["--by", "best"], "best", 0.75),
+        (["--by", "default", "--mode", "tuned"], "first", 3),
+        (["--by", "ref", "--mode", "tuned"], "pytorch", 4),
+    ):
+        _, report = _json(capsys, [a, b, *flags])
+        (pair,) = report["pairs"]
+        assert (pair["engine_a"], pair["speedup"]) == (winner, speedup)
+
+    filtered = _write(
+        tmp_path, "filtered.json", [("g", "id", [faster])], engine_filter=["0x1"]
+    )
+    code, report = _json(capsys, [filtered, b, "--by", "default", "--strict-coverage"])
+    assert code == 1
+    assert report["pairs"][0]["engine_a"] is None

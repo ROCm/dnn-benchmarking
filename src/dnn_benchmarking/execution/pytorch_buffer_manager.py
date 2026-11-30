@@ -124,15 +124,18 @@ class PyTorchCudaBufferManager:
             for index in iter_blocks(tuple(source.shape)):
                 tensor[index].copy_(source[index])
 
-    def zero_outputs(self) -> None:
-        """Zero output tensor buffers."""
+    def zero_outputs(self, nan_uids=()) -> None:
+        """Reset outputs; poison requested debug outputs to catch missing writes."""
         for tensor_info in self._tensor_infos:
             if not tensor_info.is_output:
                 continue
 
             tensor = self._tensors.get(tensor_info.uid)
             if tensor is not None:
-                tensor.zero_()
+                if tensor_info.uid in nan_uids:
+                    tensor.fill_(float("nan"))
+                else:
+                    tensor.zero_()
 
     def get_tensors(self) -> Dict[int, torch.Tensor]:
         """Get mapping of tensor UIDs to CUDA tensors.

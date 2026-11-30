@@ -56,9 +56,11 @@ stages are:
 
 Then setup prints the `Profiling sources:` block. See
 [troubleshooting.md](troubleshooting.md#what-each-profiling-source-needs).
-With `--torch-mode cuda`, or `--torch-mode existing` on a venv that holds
-CUDA PyTorch, only stages 1, 2, 3 and `Verify installation` run, and there is
-no `Profiling sources:` block.
+With CUDA PyTorch, setup runs stages 1–3, installs cuDNN Frontend and the
+CUDA driver bindings, and verifies the installation. This also applies to
+`--torch-mode existing` with CUDA PyTorch. Use `--no-cudnn-frontend` to skip
+the frontend and driver binding installation. Setup does not print a
+`Profiling sources:` block on this path.
 
 The setup prints the prefix as `Using hipDNN/ROCm prefix: ...`.
 
@@ -116,13 +118,18 @@ dnn-benchmarking finds the engine plugins in
 | Mode | PyTorch | hipDNN and providers | Use |
 |---|---|---|---|
 | `rocm` (default) | ROCm nightly pinned in `rocm-pin.json` (or `--rocm-version latest` via Quartz) | Built against the ROCm SDK from the PyTorch wheels | Benchmarks on AMD GPUs. |
-| `cuda` | CUDA PyTorch from PyPI, or `--torch-index-url` | Not built. No bindings, no amdsmi, no `ROCM_PATH` | `--runtime pytorch` on NVIDIA GPUs. |
+| `cuda` | CUDA PyTorch from PyPI, or `--torch-index-url` | Not built. No bindings, no amdsmi, no `ROCM_PATH` | `--runtime pytorch` and `--runtime cudnn` on NVIDIA GPUs. |
 | `cpu` | CPU-only PyTorch | Built from source, or reused from the installed prefix with a prepared CPU venv and `--reuse-artifacts`. | CI and `--validate pytorch` with a system ROCm. |
 | `existing` | Keep the PyTorch in the venv | ROCm PyTorch: its SDK libraries. CUDA PyTorch: the `cuda` path. CPU PyTorch: the installed ROCm. | Reuse a venv. |
 | `none` | Not installed | Same prefix as `cpu`; reuse requires a prepared venv without torch. | hipDNN backend without PyTorch. |
 
 A CPU-only PyTorch never enables `--runtime pytorch`. It is only for
 `--validate pytorch`. `--runtime pytorch` needs a ROCm or CUDA build.
+
+`--runtime cudnn` requires `nvidia-cudnn-frontend==1.33.0` and a loadable
+cuDNN 9 backend. The frontend normally loads the backend shipped with
+CUDA PyTorch. The result records the frontend and its backend versions
+separately from PyTorch's cuDNN version.
 
 Every mode that provides PyTorch needs PyTorch 2.5 or later: the SDPA
 reference passes `enable_gqa` to `F.scaled_dot_product_attention`.
