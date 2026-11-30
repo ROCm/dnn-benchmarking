@@ -50,8 +50,8 @@ option, a result key, the timing method or an exit code.
 ## Setup
 
 ```bash
-python3 setup_env.py --workspace .workspace     # ROCm host: venv, ROCm torch, hipDNN, plugins
-python3 setup_env.py --torch-mode cuda          # CUDA host: PyTorch and cuDNN runtimes
+python3 setup_env.py --mode hip --workspace .workspace  # ROCm torch, hipDNN, plugins
+python3 setup_env.py --mode cuda                          # CUDA torch and cuDNN
 pip install -e ".[test]"                         # package only, into an existing env
 source .workspace/.venv/bin/activate             # sets ROCM_PATH and LD_LIBRARY_PATH
 ```

@@ -11,7 +11,7 @@ For security vulnerabilities, do not open a public issue. Follow [SECURITY.md](S
 ## Development workflow
 
 1. Fork the repository and create a branch from `main`.
-2. Set up a development environment with `python3 setup_env.py --workspace .workspace`.
+2. Set up a development environment with `python3 setup_env.py --workspace .workspace --mode hip` on ROCm or `--mode cuda` on NVIDIA.
 3. Make the change, add or update tests for observable behavior, and update documentation when behavior changes.
 4. Run the relevant tests. At minimum, run `pytest -m "not gpu"` for Python changes that do not require hardware.
 5. Open a pull request against `main`. Explain the change, its motivation, validation, and any related issue.

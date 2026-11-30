@@ -62,7 +62,7 @@ fi
 
 set -- \
     --workspace "${BENCHMARK_WORKSPACE}" \
-    --torch-mode rocm \
+    --mode hip \
     --gpu-arch "${DEVICE_TARGET}" \
     --no-editable \
     -y

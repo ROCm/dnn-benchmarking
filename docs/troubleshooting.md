@@ -3,7 +3,7 @@
 ## cuDNN Frontend on NVIDIA
 
 If `--runtime cudnn` fails at startup, use a CUDA build of PyTorch with a
-visible NVIDIA GPU and run `setup_env.py --torch-mode cuda`. Check that
+visible NVIDIA GPU and run `setup_env.py --mode cuda`. Check that
 `cudnn_frontend_backend_version` matches the intended library. A different
 `libcudnn` on `LD_LIBRARY_PATH` can override the backend bundled with PyTorch.
 

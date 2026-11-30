@@ -30,7 +30,7 @@ and, if you ask, compares the output with a PyTorch reference.
   (`hipdnn_frontend`) and the engine plugins. `setup_env.py` builds them.
 - PyTorch runtime: a ROCm or CUDA build of PyTorch. hipDNN is not necessary.
 - cuDNN runtime: an NVIDIA GPU, CUDA PyTorch, and cuDNN Frontend. Use
-  `setup_env.py --torch-mode cuda`. See [CUDA benchmarks](docs/usage.md#cudnn-runtime).
+  `setup_env.py --mode cuda`. See [CUDA benchmarks](docs/usage.md#cudnn-runtime).
 - rocKE runtime: a ROCm build of PyTorch and the rocKE Python packages
   (`setup_env.py` installs them on Linux). See
   [docs/usage.md](docs/usage.md#rocke-runtime).
@@ -52,7 +52,7 @@ before using `--validate pytorch` with that setup.
    for CUDA hosts, CPU-only PyTorch and Docker.
 
    ```bash
-   python3 setup_env.py --workspace .workspace
+   python3 setup_env.py --mode hip --workspace .workspace
    source .workspace/.venv/bin/activate
    ```
 
@@ -123,7 +123,7 @@ dnn-benchmark --config sample_configs/basic.toml.example -g graphs/sample_conv_f
 
 | Document | Content |
 |---|---|
-| [docs/setup.md](docs/setup.md) | `setup_env.py`: torch modes, CMake defines, rocm-libraries source, CUDA hosts, Docker. |
+| [docs/setup.md](docs/setup.md) | `setup_env.py`: installation modes, CMake defines, rocm-libraries source, CUDA hosts, Docker. |
 | [docs/usage.md](docs/usage.md) | All CLI options, engine selection, config files, console output, exit codes, `compare`, profiling. |
 | [docs/graph-store.md](docs/graph-store.md) | The graph store: object keys, the tag vocabulary, `--tag` queries, the upload procedure. |
 | [docs/methodology.md](docs/methodology.md) | What `kernel_med` measures, warmup, cache modes, stop rule, statistics, parity with rocKE and PyTorch, known limits. |
