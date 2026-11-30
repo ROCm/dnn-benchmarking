@@ -2700,7 +2700,8 @@ class Setup:
     def install_cudnn_frontend(self) -> None:
         self.pip("install", "nvidia-cudnn-frontend==1.33.0", "cuda-bindings>=12.8,<14")
         result = self.probe(
-            "import cudnn; from cuda.bindings import driver; print(cudnn.__version__)"
+            "import torch; import cudnn; from cuda.bindings import driver; "
+            "print(cudnn.__version__)"
         )
         if result.returncode:
             fail(

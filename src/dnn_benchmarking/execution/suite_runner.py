@@ -1622,6 +1622,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                     config=config,
                     validate=_tuned_validator(ctx),
                     rotate_count=row.ootb.timing.rotated_buffers,
+                    reference_outputs=ctx.reference_outputs,
                 )
             return row
 

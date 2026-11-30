@@ -20,13 +20,19 @@ def test_cuda_gate_blocks_work_and_device_watchdog_releases_it():
 
     stream = torch.cuda.Stream()
     values = torch.zeros(4, device="cuda")
+    # Prime the exact operations and event before starting the watchdog.
+    # CUDA can JIT its first fill or initialize an event on a cold process.
+    done = torch.cuda.Event()
+    with torch.cuda.stream(stream):
+        values.fill_(0)
+        done.record(stream)
     torch.cuda.synchronize()
     gate = CudaStallGate(stream)
     try:
         with torch.cuda.stream(stream):
             gate.arm()
             values.fill_(2)
-            done = stream.record_event()
+            done.record(stream)
             time.sleep(0.01)
             assert not done.query()
             gate.release()
@@ -45,6 +51,45 @@ def test_cuda_gate_blocks_work_and_device_watchdog_releases_it():
             assert values.sum().item() == 12
     finally:
         gate.close()
+
+
+def test_cuda_watchdog_remeasures_unstalled(capsys):
+    skip_if_no_cuda_torch()
+    import torch
+
+    from dnn_benchmarking.config import SuiteConfig
+    from dnn_benchmarking.execution.suite_runner import _with_stall_fallback
+    from dnn_benchmarking.execution.timing import STALL_RERUN_REASON, measure
+    from dnn_benchmarking.reporting.reporter import Reporter
+
+    stream = torch.cuda.Stream()
+    attempts = []
+    with torch.cuda.stream(stream):
+        values = torch.zeros(4, device="cuda")
+
+        def run(config):
+            attempts.append(config.timing_policy.stall_gate)
+
+            def enqueue():
+                values.add_(1)
+                if config.timing_policy.stall_gate:
+                    time.sleep(0.35)
+
+            return measure(
+                enqueue,
+                stream=stream.cuda_stream,
+                torch_stream=stream,
+                timer="torch",
+                policy=config.timing_policy,
+            )
+
+        m = _with_stall_fallback(
+            run, SuiteConfig(warmup_iters=2, benchmark_iters=1), Reporter()
+        )
+    assert attempts == [True, False]
+    assert m.mode == "events"
+    assert m.fallback_reason == STALL_RERUN_REASON
+    assert "watchdog invalidated" in capsys.readouterr().err
 
 
 def test_cuda_staging_excludes_host_gap():
@@ -81,7 +126,8 @@ def test_cuda_staging_excludes_host_gap():
 
 
 @pytest.mark.parametrize(
-    "sample", ["sample_matmul_batched.json", "sample_conv_fwd.json"]
+    "sample",
+    ["sample_matmul_batched.json", "sample_conv_fwd.json", "sample_mha_sdpa.json"],
 )
 def test_cuda_cli_collects_both_plans_and_validates_outputs(tmp_path, sample):
     skip_if_no_cuda_torch()
@@ -117,7 +163,7 @@ def test_cuda_cli_collects_both_plans_and_validates_outputs(tmp_path, sample):
     )
     assert cudnn["verdict"] == "passed"
     assert cudnn["oracle"] is not None, cudnn["oracle_error"]
-    assert cudnn["oracle"]["correctness"]["match"] is True
+    assert cudnn["oracle"]["correctness"]["match"] is True, cudnn["oracle"]
     assert cudnn["ootb"]["selection"]["source"] == "heuristic"
     assert cudnn["oracle"]["selection"]["source"] == "search"
     assert cudnn["oracle"]["selection"]["candidates_timed"] >= 1

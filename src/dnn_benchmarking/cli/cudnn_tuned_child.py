@@ -11,13 +11,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ..config.benchmark_config import TimingPolicy
+from ..config.benchmark_config import SuiteConfig, TimingPolicy, ValidationConfig
 from ..execution.buffer_manager import buffer_set_bytes, generate_input_data
+from ..execution.correctness import check_correctness
 from ..execution.cudnn_executor import CudnnExecutor, require_cuda_frontend
-from ..execution.oracle import FAILURE_FILE, RESULT_FILE, output_file
+from ..execution.oracle import FAILURE_FILE, RESULT_FILE, output_file, reference_file
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.timing import MixedModeFallbackError, StallFallbackError
 from ..graph.loader import GraphLoader
+from ..graph.varlen import resolve_varlen_layouts
+from ..validation import ReferenceOutput
 
 
 def _run(args):
@@ -28,6 +31,7 @@ def _run(args):
     loader.validate(graph)
     infos = loader.extract_tensor_info(graph)
     input_data = generate_input_data(infos, args.seed, graph, recipe=args.input_recipe)
+    infos = resolve_varlen_layouts(infos, graph, input_data)
     frontend = require_cuda_frontend()
     with ExitStack() as stack:
         handle = frontend.create_handle()
@@ -44,7 +48,28 @@ def _run(args):
         bm = buffers[0]
         ring = [buf.get_tensors() for buf in buffers]
         rotated_bytes = len(ring) * buffer_set_bytes(infos) if len(ring) > 1 else None
-        executor.tune(ring, rotated_bytes=rotated_bytes)
+        validate = None
+        if args.reference:
+            config = SuiteConfig(
+                validation=ValidationConfig(**args.reference["validation"])
+            )
+            refs = {
+                int(uid): ReferenceOutput(
+                    np.load(reference_file(args.out_dir, int(uid)), mmap_mode="r"),
+                    int(uid),
+                    precision=precision,
+                )
+                for uid, precision in args.reference["outputs"].items()
+            }
+
+            def validate():
+                bm.zero_outputs()
+                executor.execute_once()
+                return check_correctness(
+                    bm, infos, refs, config.validation.provider.value, config
+                ).passed
+
+        executor.tune(ring, rotated_bytes=rotated_bytes, validate=validate)
         m = executor.benchmark(tensors_ring=ring, rotated_bytes=rotated_bytes)
         if m.mode != executor.selection["search_timing_mode"]:
             raise MixedModeFallbackError(
@@ -77,6 +102,7 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--rotate-count", required=True, type=int)
     parser.add_argument("--save-outputs", action="store_true")
+    parser.add_argument("--reference", type=json.loads)
     args = parser.parse_args(argv)
     try:
         _run(args)

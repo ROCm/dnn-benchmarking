@@ -163,8 +163,8 @@ class CudnnExecutor:
             finally:
                 self._stream.synchronize()
 
-    def tune(self, tensors_ring, rotated_bytes=None):
-        """Time every buildable, runnable candidate; keep the fastest median.
+    def tune(self, tensors_ring, rotated_bytes=None, validate=None):
+        """Time runnable candidates and select the lowest valid median.
 
         The same timing path measures every candidate. When staging falls
         back for one candidate, rerun the graph, including the search, in
@@ -177,7 +177,7 @@ class CudnnExecutor:
             self._plan()
         build_ms = planning.elapsed_ms
         modes = set()
-        winner = None
+        candidates = []
         timed = declined = 0
         search_policy = replace(
             self._policy, warmup_iters=3, iters=5, min_time_ms=0, max_iters=5
@@ -228,23 +228,33 @@ class CudnnExecutor:
                         f"cuDNN plan {index} produced invalid search samples"
                     )
                 timed += 1
-                candidate = (latency, index, size)
-                if winner is None or candidate < winner:
-                    winner = candidate
-        if winner is None:
+                candidates.append((latency, index, size))
+        if not candidates:
             raise ExecutionError("no cuDNN candidate completed the tuning search")
-        _, index, size = winner
-        with Timer() as select:
-            graph.build_plan_at_index(index)
-        self.build_time_ms = build_ms + select.elapsed_ms
+        self._pack = packs[0]
+        rejected = 0
+        with Timer() as validation_timer:
+            for _, index, size in sorted(candidates):
+                with Timer() as select:
+                    graph.build_plan_at_index(index)
+                build_ms += select.elapsed_ms
+                self._workspace = self._allocate_workspace(size)
+                if validate is None or validate():
+                    break
+                self._workspace = None
+                rejected += 1
+            else:
+                raise ExecutionError(
+                    f"all {rejected} timed cuDNN candidates failed reference validation"
+                )
+        self.build_time_ms = build_ms
         self._select(
             index,
             size,
             "search",
             candidates_timed=timed,
             candidates_declined=declined,
-            search_ms=search.elapsed_ms,
+            candidates_invalid=rejected,
+            search_ms=search.elapsed_ms + validation_timer.elapsed_ms,
             search_timing_mode=m.mode,
         )
-        self._pack = packs[0]
-        self._workspace = self._allocate_workspace(size)

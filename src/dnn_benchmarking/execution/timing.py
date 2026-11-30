@@ -759,6 +759,11 @@ def measure(
         reason = policy.stall_fallback_reason or STALL_RERUN_REASON
     if reason is None:
         if cuda:
+            # torch.cuda.Event allocates its CUDA event on first record.
+            # Keep that one-time latency out of the armed region.
+            events.start()
+            events.stop()
+            events.elapsed_ms()
             try:
                 staged = _CudaRegionTimer(events, torch_stream)
             except (ImportError, RuntimeError, OSError) as e:

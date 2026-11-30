@@ -23,9 +23,16 @@ _UNSUPPORTED = {
 }
 
 
+@pytest.fixture
+def frontend():
+    # Windows PyTorch loads its bundled cuDNN DLL before Frontend imports it.
+    pytest.importorskip("torch")
+    return pytest.importorskip("cudnn")
+
+
 @pytest.mark.parametrize("path", sorted(GRAPHS.glob("*.json")), ids=lambda p: p.stem)
-def test_frontend_ir_preserves_serialized_tensor_layout(path):
-    fe = pytest.importorskip("cudnn")
+def test_frontend_ir_preserves_serialized_tensor_layout(path, frontend):
+    fe = frontend
     graph = json.loads(path.read_text())
     graph["metadata"] = {"source": "sample"}
     if path.name in _UNSUPPORTED:
@@ -47,8 +54,8 @@ def test_frontend_ir_preserves_serialized_tensor_layout(path):
         assert t.is_pass_by_value == ("value" in spec)
 
 
-def test_frontend_fusion_reuses_the_produced_tensor():
-    fe = pytest.importorskip("cudnn")
+def test_frontend_fusion_reuses_the_produced_tensor(frontend):
+    fe = frontend
     graph = json.loads((GRAPHS / "sample_add.json").read_text())
     intermediate = graph["tensors"][-1]
     graph["tensors"].append({**intermediate, "uid": 4, "name": "y"})
@@ -167,6 +174,25 @@ def test_tuning_selects_median_not_rank_or_fastest_outlier(executor, monkeypatch
     assert (executor.graph._plan_index, executor.workspace_size) == (2, 32)
     assert work[:5] == [(name, 16) for name in "ababa"]
     assert work[5:10] == [(name, 32) for name in "ababa"]
+
+
+def test_tuning_rejects_faster_candidate_that_fails_reference(executor, monkeypatch):
+    def measure(*args, **kwargs):
+        latency = {1: 4, 2: 1, 3: 6}[executor.graph._plan_index]
+        return SimpleNamespace(mode="staged", kernel_ms=[latency] * 5)
+
+    checked = []
+
+    def validate():
+        checked.append(executor.graph._plan_index)
+        return executor.graph._plan_index != 2
+
+    monkeypatch.setattr(executor, "_run_measure", measure)
+    executor.tune([{1: object()}], validate=validate)
+    assert checked == [2, 1]
+    assert executor.selection["plan_index"] == 1
+    assert executor.selection["candidates_invalid"] == 1
+    assert executor._workspace == 16
 
 
 def test_tuning_rejects_mixed_spans(executor, monkeypatch):

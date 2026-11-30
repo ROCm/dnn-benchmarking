@@ -240,9 +240,10 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 For cuDNN, `selection` contains the source (`heuristic` or `search`),
 `plan_name`, zero-based `plan_index`, `plan_count`, `provider` (`backend`
 or `frontend`), `engine_id` and `knobs`. The tuned plan also records
-`candidates_timed`, `candidates_declined`, `search_ms` (total search wall
-time, including builds) and `search_timing_mode`. `first_call_ms` measures
-only the first call in the final benchmark, not the search.
+`candidates_timed`, `candidates_declined`, `candidates_invalid` (candidates
+that failed the reference check before the winner), `search_ms` (total
+search wall time, including builds and checks), and `search_timing_mode`.
+`first_call_ms` measures only the first call in the final benchmark.
 
 ### timing
 
@@ -385,8 +386,9 @@ the reason and `oracle` is `null`.
 - PyTorch rows: the tuned run comes from a child process (MIOpen exhaustive
   conv search and TunableOp). `build_ms` and `correctness` are `null`.
   `dispatch` is the record of the child process.
-- cuDNN rows: the lowest measured candidate median selects the winner. The
-  tool reports only that plan, remeasured with the run's timing policy.
+- cuDNN rows: the lowest measured candidate median among plans that pass
+  the available reference check selects the winner. The tool reports only
+  that plan, remeasured with the run's timing policy.
 
 The file does not store a speedup. Use `ootb.kernel.median_ms /
 oracle.kernel.median_ms`. Do not report a speedup when either `correctness`

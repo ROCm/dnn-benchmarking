@@ -36,6 +36,7 @@ from ..reporting.suite_results import (
     OracleResult,
     ProviderEngineResult,
 )
+from ..validation import ReferenceOutput
 from .pytorch_dispatch import DISPATCH_NOT_RECORDED
 from .timing import (
     STALL_RERUN_REASON,
@@ -68,6 +69,11 @@ _PYTORCH_TUNABLE_OPS = frozenset(
 def output_file(out_dir: Path, uid: int) -> Path:
     """Path of the tuned child's saved output tensor ``uid``."""
     return out_dir / f"output_{uid}.npy"
+
+
+def reference_file(out_dir: Path, uid: int) -> Path:
+    """Path of a parent-generated reference for cuDNN candidate validation."""
+    return out_dir / f"reference_{uid}.npy"
 
 
 @dataclass(frozen=True)
@@ -304,6 +310,7 @@ def run_cudnn_tuned(
     config: SuiteConfig,
     validate: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int,
+    reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
 ) -> None:
     """Attach one independently measured cuDNN tuning winner."""
     with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
@@ -330,6 +337,20 @@ def run_cudnn_tuned(
             ]
             if validate is not None:
                 argv.append("--save-outputs")
+            if reference_outputs:
+                precisions = {}
+                for uid, reference in reference_outputs.items():
+                    np.save(reference_file(out_dir, uid), reference.host_data())
+                    precisions[uid] = reference.precision
+                argv += [
+                    "--reference",
+                    json.dumps(
+                        {
+                            "outputs": precisions,
+                            "validation": asdict(config.validation),
+                        }
+                    ),
+                ]
             try:
                 proc = run_capped(argv, timeout_s)
             except subprocess.TimeoutExpired:

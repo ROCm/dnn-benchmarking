@@ -200,6 +200,7 @@ def collect_environment_info() -> Dict[str, Any]:
         "python_version": platform.python_version(),
         "amdsmi_available": amdsmi_available,
     }
+    info.update(cudnn_frontend_version=None, cudnn_frontend_backend_version=None)
     info.update(_torch_info())
     cudnn = sys.modules.get("cudnn")
     if cudnn is not None and info.get("cuda_version"):

@@ -456,9 +456,11 @@ This emits one cuDNN `engine` row and a PyTorch `reference` row when PyTorch
 can run the graph. The cuDNN row keeps the Frontend's first buildable
 heuristic plan in `ootb` and the tuning winner in `oracle`. The child
 searches the Frontend's ranked plan list, not every possible engine knob
-combination. Each candidate gets warmups and five timed samples; the lowest
-median wins. The child measures the winner again with the full timing policy.
-It saves the winner's outputs for validation, when a reference is available.
+combination. Each candidate gets warmups and five timed samples. When a
+reference is available, the child tries candidates in median-time order
+and selects the first whose outputs pass the reference check. Otherwise,
+the lowest median wins. The child measures the winner again with the full
+timing policy and saves its outputs for the parent to validate.
 
 To benchmark both runtimes without correctness checks, use
 `--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
