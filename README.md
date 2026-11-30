@@ -52,7 +52,7 @@ before using `--validate pytorch` with that setup.
    for CUDA hosts, CPU-only PyTorch and Docker.
 
    ```bash
-   python3 setup_env.py --mode hip --workspace .workspace
+   python3 setup_env.py --mode rocm --workspace .workspace
    source .workspace/.venv/bin/activate
    ```
 

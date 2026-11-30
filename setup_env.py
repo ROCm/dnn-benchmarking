@@ -1039,13 +1039,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["hip", "cuda"],
-        default="hip",
+        choices=["rocm", "cuda"],
+        default="rocm",
         help=(
-            "Select the installation mode. Default: hip\n"
-            "  hip: install ROCm PyTorch and build hipDNN and its plugins. "
+            "Select the installation mode. Default: rocm\n"
+            "  rocm: install ROCm PyTorch and build hipDNN and its plugins. "
             "Use the ROCm SDK from the PyTorch wheels by default.\n"
-            "  cuda: install CUDA PyTorch and cuDNN Frontend. Skip HIP builds.\n"
+            "  cuda: install CUDA PyTorch and cuDNN Frontend. Skip ROCm builds.\n"
         ),
     )
     parser.add_argument(
@@ -1071,7 +1071,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--torch-index-url",
         default="",
         help=(
-            "Override the pip index URL used for torch. In HIP mode without "
+            "Override the pip index URL used for torch. In ROCm mode without "
             "--rocm-version, setup does not read Quartz and installs the "
             "newest ROCm torch on this index."
         ),
@@ -1082,7 +1082,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="VERSION",
         help=(
-            "ROCm wheel version for --mode hip: 'latest' (the newest "
+            "ROCm wheel version for --mode rocm: 'latest' (the newest "
             f"nightly of the last {QUARTZ_LOOKBACK_DAYS} days that Quartz "
             "reports usable for the GPU architecture) or a specific version "
             "such as 10.3.0a20261123 (installed even when Quartz reports it "
@@ -1114,7 +1114,7 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Skip building hipDNN, providers and Python bindings; use the "
             "installed hipDNN prefix and hipdnn_frontend package instead. "
-            "HIP requires a prepared venv with ROCm PyTorch and no --clean. "
+            "ROCm mode requires a prepared venv with ROCm PyTorch and no --clean. "
             "CUDA needs no hipDNN bindings."
         ),
     )
@@ -1193,8 +1193,6 @@ class Setup:
 
     def __init__(self, args: argparse.Namespace) -> None:
         self.mode = args.mode
-        # The public HIP setup mode installs a ROCm PyTorch build.
-        self.torch_mode = "rocm" if args.mode == "hip" else args.mode
         self.reuse_artifacts = args.reuse_artifacts
         self.with_aiter = args.aiter
         self.auto_yes = args.yes
@@ -1214,7 +1212,7 @@ class Setup:
         self.n_stages = 0
         self._stage_index = 0
 
-        self.do_build = not self.reuse_artifacts and self.torch_mode != "cuda"
+        self.do_build = not self.reuse_artifacts and self.mode != "cuda"
 
         # Resolve: this path is written into activate.local, which is sourced
         # from arbitrary working directories.
@@ -1887,10 +1885,10 @@ class Setup:
         # An explicit --rocm-prefix wins. Otherwise the prefix follows the torch
         # mode (where ROCm comes from), NOT whether the build is on (the default)
         # or skipped (--reuse-artifacts): that only controls *whether* hipDNN is
-        # rebuilt, not *where*. HIP mode uses the PyTorch wheel's bundled SDK.
+        # rebuilt, not *where*. ROCm mode uses the PyTorch wheel's bundled SDK.
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
-        if self.torch_mode == "rocm":
+        if self.mode == "rocm":
             return self.require_rocm_wheel_libraries_prefix()
         return self.resolve_installed_rocm_prefix()
 
@@ -1898,12 +1896,12 @@ class Setup:
     def toolchain_prefix(self) -> str:
         """ROCm compiler/devel prefix for the binding and provider builds.
 
-        HIP mode uses the wheel's devel SDK (clang and lib/cmake/hip).
+        ROCm mode uses the wheel's devel SDK (clang and lib/cmake/hip).
         The libraries wheel does not ship a compiler.
         """
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
-        if self.torch_mode == "rocm":
+        if self.mode == "rocm":
             # Reuse must not install the devel SDK into an existing venv.
             index_url = "" if self.reuse_artifacts else self.resolved_torch_index_url
             return self.ensure_rocm_wheel_devel_prefix(index_url)
@@ -1922,7 +1920,7 @@ class Setup:
         return self.gpu_arch
 
     def install_torch(self) -> None:
-        mode = self.torch_mode
+        mode = self.mode
         arch = ""
         if mode == "cuda":
             index_url = self.torch_index_url or (
@@ -2730,7 +2728,7 @@ class Setup:
         has_venv = venv_python(self.venv_dir).exists()
         if (
             self.reuse_artifacts
-            and self.torch_mode != "cuda"
+            and self.mode != "cuda"
             and (self.clean or not has_venv)
         ):
             fail(
@@ -2742,8 +2740,8 @@ class Setup:
         if has_venv and not self.clean:
             self.installed_torch_mode = self.get_torch_mode()
         if self.reuse_artifacts and has_venv and not self.clean:
-            self.require_torch_mode(self.torch_mode)
-            self.require_same_torch_source(check_arch=self.mode == "hip")
+            self.require_torch_mode(self.mode)
+            self.require_same_torch_source(check_arch=self.mode == "rocm")
         self.workspace.mkdir(parents=True, exist_ok=True)
         # CUDA torch needs no hipDNN bindings, engine plugins or ROCm prefix.
         cuda = self.mode == "cuda"
@@ -2844,8 +2842,8 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.rocm_version and args.mode != "hip":
-        parser.error("--rocm-version needs --mode hip")
+    if args.rocm_version and args.mode != "rocm":
+        parser.error("--rocm-version needs --mode rocm")
     setup = Setup(args)
     try:
         return setup.run()

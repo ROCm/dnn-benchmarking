@@ -1082,9 +1082,7 @@ def _reused_venv(setup_env, tmp_path, monkeypatch, mode, *argv, record=True):
     default index (gfx90a and ROCm _RECORDED_ROCM_VERSION for rocm).
     ``record=False`` drops the records, as on a venv set up before setup
     wrote them."""
-    setup = _setup(
-        setup_env, tmp_path, "--mode", "hip" if mode == "rocm" else mode, *argv
-    )
+    setup = _setup(setup_env, tmp_path, "--mode", mode, *argv)
     setup.venv_dir.mkdir(parents=True)
     if record:
         index_url = {
@@ -1976,7 +1974,7 @@ def test_rocm_libraries_falls_back_to_rocm_pin_without_quartz_therock_commit(
     setup_env, tmp_path, rocm_libraries, torch_mode, record
 ) -> None:
     pin_sha, _ = _two_commit_rocm_libraries(tmp_path)
-    setup = _setup(setup_env, tmp_path, "--mode", "hip")
+    setup = _setup(setup_env, tmp_path, "--mode", "rocm")
     setup.venv_dir.mkdir(parents=True)
     setup.installed_torch_mode = torch_mode
     if record is not None:
@@ -2118,7 +2116,7 @@ def _reuse_setup(setup_env, tmp_path):
         setup_env,
         tmp_path,
         "--mode",
-        "hip",
+        "rocm",
         "--rocm-prefix",
         str(prefix),
         "--reuse-artifacts",
@@ -2268,7 +2266,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
         setup_env,
         tmp_path,
         "--mode",
-        "hip",
+        "rocm",
         "--rocm-prefix",
         prefix,
         "--reuse-artifacts",
@@ -2298,7 +2296,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
 def test_rocm_reuse_does_not_install_missing_toolchain(
     setup_env, tmp_path, monkeypatch
 ) -> None:
-    setup = _setup(setup_env, tmp_path, "--mode", "hip", "--reuse-artifacts")
+    setup = _setup(setup_env, tmp_path, "--mode", "rocm", "--reuse-artifacts")
     setup.resolved_torch_index_url = setup_env.ROCM_TORCH_INDEX_URL
     monkeypatch.setattr(setup, "_rocm_sdk_devel_root", lambda: None)
     monkeypatch.setattr(
@@ -2321,7 +2319,7 @@ def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path) -> None:
             "--workspace",
             str(workspace),
             "--mode",
-            "hip",
+            "rocm",
             "--reuse-artifacts",
             "-y",
         ],
@@ -2339,10 +2337,10 @@ def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path) -> None:
 @pytest.mark.parametrize(
     "mode, installed, flags",
     [
-        ("hip", "rocm", ["--clean"]),
-        ("hip", "rocm", ["--torch-index-url", "https://example.invalid/wrong"]),
-        ("hip", "cpu", []),
-        ("hip", "rocm", ["--gpu-arch", "gfx942"]),
+        ("rocm", "rocm", ["--clean"]),
+        ("rocm", "rocm", ["--torch-index-url", "https://example.invalid/wrong"]),
+        ("rocm", "cpu", []),
+        ("rocm", "rocm", ["--gpu-arch", "gfx942"]),
         ("cuda", "cpu", []),
     ],
 )
@@ -2406,7 +2404,7 @@ def test_reuse_rejects_clean_or_mismatched_venv_without_touching_it(
     )
 
 
-def test_hip_reuse_needs_installed_torch_before_modifying_venv(
+def test_rocm_reuse_needs_installed_torch_before_modifying_venv(
     setup_env, tmp_path
 ) -> None:
     setup, _ = _reuse_setup(setup_env, tmp_path)
@@ -2501,7 +2499,7 @@ def test_removed_setup_mode_spellings_are_usage_errors(setup_env, tmp_path):
     workspace = tmp_path / "unused"
     for legacy in (
         ["--torch-mode", "cuda"],
-        ["--mode", "rocm"],
+        ["--mode", "hip"],
         ["--mode", "cpu"],
         ["--mode", "none"],
         ["--mode", "existing"],

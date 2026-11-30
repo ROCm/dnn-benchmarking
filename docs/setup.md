@@ -9,18 +9,18 @@ and the provider plugins, and installs dnn-benchmarking. It requires Python
 ## Quick setup (ROCm)
 
 ```bash
-python3 setup_env.py --mode hip --workspace .workspace
+python3 setup_env.py --mode rocm --workspace .workspace
 source .workspace/.venv/bin/activate
 dnn-benchmark -g graphs/sample_conv_fwd.json
 ```
 
-The default `--mode hip` does not need a system ROCm installation.
-Setup prints each stage as `==> [k/n] <name>`. With `--mode hip` the
+The default `--mode rocm` does not need a system ROCm installation.
+Setup prints each stage as `==> [k/n] <name>`. With `--mode rocm` the
 stages are:
 
 1. `Virtual environment`: create `<workspace>/.venv`, or reuse it. See
    [Reusing a venv](#reusing-a-venv).
-2. `PyTorch (--mode hip)`: detect the GPU architecture, resolve the
+2. `PyTorch (--mode rocm)`: detect the GPU architecture, resolve the
    ROCm nightly (from `rocm-pin.json` by default; see
    [ROCm nightly selection](#rocm-nightly-selection)) and install its ROCm
    PyTorch (`torch[device-<arch>]`). Its ROCm SDK libraries and toolchain are
@@ -57,7 +57,7 @@ stages are:
 Then setup prints the `Profiling sources:` block. See
 [troubleshooting.md](troubleshooting.md#what-each-profiling-source-needs).
 With `--mode cuda`, setup runs stages 1–3, installs cuDNN Frontend and the
-CUDA driver bindings, and verifies the installation. It skips HIP build
+CUDA driver bindings, and verifies the installation. It skips ROCm build
 stages and the `Profiling sources:` block.
 
 The setup prints the prefix as `Using hipDNN/ROCm prefix: ...`.
@@ -66,14 +66,14 @@ The setup prints the prefix as `Using hipDNN/ROCm prefix: ...`.
 
 | Option | Description |
 |---|---|
-| `--mode {hip,cuda}` | Installation mode. Default `hip`. See [Installation modes](#installation-modes). |
+| `--mode {rocm,cuda}` | Installation mode. Default `rocm`. See [Installation modes](#installation-modes). |
 | `--workspace WORKSPACE` | Root for the venv, the Python bytecode cache and the runtime caches. See [Workspace](#workspace). |
 | `--no-editable` | Install dnn-benchmarking and the rocKE packages into the venv. The default links to the source tree. |
-| `--torch-index-url URL` | pip index URL for PyTorch. In HIP mode without `--rocm-version`, setup installs the newest build on this index instead of `rocm-pin.json`. |
-| `--rocm-version VERSION` | ROCm wheel version for `--mode hip`: `latest` (newest usable Quartz nightly) or a specific version such as `10.3.0a20261123`. Default: the version pinned in `rocm-pin.json`. See [ROCm nightly selection](#rocm-nightly-selection). |
+| `--torch-index-url URL` | pip index URL for PyTorch. In ROCm mode without `--rocm-version`, setup installs the newest build on this index instead of `rocm-pin.json`. |
+| `--rocm-version VERSION` | ROCm wheel version for `--mode rocm`: `latest` (newest usable Quartz nightly) or a specific version such as `10.3.0a20261123`. Default: the version pinned in `rocm-pin.json`. See [ROCm nightly selection](#rocm-nightly-selection). |
 | `--gpu-arch GPU_ARCH` | GPU architecture for the ROCm PyTorch nightly and the build. See [GPU architecture](#gpu-architecture). |
 | `--rocm-prefix ROCM_PREFIX` | ROCm and hipDNN prefix for the binding and provider builds. This prefix has priority over the venv ROCm SDK. |
-| `--reuse-artifacts` | Reuse installed hipDNN artifacts without building them. HIP mode requires a prepared venv with ROCm PyTorch and rejects `--clean`. CUDA needs no hipDNN bindings. |
+| `--reuse-artifacts` | Reuse installed hipDNN artifacts without building them. ROCm mode requires a prepared venv with ROCm PyTorch and rejects `--clean`. CUDA needs no hipDNN bindings. |
 | `--no-aiter` | Skip the `AITER` stage. Only `--runtime aiter` needs it. |
 | `--clean` | Delete and recreate the venv and delete the hipDNN, provider and binding build directories. |
 | `--rocm-libraries-ref SHA` | Full 40-character `rocm-libraries` commit to fetch when `rocm-libraries/` is absent. Default: matched to `--rocm-version` (`latest` or explicit), else `rocm_libraries_commit` from `rocm-pin.json`. Abbreviated SHAs and branch names are rejected. |
@@ -115,7 +115,7 @@ dnn-benchmarking finds the engine plugins in
 
 | Mode | PyTorch | hipDNN and providers | Use |
 |---|---|---|---|
-| `hip` (default) | ROCm nightly pinned in `rocm-pin.json` (or `--rocm-version latest` via Quartz) | Built against the ROCm SDK from the PyTorch wheels | Benchmarks on AMD GPUs. |
+| `rocm` (default) | ROCm nightly pinned in `rocm-pin.json` (or `--rocm-version latest` via Quartz) | Built against the ROCm SDK from the PyTorch wheels | Benchmarks on AMD GPUs. |
 | `cuda` | CUDA PyTorch from PyPI on Linux or the PyTorch `cu124` index on Windows. `--torch-index-url` overrides either. | Not built. Setup installs cuDNN Frontend and CUDA bindings instead. | `--runtime pytorch` and `--runtime cudnn` on NVIDIA GPUs. |
 
 A CPU-only PyTorch never enables `--runtime pytorch`. It is only for
@@ -130,10 +130,10 @@ The benchmark also supports CPU-only PyTorch for validation, but the setup
 script installs GPU stacks only. For deviceless tests, use a separate venv with
 CPU-only PyTorch and `python -m pip install -e ".[test]"`.
 
-Use separate workspaces to keep HIP and CUDA environments side by side.
-For example, use `--workspace .workspace-hip` and `--workspace .workspace-cuda`.
-The old `--torch-mode` flag is no longer accepted. Replace it with `--mode`.
-Use `hip` in place of the old `rocm` value. To reuse a venv, select the mode that matches its PyTorch build.
+Use separate workspaces to keep ROCm and CUDA environments side by side.
+For example, use `--workspace .workspace-rocm` and `--workspace .workspace-cuda`.
+Replace `--torch-mode rocm` with `--mode rocm` and `--torch-mode cuda` with `--mode cuda`.
+To reuse a venv, select the mode that matches its PyTorch build.
 
 With CPU-only torch, `--validate pytorch` still grades every hipDNN engine
 row: the reference outputs are computed on the CPU. Only the timed `pytorch`
@@ -145,7 +145,7 @@ reference for B4 H48 fp16 graphs took 2.8 s at S1024, 10 s at S2048 and 65 s
 at S4096, while the whole three-graph run took about 6 s with ROCm torch), so
 use ROCm torch for large correctness runs.
 
-To use a different installed HIP stack, pass `--rocm-prefix`. Setup still
+To use a different installed ROCm stack, pass `--rocm-prefix`. Setup still
 requires a ROCm PyTorch build in the venv when it reuses hipDNN artifacts.
 To reuse an installed hipDNN, first prepare a venv with the matching
 PyTorch mode and a compatible `hipdnn_frontend` package. The selected
@@ -157,7 +157,7 @@ build before changing the workspace. It also checks explicit `--torch-index-url`
 For example, after preparing `.workspace/.venv` with ROCm PyTorch and the bindings:
 
 ```bash
-python3 setup_env.py --workspace .workspace --mode hip --rocm-prefix /opt/rocm --reuse-artifacts -y
+python3 setup_env.py --workspace .workspace --mode rocm --rocm-prefix /opt/rocm --reuse-artifacts -y
 ```
 
 The bindings check only checks package presence. On a host with a usable
@@ -215,7 +215,7 @@ On Windows the default is `gfx1151`.
 
 ## ROCm nightly selection
 
-By default, `--mode hip` installs the per-architecture ROCm nightly and
+By default, `--mode rocm` installs the per-architecture ROCm nightly and
 matching `rocm-libraries` commit checked into `rocm-pin.json` (falling back to
 its `default` entry for unlisted architectures). This keeps the ROCm PyTorch
 wheels, MIOpen and `miopen-provider` in lockstep without reading Quartz on
@@ -316,7 +316,7 @@ not a git submodule). It holds the hipDNN and provider sources.
   `https://github.com/ROCm/rocm-libraries.git`. It selects the commit in this
   order:
   1. `--rocm-libraries-ref SHA`, when passed.
-  2. In `--mode hip`, the `rocm_libraries_commit` recorded
+  2. In `--mode rocm`, the `rocm_libraries_commit` recorded
      for the installed ROCm build (from `rocm-pin.json` by default, or
      resolved from `ROCm/TheRock` at the Quartz nightly's `therock_commit`
      when `--rocm-version latest` or an explicit `--rocm-version` was used).
@@ -444,7 +444,7 @@ records the index URL and GPU architecture in
 `dnn-bench-rocm-build.json`. On a later run, an explicit `--gpu-arch`,
 `--torch-index-url` or `--rocm-version` that differs from the record
 stops setup with an error that asks for `--clean`. Without them, a
-`--mode hip` run builds for the recorded GPU architecture and installs
+`--mode rocm` run builds for the recorded GPU architecture and installs
 a missing rocm-sdk-devel of the recorded ROCm version from the recorded index.
 If no detected GPU has the recorded architecture, setup stops with an error
 that names the detected and the recorded architectures. Then pass `--clean`
@@ -517,7 +517,7 @@ docker inspect --format \
   dnn-benchmark-performance:gfx942
 ```
 
-The image runs `setup_env.py --mode hip --rocm-version <version>
+The image runs `setup_env.py --mode rocm --rocm-version <version>
 --no-editable -y` with the venv in `/opt/dnn-benchmark/.venv`. The entry
 point is `dnn-benchmark`, so arguments go straight to the tool:
 
