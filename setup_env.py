@@ -55,6 +55,7 @@ ROCM_LIBRARIES_SPARSE_DIRS = (
     *ROCM_LIBRARIES_ROOT_DIRS,
     "projects/hipdnn",
     "dnn-providers",
+    "bindings/python/hipdnn-frontend",
 )
 HIPDNN_ROOT = ROCM_LIBRARIES_DIR / "projects" / "hipdnn"
 PROVIDER_DESCRIPTOR_ROOT = (
@@ -183,7 +184,7 @@ def run(cmd, *, env=None, check=True, **kwargs):
 
 #: Oldest CMake that builds everything setup builds. rocm-libraries needs
 #: 3.25.2 (CMakeLists.txt, CMakePresets.json "version": 6); the hipDNN Python
-#: bindings need 3.26 (projects/hipdnn/python/frontend_bindings/CMakeLists.txt).
+#: bindings need 3.26 (bindings/python/hipdnn-frontend/CMakeLists.txt).
 CMAKE_MIN_VERSION = (3, 26)
 _CMAKE_VERSION = re.compile(r"cmake version (\d+)\.(\d+)")
 
@@ -1337,10 +1338,10 @@ class Setup:
         pinned = re.fullmatch(r"[0-9a-f]{40}", ref) is not None
 
         if has_checkout:
-            # A sparse clone made by an older setup lacks root dirs added since.
+            # A sparse clone made by an older setup lacks dirs added since.
             missing = [
                 path
-                for path in ROCM_LIBRARIES_ROOT_DIRS
+                for path in ROCM_LIBRARIES_SPARSE_DIRS
                 if not (ROCM_LIBRARIES_DIR / path).is_dir()
             ]
             if missing and self._rocm_libraries_is_sparse():
@@ -2413,15 +2414,41 @@ class Setup:
             env=self._build_env(),
         )
 
+    @staticmethod
+    def _resolve_hipdnn_bindings_layout(
+        rocm_libraries_dir: Path,
+    ) -> tuple[Path, Path, Path]:
+        """Return (cmake_source_dir, build_root, pack_script) for hipDNN Python bindings.
+
+        Supports both the relocated RFC0019 layout (bindings/python/hipdnn-frontend)
+        and the legacy projects/hipdnn/python layout so pin transitions stay seamless.
+        """
+        relocated = rocm_libraries_dir / "bindings" / "python" / "hipdnn-frontend"
+        if (relocated / "CMakeLists.txt").is_file():
+            return (
+                relocated,
+                relocated / "build",
+                relocated / "pack_frontend_wheel.py",
+            )
+
+        legacy = rocm_libraries_dir / "projects" / "hipdnn" / "python"
+        legacy_source = legacy / "frontend_bindings"
+        if (legacy_source / "CMakeLists.txt").is_file():
+            return (
+                legacy_source,
+                legacy / "build",
+                legacy / "frontend_wheel_package" / "pack_frontend_wheel.py",
+            )
+
+        fail(f"hipDNN frontend bindings not found at {relocated} or {legacy_source}")
+
     def build_and_install_bindings(
         self, install_prefix: str, toolchain_prefix: str
     ) -> None:
         cmake = self.cmake
-        python_dir = HIPDNN_ROOT / "python"
-        bindings_source = python_dir / "frontend_bindings"
-        if not bindings_source.is_dir():
-            fail(f"hipDNN frontend bindings not found at {bindings_source}")
-        build_root = python_dir / "build"
+        bindings_source, build_root, pack_script = self._resolve_hipdnn_bindings_layout(
+            ROCM_LIBRARIES_DIR
+        )
         bindings_build = build_root / "frontend_bindings"
         wheel_dir = build_root / "wheel_package"
         prefix_path, program_path = self._cmake_paths(install_prefix, toolchain_prefix)
@@ -2449,7 +2476,7 @@ class Setup:
         run(
             [
                 self.py,
-                str(python_dir / "frontend_wheel_package" / "pack_frontend_wheel.py"),
+                str(pack_script),
                 "--build-dir",
                 str(bindings_build),
                 "--wheel-dir",
