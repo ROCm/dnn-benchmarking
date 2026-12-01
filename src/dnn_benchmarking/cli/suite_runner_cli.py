@@ -9,19 +9,23 @@ import signal
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..common.exceptions import UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
+from ..common.work_dir import env_switch_on, ootb_state, tuned_state, work_dir
 from ..config.benchmark_config import (
+    INPUT_RECIPE_VERSION,
     RuntimeName,
     PyTorchSdpaBackendName,
     ReferenceProviderName,
     SuiteConfig,
 )
 from ..graph.loader import GraphLoader
+from ..metrics.gpu_smi import is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
 from ..metrics.profiling_orchestrator import check_requested_tools
 from ..reporting.reporter import Reporter
@@ -39,9 +43,6 @@ WRITE_INTERVAL_S = 10.0
 
 #: Seconds a SIGTERM'd run gets to write its partial file before a forced exit.
 SIGTERM_GRACE_S = 30.0
-
-# Match hipDNN's documented truthy values. Notably, "0" leaves a switch off.
-_TRUTHY_ENV = {"1", "true", "on", "yes", "enable", "enabled"}
 
 #: Variables that decide hipDNN kernel selection; recorded for oracle/autotune.
 _SELECTION_ENV = (
@@ -96,10 +97,6 @@ def _arm_sigterm_watchdog() -> Callable[[], None]:
     return disarm
 
 
-def _truthy_env(name: str) -> bool:
-    return os.environ.get(name, "").strip().lower() in _TRUTHY_ENV
-
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -110,6 +107,8 @@ def run_suite_cli(
     reporter: Reporter,
     tarball_source: Optional[str] = None,
     argv: Optional[List[str]] = None,
+    *,
+    tuned_child: bool = False,
 ) -> int:
     """Build the config, run startup checks, run the suite; return the exit code.
 
@@ -140,29 +139,40 @@ def run_suite_cli(
         reporter.error(message)
     if missing:
         return 2
+    # The runtime's handles are destroyed when ``resources`` closes, on every
+    # exit path, while the selection state that ``cli.main`` owns still
+    # exists.
+    with ExitStack() as resources:
+        _report_selection_state(config, reporter)
+        if config.fast:
+            reporter.info("--fast: one process, one handle for every graph")
+        _warn_ignored_options(config, reporter)
+        _apply_pytorch_environment(config, reporter, tuned=tuned_child)
+        if RuntimeName.HIPDNN in config.runtimes:
+            _apply_tuning_environment(config, reporter)
+            if config.oracle:
+                _warn_oracle(reporter)
 
-    _warn_ignored_options(config, reporter)
-    _apply_pytorch_environment(config, reporter)
-    if config.runtime is RuntimeName.HIPDNN:
-        _apply_tuning_environment(config, reporter)
-        if config.oracle:
-            _warn_oracle(reporter)
+        # Initialise amdsmi before start_runtime() imports torch: on ROCm,
+        # importing torch first can load a bundled libamd_smi that makes
+        # amdsmi_get_processor_handles() return empty.
+        is_amdsmi_available()
+        try:
+            run_graph = start_runtime(config, reporter, resources)
+        except RuntimeStartupError as e:
+            reporter.error(str(e))
+            return e.exit_code
 
-    try:
-        run_graph = start_runtime(config, reporter)
-    except RuntimeStartupError as e:
-        reporter.error(str(e))
-        return e.exit_code
-
-    if tarball_source:
-        reporter.info(f"Graphs from {tarball_source}")
-    if config.metrics.extra_runs_per_engine:
-        reporter.info(
-            f"Profiling: {config.metrics.extra_runs_per_engine} extra run(s) per engine"
-        )
-    if argv is None:
-        argv = list(sys.argv)
-    return _run_suite(graph_paths, config, run_graph, output_path, reporter, argv)
+        if tarball_source:
+            reporter.info(f"Graphs from {tarball_source}")
+        if config.metrics.extra_runs_per_engine:
+            reporter.info(
+                f"Profiling: {config.metrics.extra_runs_per_engine} extra run(s) "
+                "per engine"
+            )
+        if argv is None:
+            argv = list(sys.argv)
+        return _run_suite(graph_paths, config, run_graph, output_path, reporter, argv)
 
 
 def _output_problem(path: Path) -> Optional[str]:
@@ -186,12 +196,13 @@ def _dir_problem(directory: Path) -> Optional[str]:
 def _run_config(config: SuiteConfig) -> Dict[str, Any]:
     """The effective configuration recorded as ``run.config``."""
     pytorch = (
-        config.runtime is RuntimeName.PYTORCH
+        RuntimeName.PYTORCH in config.runtimes
         or config.validation.provider is ReferenceProviderName.PYTORCH
     )
     metrics = config.metrics
     return {
         "runtime": config.runtime.value,
+        "runtimes": [r.value for r in config.runtimes],
         "engine_filter": (
             [engine_id_hex(e) for e in config.engine_filter]
             if config.engine_filter is not None
@@ -206,18 +217,30 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
         "cache_mode": config.cache_mode,
+        "rotate_buffers": config.rotate_buffers,
         "timing_block": config.timing_block,
         "seed": config.seed,
+        "input_recipe": config.input_recipe,
+        "input_recipe_version": INPUT_RECIPE_VERSION,
         "validate": (
             config.validation.provider.value if config.validation.enabled else None
         ),
         "rtol": config.validation.rtol,
         "atol": config.validation.atol,
+        "reference_precision": (
+            config.validation.precision.value if config.validation.enabled else None
+        ),
         "oracle": config.oracle,
         "autotune": config.autotune,
-        "hipdnn_cache_dir": config.hipdnn_cache_dir,
+        "benchmark_work_dir": str(work_dir(config.benchmark_work_dir)),
+        "fresh_state": config.fresh_state,
+        "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
         "pytorch_rocm_fa_library": config.pytorch_rocm_fa_library if pytorch else None,
+        "pytorch_dispatch": config.pytorch_dispatch if pytorch else None,
+        "aiter_rows": (
+            config.aiter_rows.value if RuntimeName.AITER in config.runtimes else None
+        ),
         "metrics": metrics.basic,
         "profiling": {
             "pmc": metrics.pmc_set,
@@ -291,7 +314,11 @@ def _run_suite(
             return False
 
     interrupted: Optional[int] = None
-    previous_sigterm = signal.signal(signal.SIGTERM, _raise_terminated)
+    previous_sigterm = (
+        signal.signal(signal.SIGTERM, _raise_terminated)
+        if signal.getsignal(signal.SIGTERM) is not None
+        else None
+    )
     disarm_watchdog = _arm_sigterm_watchdog()
     try:
         last_write = time.monotonic()
@@ -311,14 +338,23 @@ def _run_suite(
         interrupted = 143
     finally:
         # A second Ctrl-C or SIGTERM must not lose the results on disk.
-        previous_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        # Preserve non-Python native signal handlers (e.g. rocprofv3), for
+        # which getsignal() returns None and signal.signal(sig, None) raises.
+        previous_sigint = (
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            if signal.getsignal(signal.SIGINT) is not None
+            else None
+        )
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             write_ok = write()
         finally:
             disarm_watchdog()
-            signal.signal(signal.SIGINT, previous_sigint)
-            signal.signal(signal.SIGTERM, previous_sigterm)
+            if previous_sigint is not None:
+                signal.signal(signal.SIGINT, previous_sigint)
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
 
     if interrupted is not None:
         where = (
@@ -361,7 +397,7 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
             "--perf or --roofline"
         )
     pytorch_selected = (
-        config.runtime is RuntimeName.PYTORCH
+        RuntimeName.PYTORCH in config.runtimes
         or config.validation.provider is ReferenceProviderName.PYTORCH
     )
     sdpa_set = (
@@ -373,24 +409,22 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
             "PyTorch SDPA options have no effect without --runtime pytorch or "
             "--validate pytorch"
         )
+    if config.pytorch_dispatch and not pytorch_selected:
+        reporter.warning(
+            "--pytorch-dispatch has no effect without --runtime pytorch or "
+            "--validate pytorch"
+        )
 
 
 def _warn_oracle(reporter: Reporter) -> None:
-    """One line per condition that makes the OOTB or tuned plan non-cold."""
-    if not _truthy_env("HIPDNN_DISABLE_EXACT_ENGINE_CACHE"):
-        reporter.warning(
-            "--oracle: exact-engine cache is on, so the OOTB timing may "
-            "replay a persisted ranking (HIPDNN_DISABLE_EXACT_ENGINE_CACHE=1 for cold)"
-        )
-    elif not _truthy_env("HIPDNN_DISABLE_CACHE"):
-        reporter.warning(
-            "--oracle: provider kernel caches are on "
-            "(HIPDNN_DISABLE_CACHE=1 for a cold comparison)"
-        )
+    """State what the tuned run does, and warn when the environment overrides
+    the knob. The OOTB plans run on the OOTB selection state, which no tuned
+    run writes, so no tuned ranking can reach them."""
     reporter.info(
-        "--oracle: each engine gets a second plan built with "
+        "--oracle: each engine gets a tuned run in a child, built with "
         "global.benchmarking=1 (kernel ingestor and MIOpen sample kernels; other "
-        "engines re-measure the OOTB plan); MIOpen may reuse FindDb entries"
+        "engines re-measure the OOTB plan), on the kept tuned state of the work "
+        "dir"
     )
     forced = os.environ.get("HIPDNN_FORCE_BENCHMARKING")
     if forced is not None:
@@ -403,20 +437,54 @@ def _warn_oracle(reporter: Reporter) -> None:
         )
 
 
-def _apply_pytorch_environment(config: SuiteConfig, reporter: Reporter) -> None:
+def _apply_pytorch_environment(
+    config: SuiteConfig, reporter: Reporter, *, tuned: bool = False
+) -> None:
     """Set PyTorch's kernel-selection controls when PyTorch is timed or used.
 
-    Must run before the first PyTorch conv or SDPA call.
+    Must run before the first PyTorch conv or SDPA call. A replaced shell
+    value is a warning, so ``--quiet`` still shows it.
     """
     if not (
-        config.runtime is RuntimeName.PYTORCH
+        RuntimeName.PYTORCH in config.runtimes
         or config.validation.provider is ReferenceProviderName.PYTORCH
     ):
         return
-    effective = apply_pytorch_environment()
+    effective, replaced = apply_pytorch_environment(tuned=tuned)
+    for name, old in replaced.items():
+        reporter.warning(
+            f"PyTorch kernel selection: {name}={old!r} from the environment is "
+            f"replaced with {name}={effective[name]!r}"
+        )
     settings = ", ".join(f"{k}={v}" for k, v in effective.items())
-    tuned = "; tuned runs use an isolated subprocess" if config.oracle else ""
-    reporter.info(f"PyTorch kernel selection: {settings}{tuned}")
+    tuned_note = "; tuned runs use an isolated subprocess" if config.oracle else ""
+    reporter.info(f"PyTorch kernel selection: {settings}{tuned_note}")
+
+
+def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
+    """State where this run's hipDNN cache and MIOpen user database are (set by
+    ``cli.main``), and the tuned state that ``--oracle`` tuned runs use. The
+    label follows the paths in effect, so a tuned child reports them right."""
+    work = work_dir(config.benchmark_work_dir)
+    tuned = tuned_state(work)
+    cache = os.environ.get("HIPDNN_CACHE_DIR")
+    user_db = os.environ.get("MIOPEN_USER_DB_PATH")
+    kept = {
+        tuned.env()["HIPDNN_CACHE_DIR"]: "tuned, kept across commands",
+        ootb_state(work).env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
+    }
+    in_effect = kept.get(
+        cache or "", "created empty for this command, removed after it"
+    )
+    oracle = (
+        f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
+        if config.oracle
+        else ""
+    )
+    reporter.info(
+        f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
+        f"({in_effect}){oracle}"
+    )
 
 
 def _apply_tuning_environment(config: SuiteConfig, reporter: Reporter) -> None:
@@ -426,27 +494,39 @@ def _apply_tuning_environment(config: SuiteConfig, reporter: Reporter) -> None:
     plus one warning per hazard.
     """
     leaked = False
-    if config.hipdnn_cache_dir:
-        os.environ["HIPDNN_CACHE_DIR"] = config.hipdnn_cache_dir
-    cache = os.environ.get("HIPDNN_CACHE_DIR") or "shared per-user (~/.cache/hipdnn)"
+    cache_disabled = env_switch_on("HIPDNN_DISABLE_CACHE")
+    if cache_disabled:
+        cache = "disabled (HIPDNN_DISABLE_CACHE)"
+    else:
+        cache = (
+            os.environ.get("HIPDNN_CACHE_DIR") or "shared per-user (~/.cache/hipdnn)"
+        )
 
     if config.autotune:
         os.environ["HIPDNN_FORCE_BENCHMARKING"] = "1"
-    elif _truthy_env("HIPDNN_FORCE_BENCHMARKING"):
+    elif env_switch_on("HIPDNN_FORCE_BENCHMARKING"):
         # Process-wide and inherited from the shell: the run is NOT on the
-        # heuristic path even though --autotune was not passed.
+        # heuristic path even though --autotune was not passed. cli.main
+        # put it on the tuned (or fresh) state, so its winners do not reach
+        # OOTB runs.
         leaked = True
+        state = (
+            "a new, empty selection state (--fresh-state)"
+            if config.fresh_state
+            else "the tuned selection state"
+        )
         reporter.warning(
             "HIPDNN_FORCE_BENCHMARKING is set in the environment without "
-            "--autotune; kernels are benchmarked, not heuristic-selected"
+            f"--autotune; kernels are benchmarked, not heuristic-selected, on "
+            f"{state}"
         )
     autotune = config.autotune or leaked
-    if config.autotune and not config.hipdnn_cache_dir:
-        # The winner cache outlives the run and reads are not gated on
-        # benchmarking, so a previous session's ranking can be reported.
-        reporter.warning(
-            "--autotune without --hipdnn-cache-dir: winners cached by earlier runs "
-            "may be reported instead of measured"
+    if config.autotune and not cache_disabled and not config.fresh_state:
+        # The tuned state outlives the command and hipDNN reads cached
+        # rankings without benchmarking again.
+        reporter.info(
+            "--autotune: rankings and find results that earlier commands saved "
+            "in the tuned state are reused; use --fresh-state to search again"
         )
     reporter.info(
         f"kernel selection: {'autotune' if autotune else 'heuristic'}; cache: {cache}"

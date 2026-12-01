@@ -37,8 +37,9 @@ a run; the table is what it is checking and how to close each gap.
 | `--roofline` | `rocprof-compute` **paired with the ROCm whose `rocprofv3` it drives** | The `rocprofiler-compute` system package. Deliberately absent from the wheel-only Docker image: pulling it in means adding a second ROCm install, which is the mismatch above. A hand-installed copy is not a shortcut — rocprofiler-compute 3.3.0 against ROCm 7.15 dies on `$ROCM_PATH/share/rocprofiler-sdk/counter_defs.yaml`, which that ROCm does not ship. Note it also clears the whole `-p` directory it is given, so never point it at a directory holding other artefacts |
 
 Before the first graph, dnn-benchmarking checks that each requested
-profiler exists and that it can create files in `--profiling-output-dir`
-(default `./profiling-output`). If a check fails, the run stops with exit
+profiler exists and that it can create files in `--profiling-output-dir`.
+The default directory is `./profiling-output/<utc-timestamp>/`, and the
+startup check tests its root `./profiling-output`. If a check fails, the run stops with exit
 code 2 and names the problem. A profiler that starts but fails is not
 fatal: the row records a `skipped` reason (or `returncode` and
 `error_tail`) in `extra_metrics` and the benchmark continues. If a pass
@@ -119,6 +120,9 @@ The budget applies *per subprocess*, not per suite — a four-source
 `--pmc basic --trace --perf --roofline` invocation can
 spend up to 4 × the budget under the worst case.
 
+`--profiling-timeout` does not bound the tuned children of `--oracle`. Use
+`--oracle-timeout SECONDS` for them (default `1800`, one limit per child).
+
 ### Profiling VRAM headroom
 
 The opt-in profiling pass spawns a fresh dnn-benchmarking subprocess
@@ -130,6 +134,24 @@ only under `--pmc` / `--roofline` and not on the headline timed run, the
 cause is the profiler's own overhead (rocprof-compute's roofline replay in
 particular allocates extra device buffers); run sources one at a time.
 The child runs `--warmup` + 5 iterations; `--iters` does not change it.
+
+### Out-of-memory rows
+
+The PyTorch rows and the hipDNN rows of a graph run in one process.
+PyTorch keeps freed VRAM in its caching allocator, and hipDNN allocates
+with `hipMalloc` outside that cache. After each PyTorch row, the tool
+therefore runs `gc.collect()` and `torch.cuda.empty_cache()`, so the
+hipDNN rows get the VRAM back. This includes a PyTorch row that ran out
+of memory.
+
+When a row fails with an out-of-memory error, its message ends with the
+GPU memory at the start of that row, for example
+`[at row start the GPU had 31.2 of 64.0 GiB free (all processes) and this process's PyTorch cache held 0.0 GiB unused]`.
+The free figure counts every process on the GPU. Low free memory with an
+empty PyTorch cache means live allocations hold the VRAM: this process's
+own (for example the on-device copy of the reference outputs) or another
+process's. The note appears only after PyTorch has initialized the GPU in
+this process.
 
 ## Viewing profiling artefacts
 

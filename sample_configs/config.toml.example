@@ -10,19 +10,24 @@
 version = 1
 
 # --- Input -------------------------------------------------------------------
-# Graph JSON files, directories, globs or tarballs (--graph/-g replaces this).
+# Graph JSON files, directories, globs, tarballs or graph store prefixes
+# (s3://BUCKET/PREFIX/, kept as written). --graph/-g replaces this.
 graphs = [
   "../graphs/sample_conv_fwd.json",
 ]
+# Run only graphs with these metadata tags: AND across keys, OR within a key
+# (--tag replaces this). See docs/graph-store.md.
+# tags = ["workload=headline", "operation=convolution"]
 
 # --- Run ---------------------------------------------------------------------
 warmup = 10          # untimed warmup launches per engine
 iters = 100          # minimum timed iterations per engine
 min_time_ms = 0.0    # keep timing until summed kernel time reaches this (0 = exactly iters)
-cache_mode = "warm"  # "warm" or "cold" (flush L2/MALL before each timed iteration)
-timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (warm cache only)
+cache_mode = "warm"  # "warm", "cold" (read-only sweep), or "rotate" (I/O buffer ring)
+rotate_buffers = 0   # buffer copies for cache_mode = "rotate" (0 = auto, or >= 2)
+timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (warm or rotate)
 seed = 0             # random seed for input data
-
+input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
 runtime = "hipdnn"   # "hipdnn" or "pytorch"
 
@@ -32,21 +37,41 @@ runtime = "hipdnn"   # "hipdnn" or "pytorch"
 # plugin_path = "<selected-prefix>/lib/hipdnn_plugins/engines"
 
 autotune = false     # benchmark candidate kernels and cache the winner
-# hipdnn_cache_dir = "/tmp/dnn-bench-hipdnn-cache"  # per-run HIPDNN_CACHE_DIR
+# runs that do not tune, fast included, kept) and tuned/ (the same for
+# autotune and oracle tuned runs, kept). Default: $DNN_BENCH_WORKSPACE/work,
+# else $XDG_CACHE_HOME/dnn-benchmark/work, else a directory in the system
+# temp dir.
+# benchmark_work_dir = "/tmp/dnn-bench-work"
+# Start on a new, empty hipDNN cache and MIOpen user DB in the system temp
+# dir, removed at exit: cold first-run numbers.
+fresh_state = false
+# All graphs through one engine in one process: one handle, only the plugin
+# under test loaded, warm caches. Needs one [[engines]] entry and plugin_path
+# naming that engine's plugin library file.
+fast = false
 
 pytorch_sdpa_backend = "default"  # default, flash, math, efficient, cudnn, overrideable
 # pytorch_rocm_fa_library = "aotriton"  # requires pytorch_sdpa_backend = "flash"
+# Record the SDPA backend and GPU kernels of each PyTorch row (one untimed
+# torch.profiler launch). Off: it would cancel a torch.profiler session that
+# another thread of the process runs.
+pytorch_dispatch = false
 
 # --- Validation --------------------------------------------------------------
 validate = "none"    # "none" or "pytorch"
 # Tolerances default to dtype-aware values; set only to override them.
 # rtol = 1e-3
 # atol = 1e-3
+# Convolution references in float64 ("float64"), or in the graph data types
+# with the same library kernels as the engines ("native").
+reference_precision = "float64"
 
 # --- Comparison --------------------------------------------------------------
 # Also build and time a global.benchmarking=1 plan per engine, and a tuned
-# PyTorch run in a child process. Significantly slower. Not with autotune.
+# PyTorch run, each in its own child process. Significantly slower. Not with
+# autotune.
 oracle = false
+oracle_timeout = 1800  # seconds for each tuned child process; 0 disables
 
 # --- Output ------------------------------------------------------------------
 output = "/tmp/dnn-benchmark-results.json"  # .csv writes CSV

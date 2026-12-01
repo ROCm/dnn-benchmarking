@@ -17,13 +17,31 @@ file that `dnn-benchmark compare` can compare with a ROCm result. The package
 stays importable without `hipdnn_frontend`: every hipDNN import is lazy. The
 hipDNN backend does not import `torch` at startup.
 
+`--runtime rocke` launches rocKE SDPA forward kernels directly through the
+rocKE Python packages: each hipDNN-shipped `Gfx950AttentionDense` variant
+that applies, plus rocKE's auto-dispatched kernel. It shares the same timed
+loop and result schema, and compares with the hipDNN rows of the same graphs.
+
+`--runtime aiter` launches AITER SDPA forward kernels directly through the
+pinned `aiter` submodule: `aiter.flash_attn_func` (AITER's own selection)
+plus one row for each AITER backend that runs the graph. It shares the same
+timed loop and result schema.
+
+`--runtime` takes a comma list (default `hipdnn`). Each runtime is a planner
+(`suite_runner.GraphPlanner`) that turns a graph into a `RuntimePlan`: its
+engines, or why none applies. `suite_runner.run_graph` composes any planners:
+one input set and one reference per graph, then the rows of each runtime. To
+add a runtime, add a `RuntimeName` member, its options in
+`benchmark_config.RUNTIME_OPTIONS`, a planner, and a starter in
+`runtimes._STARTERS`.
+
 User documentation:
 
 - `README.md`: quick start.
 - `docs/setup.md`: `setup_env.py`.
 - `docs/usage.md`: CLI reference, console output, exit codes, `compare`.
 - `docs/methodology.md`: timing method and known limits.
-- `docs/results-schema.md`: result file schema version 2.
+- `docs/results-schema.md`: result file schema version 3.
 - `docs/troubleshooting.md`: ROCm paths and profiling.
 
 Update the matching document in the same change when you change a CLI
@@ -63,8 +81,10 @@ package, run `PYTHONPATH=src python -m dnn_benchmarking ...`.
 | 3 | At least one engine row failed validation. 3 wins over 1, and 1 wins over 0. Only `role == "engine"` rows count, as in `summary()`. |
 | 130 / 143 | SIGINT / SIGTERM. The result file is partial (`run.complete = false`). |
 
-`dnn-benchmark compare` uses 0 (no regression), 1 (regression) and 2 (usage
-or unreadable input).
+`dnn-benchmark compare` uses 0 (no regression), 1 (regression, or coverage
+loss under `--strict-coverage`), and 2 (usage, unreadable input, or
+incompatible `cache_mode`/`timing_block`/`input_recipe` without
+`--allow-mismatch`).
 
 ## Architecture
 
@@ -83,13 +103,22 @@ src/dnn_benchmarking/
 │   ├── timing.py             # measure(): the one timed loop (staged / events)
 │   ├── executor.py           # hipDNN engine executor
 │   ├── pytorch_executor.py   # PyTorch executor
+│   ├── sdpa_graph.py         # rocKE and AITER runtimes: read one dense SDPA forward graph
+│   ├── rocke_sdpa.py         # rocKE runtime: SDPA problem, shipped-variant catalog, auto kernel
+│   ├── rocke_executor.py     # rocKE runtime: load and launch one rocKE kernel
+│   ├── kpack.py              # rocKE runtime: read hipDNN's code objects (librocm_kpack)
+│   ├── aiter_sdpa.py         # AITER runtime: SDPA problem, the backend rows of a problem
+│   ├── aiter_executor.py     # AITER runtime: launch one AITER backend; setup prebuild
 │   ├── buffer_manager.py     # hipDNN device buffers and input generation
+│   ├── sdpa_backward_inputs.py # forward-consistent O and stats for SDPA backward inputs
+│   ├── varlen_inputs.py      # seq_len, cu_seq_len and ragged offset-table inputs
 │   ├── pytorch_buffer_manager.py
 │   ├── pytorch_ops/          # graph node -> PyTorch op handlers
+│   ├── sdpa_dropout.py       # SDPA dropout attributes and the rng_dump output; no torch import
 │   ├── suite_runner.py       # one graph: engines, rows, clocks, warnings
 │   ├── oracle.py             # --oracle pass
 │   └── correctness.py        # output comparison for a row
-├── graph/                    # loader (load + validate), tensor_info, resolver (globs, tarballs)
+├── graph/                    # loader (load + validate), tensor_info, resolver (globs, tarballs), varlen (SDPA lengths, ragged layouts)
 ├── metrics/
 │   ├── analytical/           # FLOP and I/O byte formulas
 │   ├── gpu_smi.py            # amdsmi clocks, VRAM, static GPU info
@@ -100,20 +129,38 @@ src/dnn_benchmarking/
 │   └── _diagnostic.py        # warn_once
 ├── reporting/
 │   ├── statistics.py         # BenchmarkStats, noise_warnings, TimingInfo
-│   ├── suite_results.py      # result data model, schema v2, JSON/CSV write, load
+│   ├── suite_results.py      # result data model, schema v3, JSON/CSV write, load
 │   ├── reporter.py           # console: results on stdout, progress on stderr
 │   └── compare.py            # `dnn-benchmark compare`
 └── validation/               # reference providers and tolerance comparison
 ```
 
 Data flow (hipDNN): CLI -> `SuiteConfig` -> `runtimes.start_runtime` -> for
-each graph: `GraphLoader` -> `suite_runner.run_graph_all_providers` ->
-`Executor` + `BufferManager` -> `timing.measure` -> correctness, oracle,
-profiling -> `GraphResult` -> `Reporter` and `SuiteResult.write`.
+each graph: `GraphLoader` -> `suite_runner.run_graph` with
+`hipdnn_planner` -> `Executor` + `BufferManager` -> `timing.measure` ->
+correctness, oracle, profiling -> `GraphResult` -> `Reporter` and
+`SuiteResult.write`. `run_graph` generates the inputs once per graph. Then
+`resolve_varlen_layouts` sets the per-tensor varlen layouts and comparison
+fields that buffer managers, comparison and I/O metrics read.
 
-Data flow (PyTorch): the same, with `run_graph_pytorch`,
-`PyTorchCudaExecutor` and `PyTorchCudaBufferManager`. One
-`runtime = "pytorch"` row per graph. No engine discovery or plugins.
+Data flow (PyTorch): the same, with `pytorch_plan`, `PyTorchCudaExecutor`
+and `PyTorchCudaBufferManager`. One `runtime = "pytorch"` row per graph. No
+engine discovery or plugins.
+
+Data flow (rocKE): the same, with `rocke_planner`, `RockeExecutor` and
+`PyTorchCudaBufferManager`. The catalog reads the installed
+`hipkernel:Gfx950AttentionDense` descriptors once per suite
+(`rocke_session`); a variant row launches hipDNN's code object from the
+kpack archive.
+One `runtime = "rocke"` row per applicable kernel.
+
+Data flow (AITER): the same, with `aiter_planner`, `AiterExecutor` and
+`PyTorchCudaBufferManager`. `aiter_session` reads the device once per suite;
+`aiter_sdpa.backend_rows` repeats AITER's backend checks for each graph.
+One `runtime = "aiter"` row per applicable backend.
+
+With several runtimes, `run_graph` gets one planner per runtime, in
+`RuntimeName` order.
 
 Rules that keep the design intact:
 
@@ -132,11 +179,25 @@ Rules that keep the design intact:
 - Build every hipDNN plan through `Executor.prepare`, which times only
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
-  OOTB build, and build the oracle's `global.benchmarking=1` plan right after
-  the OOTB build, so the two build times start from the same process state.
-- Run tuned PyTorch only in the `cli/pytorch_tuned_child.py` child process.
-  PyTorch's conv algorithm cache and MIOpen's user database would otherwise
-  carry tuning into the OOTB measurement.
+  OOTB build.
+- Run every tuned run in a child process: hipDNN in
+  `cli/hipdnn_tuned_child.py`, PyTorch in `cli/pytorch_tuned_child.py`
+  (`execution/oracle.py` starts both). MIOpen reads `MIOPEN_USER_DB_PATH`
+  once per process, and PyTorch's conv algorithm cache is process-wide.
+  Each tuned run gets its own child: two MIOpen tuning searches in one
+  process can deadlock (seen on MI210), and `--oracle-timeout` then costs
+  one row, not the run.
+- `common/work_dir.py` owns the work-directory layout. `cli.main` sets
+  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
+  a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
+  child use the kept `<work>/tuned` state; every other
+  run, `--fast` included, uses the kept `<work>/ootb` state. `--fresh-state`
+  replaces both with a new, empty state in the system temp dir, removed at
+  exit. A `--internal-profiling-run` child makes no state: it keeps the
+  inherited values and stops with exit code 2 when one is missing. The only
+  other setters build a tuned child's environment before it starts:
+  `execution/oracle._hipdnn_tuned_env` and
+  `common/pytorch_tuning.tuned_subprocess_env`. Do not add more.
 
 ## Tests
 

@@ -5,6 +5,7 @@
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from dnn_benchmarking.cli.config_file import apply_config_file
@@ -16,6 +17,9 @@ from dnn_benchmarking.config import (
     TimingPolicy,
     ValidationConfig,
 )
+from dnn_benchmarking.config.benchmark_config import AiterRows
+from dnn_benchmarking.execution.buffer_manager import generate_input_data
+from dnn_benchmarking.graph.tensor_info import TensorInfo
 
 
 def _namespace(argv: list[str]):
@@ -65,9 +69,38 @@ id = 1
         assert suite.metrics.basic is False
         assert suite.validation.tolerance_override == (1e-3, 1e-3)
 
-    def test_default_seed_is_fixed(self) -> None:
-        """Inputs are reproducible without --seed (pre-fix default was random)."""
-        assert SuiteConfig.from_namespace(_namespace(["-g", "g.json"])).seed == 0
+    @pytest.mark.parametrize("source", ["cli", "config_file"])
+    def test_inputs_are_reproducible_without_a_seed(
+        self, tmp_path: Path, source: str
+    ) -> None:
+        """Two runs without --seed or a config `seed` get the same inputs.
+
+        Regression: the seed default was None, so every run, and every
+        profiling child, drew different random inputs.
+        """
+        argv = ["-g", "g.json"]
+        if source == "config_file":
+            config = tmp_path / "bench.toml"
+            config.write_text('version = 1\ngraphs = ["g.json"]\n')
+            argv = ["--config", str(config)]
+        tensor = TensorInfo(
+            uid=1,
+            name="x",
+            dims=[64],
+            strides=[1],
+            data_type="float",
+            is_virtual=False,
+            is_output=False,
+        )
+
+        first, second = (
+            generate_input_data(
+                [tensor], SuiteConfig.from_namespace(_namespace(argv)).seed
+            )
+            for _ in range(2)
+        )
+
+        np.testing.assert_array_equal(first[1], second[1])
 
     def test_shipped_run_defaults(self) -> None:
         """docs/usage.md documents these; default-path trend numbers depend on them."""
@@ -110,7 +143,6 @@ id = 1
             (["--perf"], "--perf"),
             (["--roofline"], "--roofline"),
             (["--autotune"], "--autotune"),
-            (["--hipdnn-cache-dir", "/c"], "--hipdnn-cache-dir"),
         ],
     )
     def test_pytorch_runtime_rejects_hipdnn_only_options(
@@ -174,6 +206,133 @@ class TestSuiteConfigValidation:
     def test_runtime_string_is_normalised(self) -> None:
         assert SuiteConfig(runtime="pytorch").runtime is RuntimeName.PYTORCH
 
+    def test_default_runtime_is_hipdnn_alone(self) -> None:
+        config = SuiteConfig.from_namespace(_namespace([]))
+        assert (config.runtime, config.runtimes) == (
+            RuntimeName.HIPDNN,
+            (RuntimeName.HIPDNN,),
+        )
+
+    def test_runtime_list_runs_hipdnn_first_whatever_the_typed_order(self) -> None:
+        """hipDNN binds HIP before torch, and its rows exist before rocKE runs."""
+        config = SuiteConfig(runtime="rocke, hipdnn")
+        assert config.runtimes == (RuntimeName.HIPDNN, RuntimeName.ROCKE)
+        assert config.runtime is RuntimeName.HIPDNN
+
+    @pytest.mark.parametrize(
+        "runtime, runtimes, aiter_rows",
+        [
+            ("aiter", (RuntimeName.AITER,), AiterRows.ALL),
+            ("aiter:auto", (RuntimeName.AITER,), AiterRows.AUTO),
+            (
+                "aiter:auto,hipdnn",
+                (RuntimeName.HIPDNN, RuntimeName.AITER),
+                AiterRows.AUTO,
+            ),
+            ("hipdnn", (RuntimeName.HIPDNN,), AiterRows.ALL),
+        ],
+    )
+    def test_aiter_auto_is_the_aiter_runtime_with_only_its_auto_row(
+        self, runtime, runtimes, aiter_rows
+    ) -> None:
+        config = SuiteConfig(runtime=runtime)
+        assert (config.runtimes, config.aiter_rows) == (runtimes, aiter_rows)
+
+    @pytest.mark.parametrize(
+        "runtime, match",
+        [
+            ("hipdnn,rocke,hipdnn", "twice"),
+            ("aiter,aiter:auto", "twice"),
+            ("hipdnn,", "must be one of"),
+            ("x", "x"),
+            ("aiter:ck", "must be one of: .*aiter:auto"),
+        ],
+    )
+    def test_bad_runtime_list_names_the_flag(self, runtime: str, match: str) -> None:
+        with pytest.raises(ValueError, match=f"--runtime .*{match}"):
+            SuiteConfig(runtime=runtime)
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--oracle", "-e", "MIOPEN_ENGINE"],
+            ["--autotune", "--validate", "pytorch"],
+        ],
+    )
+    def test_an_option_one_selected_runtime_honours_is_accepted(
+        self, argv: list[str]
+    ) -> None:
+        """With hipdnn,rocke the hipDNN-only options apply to the hipDNN rows."""
+        SuiteConfig.from_namespace(_namespace(["-r", "hipdnn,rocke", *argv]))
+
+    @pytest.mark.parametrize(
+        "runtime, argv, flag",
+        [
+            ("rocke", ["--oracle"], "--oracle"),
+            ("pytorch,rocke", ["--autotune"], "--autotune"),
+            # AITER rows read no hipDNN plugins.
+            ("aiter", ["--plugin-path", "/plugins"], "--plugin-path"),
+            # The reference row would time the pytorch runtime's graph again.
+            ("hipdnn,pytorch", ["--validate", "pytorch"], "--validate pytorch"),
+        ],
+    )
+    def test_an_option_no_selected_runtime_honours_is_rejected(
+        self, runtime: str, argv: list[str], flag: str
+    ) -> None:
+        args = _namespace(["-r", runtime, *argv])
+        with pytest.raises(ValueError, match=f"{flag} not supported with --runtime"):
+            SuiteConfig.from_namespace(args)
+
+    def test_aiter_alone_reads_no_plugin_path(self) -> None:
+        """Only hipDNN and rocKE fall back to the ROCm plugin directory."""
+        config = SuiteConfig.from_namespace(_namespace(["-r", "aiter"]))
+        assert (config.runtimes, config.plugin_paths) == ((RuntimeName.AITER,), None)
+
+
+class TestFast:
+    """--fast runs one engine in this process; it rejects what needs more."""
+
+    _BASE = ["--fast", "-e", "MIOPEN_ENGINE", "--plugin-path", "/p/libmiopen.so"]
+
+    def test_one_engine_and_one_plugin_file_is_accepted_with_selection_options(
+        self,
+    ) -> None:
+        argv = [*self._BASE, "--autotune", "--benchmark-work-dir", "/w"]
+        config = SuiteConfig.from_namespace(_namespace(argv))
+        assert (config.fast, config.autotune, config.benchmark_work_dir) == (
+            True,
+            True,
+            str(Path("/w")),
+        )
+
+    @pytest.mark.parametrize(
+        "argv, flag",
+        [
+            (["--validate", "pytorch"], "--validate"),
+            (["--oracle"], "--oracle"),
+            (["--pmc", "basic"], "--pmc"),
+            (["--trace"], "--trace"),
+            (["--perf"], "--perf"),
+            (["--roofline"], "--roofline"),
+            (["-r", "hipdnn,rocke"], "--runtime other than hipdnn"),
+        ],
+    )
+    def test_rejects_what_one_process_cannot_do(self, argv, flag) -> None:
+        with pytest.raises(ValueError, match=f"{flag} not supported with --fast"):
+            SuiteConfig.from_namespace(_namespace([*self._BASE, *argv]))
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--fast", "--plugin-path", "/p/libmiopen.so"],
+            ["--fast", "-e", "1,2", "--plugin-path", "/p/libmiopen.so"],
+        ],
+        ids=["no-engine", "two-engines"],
+    )
+    def test_requires_exactly_one_engine(self, argv) -> None:
+        with pytest.raises(ValueError, match="--fast requires exactly one --engine"):
+            SuiteConfig.from_namespace(_namespace(argv))
+
 
 class TestSuiteConfigPluginPaths:
     """Tests for SuiteConfig engine/plugin path selection."""
@@ -230,6 +389,7 @@ class TestValidationConfig:
             ({"provider": "invalid"}, "--validate"),
             ({"rtol": -1e-5}, "--rtol"),
             ({"atol": -1e-8}, "--atol"),
+            ({"precision": "float32"}, "--reference-precision"),
         ],
     )
     def test_invalid_values_name_the_flag(self, kwargs: dict, flag: str) -> None:

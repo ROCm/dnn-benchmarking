@@ -1,8 +1,10 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Runtime startup: check the selected runtime once, return a per-graph runner."""
+"""Runtime startup: check each selected runtime once, return a per-graph runner."""
 
+import importlib.util
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -10,8 +12,14 @@ from ..common import torch_support
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import RuntimeName, SuiteConfig
 from ..execution.suite_runner import (
-    run_graph_all_providers,
-    run_graph_pytorch,
+    GraphPlanner,
+    aiter_planner,
+    aiter_session,
+    hipdnn_planner,
+    pytorch_plan,
+    rocke_planner,
+    rocke_session,
+    run_graph,
     set_plugin_path,
 )
 from ..reporting.reporter import Reporter
@@ -31,35 +39,124 @@ class RuntimeStartupError(Exception):
         self.exit_code = exit_code
 
 
-def start_runtime(config: SuiteConfig, reporter: Reporter) -> GraphRunner:
-    """Check the runtime (and the reference provider); return the runner.
+def start_runtime(
+    config: SuiteConfig, reporter: Reporter, resources: ExitStack
+) -> GraphRunner:
+    """Check every selected runtime (and the reference provider); return the runner.
+
+    Each graph runs through the runtimes in ``config.runtimes`` order, and
+    every runtime adds its rows to the same graph result. The shared hipDNN
+    handle is destroyed when ``resources`` closes, so the caller decides
+    which state (the ``--fast`` MIOpen user database) outlives it.
 
     Raises:
-        RuntimeStartupError: runtime unavailable (exit 1) or an explicit
+        RuntimeStartupError: a runtime is unavailable (exit 1) or an explicit
             ``--engine`` that no loaded plugin provides (exit 2).
     """
+    # The reference-provider check and the other runtimes import torch. A ROCm
+    # torch wheel may preload another libhipdnn_backend, so bind the selected
+    # hipDNN frontend first. Defer reporting load errors until after the
+    # reference check, preserving its startup error when both are unavailable.
+    _check_plugin_paths(config)
+    if RuntimeName.HIPDNN in config.runtimes:
+        hipdnn, load_error = _load_hipdnn_bindings()
     _check_reference_provider(config)
-    if config.runtime is RuntimeName.PYTORCH:
-        # torch.cuda is the authoritative GPU check here: a CPU-only torch
-        # cannot run these benchmarks even when ROCm tools see a device.
-        if not torch_support.module_available():
-            raise RuntimeStartupError(
-                "--runtime pytorch: PyTorch is not importable; install a ROCm "
-                "or CUDA build of torch"
-            )
-        if not torch_support.gpu_available():
-            raise RuntimeStartupError(
-                "--runtime pytorch: PyTorch sees no GPU (torch.cuda.is_available() "
-                "is False); install a ROCm or CUDA build of torch"
-            )
-        return lambda path, graph_json, infos: run_graph_pytorch(
-            path, graph_json, infos, config, reporter
-        )
-
-    handle = _create_hipdnn_handle(config)
-    return lambda path, graph_json, infos: run_graph_all_providers(
-        path, graph_json, infos, config, handle, reporter
+    planners: List[GraphPlanner] = []
+    for runtime in config.runtimes:
+        if runtime is RuntimeName.HIPDNN:
+            handle = _create_hipdnn_handle(config, hipdnn, load_error)
+            if handle is not None:
+                resources.callback(hipdnn.destroy_handle, handle)
+            planners.append(hipdnn_planner(handle, prime_once=config.fast))
+        else:
+            planners.append(_STARTERS[runtime](config, reporter))
+    return lambda path, graph_json, infos: run_graph(
+        path, graph_json, infos, config, reporter, planners
     )
+
+
+def _start_pytorch(config: SuiteConfig, reporter: Reporter) -> GraphPlanner:
+    _check_torch_gpu("pytorch")
+    return pytorch_plan
+
+
+def _start_rocke(config: SuiteConfig, reporter: Reporter) -> GraphPlanner:
+    _check_torch_gpu("rocke")
+    if not torch_support.is_rocm_build():
+        raise RuntimeStartupError(
+            "--runtime rocke: rocKE kernels need a ROCm build of torch"
+        )
+    missing = [
+        name
+        for name in ("rocke", "kernels", "builders", "dispatch")
+        if importlib.util.find_spec(name) is None
+    ]
+    if missing:
+        raise RuntimeStartupError(
+            f"--runtime rocke: rocKE Python packages are not importable "
+            f"({', '.join(missing)}); run setup_env.py on Linux, or "
+            "pip install -e rocke/platform and rocke/library from "
+            "rocm-libraries/dnn-providers/hip-kernel-provider"
+        )
+    try:
+        session = rocke_session(config, reporter)
+    except (OSError, ValueError) as e:
+        raise RuntimeStartupError(
+            f"--runtime rocke: cannot read the rocKE descriptors: {e}"
+        ) from e
+    return rocke_planner(session)
+
+
+def _start_aiter(config: SuiteConfig, reporter: Reporter) -> GraphPlanner:
+    _check_torch_gpu("aiter")
+    if not torch_support.is_rocm_build():
+        raise RuntimeStartupError(
+            "--runtime aiter: AITER kernels need a ROCm build of torch"
+        )
+    # From the repository root, an uninstalled aiter/ submodule directory
+    # imports as a namespace package, which has no origin.
+    spec = importlib.util.find_spec("aiter")
+    if spec is None or spec.origin is None:
+        raise RuntimeStartupError(
+            "--runtime aiter: the aiter package is not importable; run "
+            "setup_env.py on Linux with ROCm torch, or `pip install "
+            "--config-settings editable_mode=compat -e aiter` from the "
+            "repository root"
+        )
+    try:
+        session = aiter_session()
+    except Exception as e:
+        raise RuntimeStartupError(
+            f"--runtime aiter: AITER does not load: {type(e).__name__}: {e}"
+        ) from e
+    return aiter_planner(session)
+
+
+#: Startup of each runtime except hipDNN, whose bindings must load before
+#: torch (see :func:`start_runtime`). A new runtime adds one entry here.
+_STARTERS: Dict[RuntimeName, Callable[[SuiteConfig, Reporter], GraphPlanner]] = {
+    RuntimeName.PYTORCH: _start_pytorch,
+    RuntimeName.ROCKE: _start_rocke,
+    RuntimeName.AITER: _start_aiter,
+}
+
+
+def _check_torch_gpu(runtime: str) -> None:
+    """Require a GPU-capable torch; torch.cuda is the authoritative check.
+
+    A CPU-only torch cannot run these benchmarks even when ROCm tools see a
+    device.
+    """
+    if not torch_support.module_available():
+        raise RuntimeStartupError(
+            f"--runtime {runtime}: PyTorch is not importable; install a ROCm "
+            "or CUDA build of torch"
+        )
+    if not torch_support.gpu_available():
+        raise RuntimeStartupError(
+            f"--runtime {runtime}: PyTorch sees no GPU (torch.cuda.is_available() "
+            "is False); install a ROCm or CUDA build of torch"
+        )
 
 
 def _check_reference_provider(config: SuiteConfig) -> None:
@@ -77,22 +174,35 @@ def _check_reference_provider(config: SuiteConfig) -> None:
         )
 
 
-def _create_hipdnn_handle(config: SuiteConfig) -> Any:
-    """Create the shared hipDNN handle; None when plugin paths are per engine.
-
-    Handle creation is the authoritative GPU/runtime check for hipDNN.
-    """
-    missing = [str(p) for p in config.plugin_paths or [] if not p.is_dir()]
-    if missing:
-        raise RuntimeStartupError(
-            f"hipDNN plugin path is not a directory: {', '.join(missing)} "
-            "(check --plugin-path)",
-            exit_code=2,
-        )
+def _load_hipdnn_bindings() -> tuple[Any, Optional[Exception]]:
+    """Load bindings before a ROCm torch reference probe can load its backend."""
     try:
         initialize_pip_rocm_runtime()
         import hipdnn_frontend as hipdnn
+    except (ImportError, OSError, RuntimeError) as e:
+        return None, e
+    return hipdnn, None
 
+
+def _create_hipdnn_handle(
+    config: SuiteConfig, hipdnn: Any, load_error: Optional[Exception]
+) -> Any:
+    """Create the shared hipDNN handle; None when plugin paths are per engine.
+
+    Handle creation is the authoritative GPU/runtime check for hipDNN. With
+    ``--fast`` the plugin path names one plugin library, so the handle loads
+    and initialises only that plugin.
+    """
+    if load_error is not None:
+        if isinstance(load_error, ImportError):
+            raise RuntimeStartupError(
+                f"hipdnn_frontend is not importable ({load_error}); install the hipDNN "
+                "Python bindings or use --runtime pytorch"
+            ) from load_error
+        raise RuntimeStartupError(
+            f"hipDNN handle creation failed: {load_error}"
+        ) from load_error
+    try:
         if config.plugin_paths is not None and len(config.plugin_paths) > 1:
             # The runner creates one handle per engine/plugin pair; check each
             # pair now so a bad engine or directory fails before any graph.
@@ -117,6 +227,40 @@ def _create_hipdnn_handle(config: SuiteConfig) -> Any:
     if config.engine_filter is not None:
         _check_engines_loaded(hipdnn, handle, config.engine_filter)
     return handle
+
+
+def _check_plugin_paths(config: SuiteConfig) -> None:
+    """Reject unusable ``--plugin-path`` entries before any runtime starts.
+
+    hipDNN takes a plugin directory, whose libraries all load, or one plugin
+    library file, which loads alone; with ``--fast`` the one path must be a
+    library file. rocKE reads the kernel descriptors under plugin
+    directories, so it rejects a file.
+    """
+    paths = config.plugin_paths or []
+    if RuntimeName.HIPDNN in config.runtimes:
+        unusable = [str(p) for p in paths if not (p.is_file() or p.is_dir())]
+        if unusable:
+            raise RuntimeStartupError(
+                "hipDNN plugin path is not a plugin directory or library file: "
+                f"{', '.join(unusable)} (check --plugin-path)",
+                exit_code=2,
+            )
+        if config.fast and not config.plugin_path.is_file():
+            raise RuntimeStartupError(
+                f"--fast: --plugin-path must name one plugin library file "
+                f"(for example .../hipdnn_plugins/engines/libmiopen_plugin.so); "
+                f"got {config.plugin_path}",
+                exit_code=2,
+            )
+    if RuntimeName.ROCKE in config.runtimes:
+        files = [str(p) for p in paths if p.is_file()]
+        if files:
+            raise RuntimeStartupError(
+                "--runtime rocke reads the kernel descriptors under plugin "
+                f"directories; --plugin-path names a file: {', '.join(files)}",
+                exit_code=2,
+            )
 
 
 def _check_engines_loaded(

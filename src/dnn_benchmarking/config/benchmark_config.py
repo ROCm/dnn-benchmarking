@@ -7,7 +7,7 @@ import argparse
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 class ReferenceProviderName(str, Enum):
@@ -17,11 +17,103 @@ class ReferenceProviderName(str, Enum):
     PYTORCH = "pytorch"
 
 
+class ReferencePrecision(str, Enum):
+    """Arithmetic of the reference outputs.
+
+    ``float64`` computes convolution graphs in float64 from the same inputs.
+    ``native`` computes every graph in its own data types, with the same
+    library kernels as the engines under test.
+    """
+
+    FLOAT64 = "float64"
+    NATIVE = "native"
+
+
 class RuntimeName(str, Enum):
-    """Runtimes that execute the graph."""
+    """Runtimes that execute the graph, in the order a run executes them."""
 
     HIPDNN = "hipdnn"
     PYTORCH = "pytorch"
+    ROCKE = "rocke"
+    AITER = "aiter"
+
+
+#: Options that only some runtimes honour. An option is accepted when at least
+#: one selected runtime honours it, and it applies to that runtime's rows only.
+#: A new runtime adds one entry here.
+RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
+    RuntimeName.HIPDNN: frozenset(
+        {
+            "--engine",
+            "--pmc",
+            "--trace",
+            "--perf",
+            "--roofline",
+            "--autotune",
+            "--oracle",
+            "--plugin-path",
+            "--validate pytorch",
+        }
+    ),
+    RuntimeName.PYTORCH: frozenset({"--oracle"}),
+    # --plugin-path locates the shipped rocKE descriptors.
+    RuntimeName.ROCKE: frozenset({"--plugin-path", "--validate pytorch"}),
+    RuntimeName.AITER: frozenset({"--validate pytorch"}),
+}
+
+
+class AiterRows(str, Enum):
+    """The AITER rows of each graph."""
+
+    #: ``--runtime aiter``: ``aiter:auto`` and every AITER backend that runs
+    #: the graph.
+    ALL = "all"
+    #: ``--runtime aiter:auto``: ``aiter:auto`` only, AITER's own backend
+    #: selection (out of the box).
+    AUTO = "auto"
+
+
+#: ``--runtime`` names that select one runtime with fewer rows.
+RUNTIME_VARIANTS: Dict[str, Tuple[RuntimeName, AiterRows]] = {
+    "aiter:auto": (RuntimeName.AITER, AiterRows.AUTO),
+}
+
+
+def parse_runtime_selection(value: Any) -> Tuple[Tuple[RuntimeName, ...], AiterRows]:
+    """Parse ``--runtime`` (one name or a comma list): runtimes and AITER rows.
+
+    The runtimes are in :class:`RuntimeName` order, not the typed order:
+    hipDNN loads its HIP runtime before torch does, and its rows exist before
+    a later runtime can fault the process. ``aiter:auto`` selects the AITER
+    runtime with only its ``aiter:auto`` row.
+    """
+    text = value.value if isinstance(value, RuntimeName) else str(value)
+    names = [part.strip() for part in text.split(",")]
+    selected = set()
+    aiter_rows = AiterRows.ALL
+    for name in names:
+        if name in RUNTIME_VARIANTS:
+            runtime, aiter_rows = RUNTIME_VARIANTS[name]
+        else:
+            try:
+                runtime = RuntimeName(name)
+            except ValueError as e:
+                choices = ", ".join(
+                    [*(r.value for r in RuntimeName), *RUNTIME_VARIANTS]
+                )
+                raise ValueError(
+                    f"must be one of: {choices}, or a comma list of them; got {text!r}"
+                ) from e
+        if runtime in selected:
+            raise ValueError(f"lists a runtime twice: {text!r}")
+        selected.add(runtime)
+    return tuple(name for name in RuntimeName if name in selected), aiter_rows
+
+
+def parse_runtimes(value: Any) -> Tuple[RuntimeName, ...]:
+    """The runtimes of ``--runtime``, in run order (see
+    :func:`parse_runtime_selection`)."""
+    return parse_runtime_selection(value)[0]
 
 
 class PyTorchSdpaBackendName(str, Enum):
@@ -60,8 +152,10 @@ def _normalize_pytorch_sdpa_settings(
     return selection, rocm_fa_library
 
 
-CACHE_MODE_CHOICES = ("warm", "cold")
+CACHE_MODE_CHOICES = ("warm", "cold", "rotate")
 
+INPUT_RECIPE_CHOICES = ("centered", "llm", "heavy_tail", "legacy", "zeros")
+INPUT_RECIPE_VERSION = 1
 
 PMC_SET_CHOICES = ("basic", "memory", "flops", "all")
 
@@ -97,6 +191,8 @@ class TimingPolicy:
     cache_mode: str = "warm"
     timing_block: int = 1
     stall_gate: bool = True
+    stall_fallback_reason: Optional[str] = None
+    rotate_buffers: int = 0
 
     def __post_init__(self) -> None:
         """Validate loop bounds and the cache mode; messages name CLI flags."""
@@ -115,8 +211,16 @@ class TimingPolicy:
         if self.timing_block <= 0:
             raise ValueError("--timing-block must be >= 1")
         if self.timing_block > 1 and self.cache_mode == "cold":
-            # A flush before a block of N leaves only the first execution cold.
-            raise ValueError("--cache-mode cold requires --timing-block 1")
+            # A flush before a block of N leaves only the first execution cold;
+            # use --cache-mode rotate for cold block timing.
+            raise ValueError(
+                "--cache-mode cold requires --timing-block 1 "
+                "(use --cache-mode rotate for cold block timing)"
+            )
+        if self.rotate_buffers < 0 or self.rotate_buffers == 1:
+            raise ValueError("--rotate-buffers must be 0 (auto) or >= 2")
+        if self.rotate_buffers > 0 and self.cache_mode != "rotate":
+            raise ValueError("--rotate-buffers requires --cache-mode rotate")
 
 
 @dataclass
@@ -129,11 +233,14 @@ class ValidationConfig:
             is set, it is used for both; if neither is set, validation uses
             dtype-aware defaults.
         atol: Optional absolute tolerance override.
+        precision: Arithmetic of the reference for graphs that support
+            float64 (see ``pytorch_ops.float64_reference_supported``).
     """
 
     provider: ReferenceProviderName = ReferenceProviderName.NONE
     rtol: Optional[float] = None
     atol: Optional[float] = None
+    precision: ReferencePrecision = ReferencePrecision.FLOAT64
 
     def __post_init__(self) -> None:
         """Validate and normalize configuration values."""
@@ -141,6 +248,12 @@ class ValidationConfig:
             self.provider = ReferenceProviderName(self.provider)
         except ValueError as e:
             raise ValueError(_one_of("--validate", ReferenceProviderName)) from e
+        try:
+            self.precision = ReferencePrecision(self.precision)
+        except ValueError as e:
+            raise ValueError(
+                _one_of("--reference-precision", ReferencePrecision)
+            ) from e
         if self.rtol is not None and self.rtol < 0:
             raise ValueError("--rtol must be >= 0")
         if self.atol is not None and self.atol < 0:
@@ -304,13 +417,24 @@ class SuiteConfig:
             an isolated subprocess. Cannot be combined with ``autotune``.
         metrics: Metric collection configuration. Defaults to the always-on
             probes and no extra runs.
-        runtime: Runtime that executes the graph (``hipdnn`` runs discovered
-            engine plugins, ``pytorch`` runs the graph through the PyTorch executor as a single
-            engine row per graph).
+        runtime: Runtime, or comma list of runtimes, that executes each graph
+            (``hipdnn`` runs discovered engine plugins, ``pytorch`` runs the
+            graph through the PyTorch executor as a single engine row,
+            ``rocke`` launches rocKE kernels directly (SDPA forward today),
+            one row per kernel; ``aiter`` launches AITER SDPA forward
+            kernels directly, one row per backend, and ``aiter:auto`` only
+            AITER's own selection). Several runtimes add
+            their rows to the same graph. After ``__post_init__`` it holds
+            the first runtime and ``runtimes`` holds all of them.
         pytorch_sdpa_backend: Strict PyTorch SDPA category selection for
             PyTorch timing or reference execution.
         pytorch_rocm_fa_library: Optional ROCm Flash Attention implementation
             preference forwarded to PyTorch with the Flash category.
+        pytorch_dispatch: Record each PyTorch plan's ``dispatch`` object
+            (SDPA backend and GPU kernels) with one untimed torch.profiler
+            launch. Off by default: torch.profiler runs one session per
+            process, and PyTorch has no public check that sees a session
+            that another thread started.
     """
 
     warmup_iters: int = 10
@@ -322,41 +446,71 @@ class SuiteConfig:
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
     validation: ValidationConfig = field(default_factory=ValidationConfig)
     plugin_paths: Optional[List[Path]] = None
+    #: One runtime name or a comma list (``hipdnn,rocke``). ``__post_init__``
+    #: sets ``runtimes`` from it and keeps the first of them here.
     runtime: RuntimeName = RuntimeName.HIPDNN
     pytorch_sdpa_backend: PyTorchSdpaBackendName = PyTorchSdpaBackendName.DEFAULT
     pytorch_rocm_fa_library: Optional[str] = None
+    pytorch_dispatch: bool = False
     #: Sample every knob-filtered candidate on first execute and cache the
     #: winner (HIPDNN_FORCE_BENCHMARKING=1). Off, an engine serves its cold
     #: heuristic's rank-0 pick, so the table measures the heuristic rather than
     #: what the shipped kernel set can deliver.
     autotune: bool = False
-    #: Per-run HIPDNN_CACHE_DIR. The winner cache is on disk and outlives the
-    #: job; reads are not gated on benchmarking while writes are, so without an
-    #: explicit empty root an untuned phase can replay a previous tuned ranking.
-    hipdnn_cache_dir: Optional[str] = None
+    #: ``--benchmark-work-dir``: compile caches and the kept OOTB and tuned
+    #: selection states (``common.work_dir``). ``None``: the default work dir.
+    benchmark_work_dir: Optional[str] = None
+    #: Run this command on a new, empty selection state in the system
+    #: temporary directory instead of a kept one (``common.work_dir``).
+    fresh_state: bool = False
+    #: Wall-clock limit in seconds of each tuned child (one per hipDNN or
+    #: PyTorch row); 0: none. Finite by default, so a hung search costs one
+    #: row, not the run.
+    oracle_timeout_s: int = 1800
+    #: Run every graph through one engine in this process: one hipDNN handle
+    #: with only the plugin under test loaded, primed once, on the kept OOTB
+    #: selection state of the work dir (``common.work_dir``). Needs one
+    #: ``--engine`` and a ``--plugin-path`` that names its plugin library.
+    fast: bool = False
     #: Summed device-time budget per timed loop (0 = fixed iteration count).
     min_time_ms: float = 0.0
-    #: ``warm`` or ``cold`` (flush L2/MALL before each timed iteration).
+    #: ``warm``, ``cold`` (read-only capacity sweep), or ``rotate`` (I/O ring).
     cache_mode: str = "warm"
+    #: Rotating buffer ring size when ``cache_mode == "rotate"`` (0 = auto).
+    rotate_buffers: int = 0
     #: Executions per timed sample (rocKE block timing when > 1).
     timing_block: int = 1
+    #: Named input-value generation recipe (see INPUT_RECIPE_CHOICES).
+    input_recipe: str = "centered"
     #: Suppress progress output; tables and the summary still print.
     quiet: bool = False
     #: Write the JSON result without whitespace (default: one-space indent).
     compact_json: bool = False
+    #: Allow stall-gated timing (``TimingPolicy.stall_gate``). Not a public
+    #: option: the tuned-PyTorch child gets the parent's value through the
+    #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
+    stall_gate: bool = True
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
+    #: Every selected runtime, in run order (see :func:`parse_runtimes`).
+    runtimes: Tuple[RuntimeName, ...] = field(init=False)
+    #: The AITER rows of each graph; ``aiter:auto`` in ``--runtime`` selects
+    #: :attr:`AiterRows.AUTO`.
+    aiter_rows: AiterRows = field(init=False)
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "SuiteConfig":
         """Build a suite config from merged CLI/config-file arguments.
 
         ``args`` must hold every public option (``apply_config_file`` merges
-        the defaults). hipDNN runs without ``--plugin-path`` fall back to the
-        ROCm install's plugin directory.
+        the defaults). hipDNN and rocKE runs without ``--plugin-path`` fall
+        back to the ROCm install's plugin directory; rocKE reads the
+        hip-kernel-provider descriptors there.
         """
         plugin_paths = args.plugin_path
-        if plugin_paths is None and args.runtime != RuntimeName.PYTORCH:
+        if plugin_paths is None and {RuntimeName.HIPDNN, RuntimeName.ROCKE} & set(
+            parse_runtimes(args.runtime)
+        ):
             from ..common.rocm_runtime import default_hipdnn_plugin_paths
 
             plugin_paths = default_hipdnn_plugin_paths()
@@ -365,8 +519,10 @@ class SuiteConfig:
             benchmark_iters=args.iters,
             min_time_ms=args.min_time_ms,
             cache_mode=args.cache_mode,
+            rotate_buffers=getattr(args, "rotate_buffers", 0),
             timing_block=args.timing_block,
             seed=args.seed,
+            input_recipe=getattr(args, "input_recipe", "centered"),
             engine_filter=args.engine,
             verbose=args.verbose,
             quiet=args.quiet,
@@ -383,20 +539,32 @@ class SuiteConfig:
                 profiling_timeout_s=args.profiling_timeout,
             ),
             validation=ValidationConfig(
-                provider=args.validate, rtol=args.rtol, atol=args.atol
+                provider=args.validate,
+                rtol=args.rtol,
+                atol=args.atol,
+                precision=args.reference_precision,
             ),
             plugin_paths=plugin_paths,
             runtime=args.runtime,
             pytorch_sdpa_backend=args.pytorch_sdpa_backend,
             pytorch_rocm_fa_library=args.pytorch_rocm_fa_library,
+            pytorch_dispatch=args.pytorch_dispatch,
             autotune=args.autotune,
-            hipdnn_cache_dir=(
-                str(args.hipdnn_cache_dir) if args.hipdnn_cache_dir else None
+            benchmark_work_dir=(
+                str(args.benchmark_work_dir) if args.benchmark_work_dir else None
             ),
+            fresh_state=args.fresh_state,
+            oracle_timeout_s=args.oracle_timeout,
+            fast=args.fast,
+            stall_gate=args.stall_gate,
         )
 
     def __post_init__(self) -> None:
         """Validate values and cross-field constraints; messages name CLI flags."""
+        if self.input_recipe not in INPUT_RECIPE_CHOICES:
+            raise ValueError(
+                "--input-recipe must be one of: " + ", ".join(INPUT_RECIPE_CHOICES)
+            )
         self.timing_policy = TimingPolicy(
             warmup_iters=self.warmup_iters,
             iters=self.benchmark_iters,
@@ -404,6 +572,8 @@ class SuiteConfig:
             max_iters=max(TimingPolicy.max_iters, self.benchmark_iters),
             cache_mode=self.cache_mode,
             timing_block=self.timing_block,
+            stall_gate=self.stall_gate,
+            rotate_buffers=self.rotate_buffers,
         )
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
@@ -422,15 +592,21 @@ class SuiteConfig:
                         "--plugin-path entry count must be 1 or match --engine count"
                     )
         try:
-            self.runtime = RuntimeName(self.runtime)
+            self.runtimes, self.aiter_rows = parse_runtime_selection(self.runtime)
         except ValueError as e:
-            raise ValueError(_one_of("--runtime", RuntimeName)) from e
+            raise ValueError(f"--runtime {e}") from e
+        self.runtime = self.runtimes[0]
         if self.oracle and self.autotune:
             # --autotune sets HIPDNN_FORCE_BENCHMARKING=1, which providers apply
             # over the knob, so the OOTB plan would be tuned too.
             raise ValueError(
                 "--oracle and --autotune cannot be combined: --autotune tunes "
                 "the OOTB plan too, so the comparison would measure nothing"
+            )
+        if self.oracle_timeout_s < 0:
+            raise ValueError(
+                f"--oracle-timeout must be >= 0 (0 disables); "
+                f"got {self.oracle_timeout_s}"
             )
         (
             self.pytorch_sdpa_backend,
@@ -439,27 +615,60 @@ class SuiteConfig:
             self.pytorch_sdpa_backend,
             self.pytorch_rocm_fa_library,
         )
-        if self.runtime is RuntimeName.PYTORCH:
-            rejected = [
-                ("--engine", self.engine_filter is not None),
-                ("--plugin-path", self.plugin_paths is not None),
-                (
-                    "--validate pytorch",
-                    self.validation.provider is ReferenceProviderName.PYTORCH,
-                ),
-                ("--pmc", self.metrics.pmc_set is not None),
-                ("--trace", self.metrics.trace),
-                ("--perf", self.metrics.perf),
-                ("--roofline", self.metrics.roofline),
-                ("--autotune", self.autotune),
-                ("--hipdnn-cache-dir", self.hipdnn_cache_dir is not None),
-            ]
-            flags = [flag for flag, present in rejected if present]
-            if flags:
-                raise ValueError(
-                    f"{', '.join(flags)} not supported with --runtime pytorch "
-                    "(hipDNN-only options)"
-                )
+        runtime_options = [
+            ("--engine", self.engine_filter is not None),
+            ("--pmc", self.metrics.pmc_set is not None),
+            ("--trace", self.metrics.trace),
+            ("--perf", self.metrics.perf),
+            ("--roofline", self.metrics.roofline),
+            ("--autotune", self.autotune),
+            ("--oracle", self.oracle),
+            ("--plugin-path", self.plugin_paths is not None),
+            (
+                "--validate pytorch",
+                self.validation.provider is ReferenceProviderName.PYTORCH,
+            ),
+        ]
+        honoured = frozenset().union(*(RUNTIME_OPTIONS[r] for r in self.runtimes))
+        flags = [f for f, present in runtime_options if present and f not in honoured]
+        if (
+            RuntimeName.PYTORCH in self.runtimes
+            and self.validation.provider is ReferenceProviderName.PYTORCH
+        ):
+            # The reference row would time the same PyTorch graph again.
+            flags.append("--validate pytorch")
+        if flags:
+            names = ",".join(r.value for r in self.runtimes)
+            raise ValueError(
+                f"{', '.join(dict.fromkeys(flags))} not supported with "
+                f"--runtime {names}"
+            )
+        if self.fast:
+            self._check_fast()
+
+    def _check_fast(self) -> None:
+        """Reject what ``--fast`` cannot do in one process with one engine.
+
+        Validation, the oracle and profiling need torch or other processes.
+        """
+        rejected = [
+            ("--validate", self.validation.enabled),
+            ("--oracle", self.oracle),
+            ("--pmc", self.metrics.pmc_set is not None),
+            ("--trace", self.metrics.trace),
+            ("--perf", self.metrics.perf),
+            ("--roofline", self.metrics.roofline),
+            ("--runtime other than hipdnn", self.runtimes != (RuntimeName.HIPDNN,)),
+        ]
+        flags = [flag for flag, present in rejected if present]
+        if flags:
+            raise ValueError(f"{', '.join(flags)} not supported with --fast")
+        if self.engine_filter is None or len(self.engine_filter) != 1:
+            raise ValueError("--fast requires exactly one --engine")
+        if self.plugin_paths is None or len(self.plugin_paths) != 1:
+            raise ValueError(
+                "--fast requires --plugin-path to name one plugin library file"
+            )
 
     @property
     def plugin_path(self) -> Optional[Path]:

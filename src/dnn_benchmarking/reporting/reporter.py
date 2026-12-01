@@ -9,6 +9,7 @@ line left open on a TTY is always terminated before anything else is
 written, including ``warn_once`` diagnostics routed through the sink.
 """
 
+import math
 import shutil
 import sys
 import textwrap
@@ -86,6 +87,8 @@ def _unit(ms: float) -> Tuple[float, str]:
 
 def _fmt_time(ms: float) -> str:
     """Per-launch time with an automatic µs/ms/s unit."""
+    if not math.isfinite(ms):
+        return "-"
     scale, suffix = _unit(ms)
     digits = 2 if suffix == "µs" else 3
     return f"{ms * scale:.{digits}f} {suffix}"
@@ -93,12 +96,20 @@ def _fmt_time(ms: float) -> str:
 
 def _fmt_duration(ms: float) -> str:
     """Wall-clock cost (setup, build): 2 significant digits below 10 ms."""
+    if not math.isfinite(ms):
+        return "-"
     if ms < 10:
         return f"{ms:.2g} ms"
     return f"{ms:.0f} ms" if ms < 1e3 else f"{ms / 1e3:.1f} s"
 
 
-def _iqr_pct(stats: BenchmarkStats) -> float:
+def _iqr_pct(stats: BenchmarkStats) -> Optional[float]:
+    if (
+        not math.isfinite(stats.median_ms)
+        or not math.isfinite(stats.p25_ms)
+        or not math.isfinite(stats.p75_ms)
+    ):
+        return None
     return stats.iqr_ms / stats.median_ms * 100 if stats.median_ms > 0 else 0.0
 
 
@@ -132,13 +143,30 @@ def _oracle_state(pe: ProviderEngineResult) -> Optional[str]:
         # One fixed configuration: the ratio is run-to-run noise.
         return "no-search"
     if timing_modes_differ(pe):
-        # Event-timed OOTB against stall-gated tuned: not one measurement.
+        # One plan fell back to events timing: not one measurement.
         return "mixed-timing"
     if oracle_speedup(pe) is not None:
         return None
     if pe.oracle_error is not None:
         return "failed"
     return "n/a"
+
+
+def _dispatch_lines(dispatch: Optional[Dict[str, Any]]) -> List[str]:
+    """The SDPA backend and the GPU kernels that a PyTorch plan ran."""
+    if dispatch is None:
+        return []
+    lines = []
+    backend = dispatch["sdpa_backend"]
+    if backend is not None:
+        library = dispatch["fa_library"]
+        lines.append(f"sdpa {backend}" + (f" ({library})" if library else ""))
+    kernels = dispatch["kernels"]
+    if kernels is None:
+        lines.append("kernels not recorded")
+    else:
+        lines.extend(f"kernel {name}" for name in kernels)
+    return lines
 
 
 class Reporter:
@@ -264,7 +292,9 @@ class Reporter:
             parts.append(_fmt_time(kernel.median_ms))
         detail = []
         if kernel is not None:
-            detail.append(f"iqr {_iqr_pct(kernel):.1f}%")
+            iqr = _iqr_pct(kernel)
+            if iqr is not None:
+                detail.append(f"iqr {iqr:.1f}%")
         if pe.ootb.timing is not None:
             detail.append(f"setup {_fmt_duration(pe.ootb.timing.first_call_ms)}")
         elif pe.elapsed_time_ms:
@@ -313,7 +343,7 @@ class Reporter:
             f"Timing:  warmup {rc['warmup_iters']}, iters {rc['iters']} "
             f"(min-time {rc['min_time_ms']:g} ms), cache {rc['cache_mode']}, "
             + (f"block {block} launches/sample, " if block > 1 else "")
-            + f"seed {rc['seed']}, runtime {rc['runtime']}"
+            + f"seed {rc['seed']}, runtime {','.join(rc.get('runtimes') or [rc['runtime']])}"
         )
         self._print()
 
@@ -377,10 +407,12 @@ class Reporter:
         gr = graph_result
         title = gr.graph_name
         stem = Path(gr.graph_path).stem
-        if stem != gr.graph_name:
+        if stem not in (gr.graph_name, gr.graph_id):
             # The progress line announced the file stem; show both to link them.
+            # A file named by its graph_id needs no stem: the id follows.
             title = f"{stem} ({gr.graph_name})"
-        self._print(title + (f"  [{gr.graph_id}]" if gr.graph_id else ""))
+        # The console shows a 12-character prefix; the result file has the full id.
+        self._print(title + (f"  [{gr.graph_id[:12]}]" if gr.graph_id else ""))
         if gr.error:
             self._print(_clip(f"  graph error: {_one_line(gr.error)}", _width()))
         elif gr.status == "no_engines":
@@ -391,34 +423,45 @@ class Reporter:
             return
 
         rows = gr.results
-        best_candidates = [
-            pe.ootb.gpu_kernel_stats.median_ms
+        has_validated_engine = any(
+            pe.role == "engine" and pe.verdict in ("passed", "failed") for pe in rows
+        )
+        eligible_verdicts = (
+            ("passed",) if has_validated_engine else ("passed", "unchecked")
+        )
+        eligible_rows = [
+            pe
             for pe in rows
             if pe.role == "engine"
-            and pe.verdict in ("passed", "unchecked")
+            and pe.verdict in eligible_verdicts
             and pe.ootb.gpu_kernel_stats is not None
+            and math.isfinite(pe.ootb.gpu_kernel_stats.median_ms)
             and pe.ootb.gpu_kernel_stats.median_ms > 0
         ]
-        best = min(best_candidates) if best_candidates else None
+        eligible_modes = {
+            (pe.ootb.timing.mode, pe.ootb.timing.launch_mode)
+            for pe in eligible_rows
+            if pe.ootb.timing is not None
+        }
+        best = (
+            min(pe.ootb.gpu_kernel_stats.median_ms for pe in eligible_rows)
+            if eligible_rows and len(eligible_modes) <= 1
+            else None
+        )
         with_oracle = any(pe.oracle is not None or pe.oracle_error for pe in rows)
+
+        def iqr_cell(pe: ProviderEngineResult) -> str:
+            if pe.ootb.gpu_kernel_stats is None:
+                return "-"
+            pct = _iqr_pct(pe.ootb.gpu_kernel_stats)
+            return "-" if pct is None else f"{pct:.1f}"
 
         # (header, right-aligned, cells)
         columns: List[Tuple[str, bool, List[str]]] = [
             ("engine", False, [_display_name(pe) for pe in rows]),
             ("verdict", False, [pe.verdict for pe in rows]),
             ("kernel_med", True, [self._kernel_cell(pe) for pe in rows]),
-            (
-                "iqr%",
-                True,
-                [
-                    (
-                        "-"
-                        if pe.ootb.gpu_kernel_stats is None
-                        else f"{_iqr_pct(pe.ootb.gpu_kernel_stats):.1f}"
-                    )
-                    for pe in rows
-                ],
-            ),
+            ("iqr%", True, [iqr_cell(pe) for pe in rows]),
             (
                 "submit",
                 True,
@@ -444,7 +487,11 @@ class Reporter:
                     for pe in rows
                 ],
             ),
-            ("vs_best", True, [self._vs_best_cell(pe, best) for pe in rows]),
+            (
+                "vs_best",
+                True,
+                [self._vs_best_cell(pe, best, eligible_verdicts) for pe in rows],
+            ),
         ]
         if with_oracle:
             columns.append(("oracle", True, [self._oracle_cell(pe) for pe in rows]))
@@ -484,23 +531,35 @@ class Reporter:
 
     @staticmethod
     def _legend(rows: Sequence[ProviderEngineResult]) -> str:
-        timing = next(
-            (pe.ootb.timing for pe in rows if pe.ootb.timing is not None), None
+        pairs = list(
+            dict.fromkeys(
+                (pe.ootb.timing.mode, pe.ootb.timing.launch_mode)
+                for pe in rows
+                if pe.ootb.timing is not None
+            )
         )
-        how = (
-            f" ({_TIMING_MODE_LABEL.get(timing.mode, timing.mode)})"
-            if timing is not None
-            else ""
-        )
+        if len(pairs) > 1:
+            distinct_launches = {lm for _, lm in pairs}
+            labels = [
+                f"{m}/{lm}" if len(distinct_launches) > 1 else m for m, lm in pairs
+            ]
+            how = f" (mixed modes: {', '.join(labels)})"
+        elif len(pairs) == 1:
+            mode, launch = pairs[0]
+            label = _TIMING_MODE_LABEL.get(mode, mode)
+            how = f" ({label}, {launch})" if launch != "raw" else f" ({label})"
+        else:
+            how = ""
         return (
-            f"  kernel_med = median device time per launch{how}; "
-            "submit = host enqueue time; vs_best = best median / row median; * = noisy"
+            f"  kernel_med = median device event span per launch{how}; "
+            "submit = host enqueue time; tflops/gbps = graph-normalized rates; "
+            "vs_best = best median / row median; * = noisy or outlier"
         )
 
     @staticmethod
     def _kernel_cell(pe: ProviderEngineResult) -> str:
         stats = pe.ootb.gpu_kernel_stats
-        if stats is None:
+        if stats is None or not math.isfinite(stats.median_ms):
             return "- "
         # Always one marker column so the numbers stay aligned.
         return _fmt_time(stats.median_ms) + ("*" if noise_warnings(stats) else " ")
@@ -512,14 +571,19 @@ class Reporter:
         return f"{pe.ootb.derived_tflops_per_s:.2f}"
 
     @staticmethod
-    def _vs_best_cell(pe: ProviderEngineResult, best: Optional[float]) -> str:
+    def _vs_best_cell(
+        pe: ProviderEngineResult,
+        best: Optional[float],
+        eligible_verdicts: Tuple[str, ...] = ("passed", "unchecked"),
+    ) -> str:
         if pe.role == "reference":
             return "ref"
         stats = pe.ootb.gpu_kernel_stats
         if (
             best is None
-            or pe.verdict not in ("passed", "unchecked")  # best_candidates' rule
+            or pe.verdict not in eligible_verdicts
             or stats is None
+            or not math.isfinite(stats.median_ms)
             or stats.median_ms <= 0
         ):
             return "-"
@@ -552,7 +616,8 @@ class Reporter:
             self._print()
 
     def _detail_lines(self, pe: ProviderEngineResult) -> List[str]:
-        hex_id = engine_id_hex(pe.engine_id)
+        # A rocKE row's string ID is its name, which the title already shows.
+        hex_id = engine_id_hex(pe.engine_id) if isinstance(pe.engine_id, int) else None
         title = _display_name(pe) + (f" ({hex_id})" if hex_id else "")
         if pe.role == "reference":
             title += "  [reference]"
@@ -578,11 +643,29 @@ class Reporter:
         if pe.ootb.timing is not None:
             t = pe.ootb.timing
             text = f"{t.mode}/{t.timer}, warmup {t.warmup_iters}"
+            if (
+                t.requested_warmup_iters is not None
+                and t.requested_warmup_iters != t.warmup_iters
+            ):
+                text += f" (requested {t.requested_warmup_iters})"
+            if t.launch_mode != "raw":
+                text += f", launch {t.launch_mode}"
+            if t.flush_method:
+                size = (
+                    f" {_fmt_mib(t.flush_bytes / 2**20)}"
+                    if t.flush_bytes is not None
+                    else ""
+                )
+                text += f", flush {t.flush_method}{size}"
+            if t.rotated_buffers > 1:
+                text += f", rotated {t.rotated_buffers}x"
             if t.capped:
                 text += ", capped at max iters"
             if t.fallback_reason:
                 text += f", fallback: {t.fallback_reason}"
             add("timing", text)
+            if t.timed_work_notes:
+                add("timed work", ", ".join(t.timed_work_notes))
         lines.extend(self._stats_lines(pe))
         clocks = self._clocks_text(pe.clocks_after)
         if clocks:
@@ -592,6 +675,8 @@ class Reporter:
             add("metrics", metrics)
         if pe.ootb.correctness is not None and pe.role == "engine":
             add("correctness", self._correctness_text(pe))
+        for line in _dispatch_lines(pe.ootb.dispatch):
+            add("dispatch", line)
         for line in self._oracle_lines(pe):
             add("oracle", line)
         for line in self._profiling_lines(pe.extra_metrics or {}):
@@ -699,6 +784,7 @@ class Reporter:
             )
         if o.derived_tflops_per_s is not None:
             lines.append(f"throughput {o.derived_tflops_per_s:.3f} TFLOP/s tuned")
+        lines.extend(f"dispatch: {line}" for line in _dispatch_lines(o.dispatch))
         return lines
 
     @staticmethod

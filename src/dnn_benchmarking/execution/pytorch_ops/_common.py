@@ -4,7 +4,18 @@
 """Shared tensor and graph-node helpers for PyTorch reference handlers."""
 
 from math import prod
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Hashable,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    TypeVar,
+)
 
 import torch
 
@@ -34,8 +45,11 @@ __all__ = [
     "_strip_leading_singletons",
     "_sum_to_shape",
     "_host_ints",
+    "_replay_constant",
     "ReplayTensors",
 ]
+
+_T = TypeVar("_T")
 
 
 class ReplayTensors(dict):
@@ -57,6 +71,9 @@ class ReplayTensors(dict):
         super().__init__(*args, **kwargs)
         self._scalar_cache: Dict[int, float] = {}
         self._int_cache: Dict[int, List[int]] = {}
+        self._derived_cache: Dict[Hashable, Any] = {}
+        self.notes: List[str] = []
+        self.timed_work_notes: List[str] = []
 
     def host_ints(self, uid: int) -> List[int]:
         """Return tensor ``uid`` flattened to host ints, resolved once."""
@@ -65,6 +82,27 @@ class ReplayTensors(dict):
             cached = [int(x) for x in self[uid].flatten().tolist()]
             self._int_cache[uid] = cached
         return cached
+
+    def derived(self, key: Hashable, build: Callable[[], _T]) -> _T:
+        """Return ``build()`` for ``key``, built once on the first call.
+
+        Holds handler setup derived only from constant inputs (layout
+        emulation, masks), so timed iterations do not repeat it.
+        """
+        if key not in self._derived_cache:
+            self._derived_cache[key] = build()
+        return self._derived_cache[key]
+
+    def note(self, text: str) -> None:
+        """Record a row warning found while priming (a handler's runtime
+        finding that static graph metadata cannot show). Repeats are dropped."""
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def timed_work_note(self, text: str) -> None:
+        """Record extra runtime work that runs inside each timed iteration."""
+        if text not in self.timed_work_notes:
+            self.timed_work_notes.append(text)
 
 
 def _as_tuple(
@@ -102,9 +140,12 @@ def _node_uid(
         section = _node_section(node, section_name)
         if key in section and section[key] is not None:
             return int(section[key])
-    attrs = _node_section(node, "attributes")
-    if key in attrs and attrs[key] is not None:
-        return int(attrs[key])
+    # Same sections as the variable-length operand reader (graph/varlen.py),
+    # so a key is found or missed the same way by every SDPA check.
+    for fallback in ("attributes", "parameters"):
+        section = _node_section(node, fallback)
+        if key in section and section[key] is not None:
+            return int(section[key])
     if key in node and node[key] is not None:
         return int(node[key])
     if required:
@@ -265,6 +306,15 @@ def _host_ints(
     if isinstance(tensors, ReplayTensors):
         return tensors.host_ints(uid)
     return [int(x) for x in tensor.flatten().tolist()]
+
+
+def _replay_constant(
+    tensors: Dict[int, torch.Tensor], key: Hashable, build: Callable[[], _T]
+) -> _T:
+    """``build()`` once per replay map; every call on a plain dict."""
+    if isinstance(tensors, ReplayTensors):
+        return tensors.derived(key, build)
+    return build()
 
 
 def _numel(shape: Sequence[int]) -> int:

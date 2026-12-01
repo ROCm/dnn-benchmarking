@@ -1,45 +1,96 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Per-graph engine iteration: one timed row per engine (plus PyTorch rows).
+"""Per-graph row iteration: every selected runtime adds its rows to the graph.
 
-Uses explicit ``--engine`` IDs in caller order when provided; otherwise
-discovers ranked engine IDs for the graph via ``Graph.get_ranked_engine_ids``.
-Every row is timed by ``timing.measure`` (through the executors) and, with
-``--validate``, compared against reference outputs computed once per graph.
+Each runtime turns a graph into a :class:`RuntimePlan` (its engines, or why
+none applies) before inputs exist. :func:`run_graph` then generates inputs and
+the ``--validate`` reference once, and appends each runtime's rows in run
+order. Every row is timed by ``timing.measure`` (through the executors).
 """
 
+from contextlib import ExitStack
 import copy
+import gc
 import json
-from dataclasses import dataclass, replace
+import re
+import sys
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
-from ..common.exceptions import UnsupportedGraphError
-from ..config.benchmark_config import PyTorchSdpaBackendName, SuiteConfig
-from ..execution.buffer_manager import BufferManager, generate_input_data
+from ..common import torch_support
+from ..common.exceptions import ExecutionError, UnsupportedGraphError
+from ..config.benchmark_config import (
+    AiterRows,
+    PyTorchSdpaBackendName,
+    ReferencePrecision,
+    SuiteConfig,
+    TimingPolicy,
+)
+from ..execution.buffer_manager import (
+    BufferManager,
+    buffer_set_bytes,
+    generate_input_data,
+    input_fingerprint,
+)
 from ..execution.executor import Executor
-from ..execution.timing import Measurement, StallFallbackError, Timer
+from ..execution.timing import (
+    MIXED_MODE_RERUN_REASON,
+    STALL_RERUN_REASON,
+    Measurement,
+    MixedModeFallbackError,
+    StallFallbackError,
+    Timer,
+    _detect_flush_bytes,
+    measure,
+    query_free_vram_bytes,
+)
 from ..graph.tensor_info import TensorInfo
+from ..graph.varlen import resolve_varlen_layouts
 from ..metrics import GpuSmiProbe, compute_flops, compute_io_bytes, derive_throughputs
+from ..metrics.analytical import ANALYTICAL_FORMULA_VERSION
 from ..metrics._diagnostic import warn_once
 from ..reporting.reporter import Reporter
-from ..reporting.statistics import BenchmarkStats, TimingInfo, noise_warnings
+from ..reporting.statistics import (
+    BenchmarkStats,
+    TimingInfo,
+    host_bound_warnings,
+    noise_warnings,
+)
 from ..reporting.suite_results import (
+    CorrectnessResult,
     GraphResult,
     ProviderEngineResult,
     engine_id_hex,
     graph_id_for,
 )
 from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRegistry
-from .correctness import check_correctness, mismatch
-from .oracle import (
-    build_tuned_plan,
-    run_pytorch_tuned,
-    run_tuned_plan,
-    tuned_in_process,
+from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
+from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
+from .oracle import run_hipdnn_tuned, run_pytorch_tuned
+from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .rocke_sdpa import (
+    Catalog,
+    RockeKernel,
+    SdpaProblem,
+    auto_kernel,
+    catalog_kernels,
+    sdpa_problem,
 )
+from .sdpa_dropout import RngDump, find_rng_dump, philox_without_dump
+from .sdpa_graph import DenseSdpa
 
 
 @dataclass
@@ -53,12 +104,89 @@ class _GraphContext:
     config: SuiteConfig
     reporter: Reporter
     input_data: Dict[int, Any]
+    input_fingerprint: Optional[str] = None
     flops: Optional[int] = None
     io_bytes: Optional[int] = None
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None
     reference_error: Optional[str] = None
+    # Set when validation was skipped on purpose (rows stay unchecked).
+    validation_skip_reason: Optional[str] = None
+    # The rng_dump output of a Philox dropout graph: each engine row is graded
+    # against a reference built from its own dump.
+    philox: Optional[RngDump] = None
     graph_json_str: str = ""  # hipDNN runs only
-    graph_id: str = ""  # hipDNN runs only
+
+
+#: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
+#: Leaves headroom for workspaces, allocator fragmentation and kernel scratch.
+_ROTATE_VRAM_FRACTION = 0.6
+_ROTATE_MAX_SETS = 256
+
+
+def _rotate_count(
+    ctx: _GraphContext,
+    timer: str = "hip",
+    *,
+    reserve_bytes: int = 0,
+    warnings: Optional[List[str]] = None,
+) -> int:
+    """Number of independent I/O buffer sets for ``--cache-mode rotate``.
+
+    Auto-sized rings target the active GPU's calibrated cache-eviction size
+    (``_detect_flush_bytes``) and clamp to stay within ``_ROTATE_VRAM_FRACTION``
+    of currently free VRAM. Raises :class:`ExecutionError` when the requested
+    or minimum 2-set ring would exceed the safe VRAM budget.
+    """
+    if ctx.config.cache_mode != "rotate":
+        return 1
+    per_set = buffer_set_bytes(ctx.tensor_infos)
+    free_vram = query_free_vram_bytes(timer)
+    budget: Optional[int] = None
+    if free_vram is not None:
+        budget = max(
+            0, int((free_vram - max(0, reserve_bytes)) * _ROTATE_VRAM_FRACTION)
+        )
+    mib = float(1 << 20)
+
+    if ctx.config.rotate_buffers >= 2:
+        requested = ctx.config.rotate_buffers
+        if budget is not None and per_set > 0:
+            max_fit = budget // per_set
+            if requested > max_fit:
+                hint = (
+                    f"use --rotate-buffers {max_fit} or --cache-mode cold"
+                    if max_fit >= 2
+                    else "rerun with --cache-mode cold or --cache-mode warm"
+                )
+                raise ExecutionError(
+                    f"--rotate-buffers {requested} needs {(requested * per_set) / mib:.1f} MiB, "
+                    f"exceeding the safe VRAM budget ({budget / mib:.1f} MiB of "
+                    f"{free_vram / mib:.1f} MiB free); {hint}"
+                )
+        return requested
+
+    target = _detect_flush_bytes(timer)
+    desired = (
+        2 if per_set <= 0 else max(2, min(_ROTATE_MAX_SETS, (target // per_set) + 1))
+    )
+    if budget is not None and per_set > 0:
+        max_fit = budget // per_set
+        if max_fit < 2:
+            raise ExecutionError(
+                f"--cache-mode rotate needs at least 2 buffer sets ({(2 * per_set) / mib:.1f} MiB), "
+                f"exceeding the safe VRAM budget ({budget / mib:.1f} MiB of "
+                f"{free_vram / mib:.1f} MiB free); rerun with --cache-mode cold or --cache-mode warm"
+            )
+        if desired > max_fit:
+            if warnings is not None:
+                warnings.append(
+                    f"rotate buffer count clamped from {desired} to {max_fit} to stay within "
+                    f"safe VRAM budget ({budget / mib:.1f} MiB of {free_vram / mib:.1f} MiB free); "
+                    f"ring size ({(max_fit * per_set) / mib:.1f} MiB) is below cache eviction "
+                    f"target ({target / mib:.1f} MiB)"
+                )
+            desired = max_fit
+    return desired
 
 
 def set_plugin_path(hipdnn: Any, plugin_path: Optional[Path]) -> None:
@@ -142,8 +270,9 @@ def _report_row(
 def _throttled(after: Optional[Dict[str, Any]]) -> bool:
     # Only the SMU's throttle status counts: sclk alone moves with DPM demand
     # (1700 -> 1430 MHz over a 3-iteration loop on an idle MI210), so a lower
-    # after-sample is not evidence of throttling.
-    return bool(after and after.get("throttle_status"))
+    # after-sample is not evidence of throttling. Check both the post-loop
+    # status and any in-run sample.
+    return bool(after and (after.get("throttle_status") or after.get("throttle_any")))
 
 
 def _measure_row(
@@ -154,15 +283,25 @@ def _measure_row(
     """Run the timed loop and record stats, provenance, clocks and warnings."""
     basic = ctx.config.metrics.basic
     probe = GpuSmiProbe() if basic else None
-    m = benchmark()
-    if probe is not None:
-        row.clocks_after = probe.clocks()
+    if probe is not None and hasattr(probe, "sample_during"):
+        with probe.sample_during() as telemetry:
+            m = benchmark()
+        row.clocks_after = telemetry or None
+    else:
+        m = benchmark()
+        if probe is not None:
+            row.clocks_after = probe.clocks()
 
     kernel = BenchmarkStats.from_timings(m.kernel_ms)
+    host = BenchmarkStats.from_timings(m.host_ms)
     row.ootb.gpu_kernel_stats = kernel
-    row.ootb.host_stats = BenchmarkStats.from_timings(m.host_ms)
+    row.ootb.host_stats = host
     row.ootb.timing = TimingInfo.from_measurement(m)
-    warnings = list(row.warnings or []) + noise_warnings(kernel)
+    warnings = (
+        list(row.warnings or [])
+        + noise_warnings(kernel)
+        + host_bound_warnings(kernel, host, m.mode)
+    )
     if m.capped:
         warnings.append("capped at max_iters")
     if m.fallback_reason:
@@ -177,6 +316,9 @@ def _measure_row(
 
     if probe is not None:
         row.analytical_flops = ctx.flops
+        row.flops_formula_version = (
+            ANALYTICAL_FORMULA_VERSION if ctx.flops is not None else None
+        )
         row.analytical_io_bytes = ctx.io_bytes
         row.ootb.derived_tflops_per_s, row.ootb.derived_gbytes_per_s = (
             derive_throughputs(ctx.flops, ctx.io_bytes, kernel.median_ms)
@@ -204,6 +346,8 @@ def _compute_reference_outputs_once(
     graph_json: Dict[str, Any],
     input_data: Dict[int, Any],
     config: SuiteConfig,
+    precision: ReferencePrecision = ReferencePrecision.NATIVE,
+    device: Optional[str] = None,
 ) -> Tuple[Optional[Dict[int, ReferenceOutput]], Optional[str]]:
     try:
         from .pytorch_ops import PyTorchSdpaBackendState, use_pytorch_sdpa_backend
@@ -212,7 +356,10 @@ def _compute_reference_outputs_once(
             config.pytorch_sdpa_backend, config.pytorch_rocm_fa_library
         )
         with use_pytorch_sdpa_backend(state):
-            return ref_provider.compute_reference(graph_json, input_data), None
+            outputs = ref_provider.compute_reference(
+                graph_json, input_data, precision=precision, device=device
+            )
+            return outputs, None
     except Exception as e:
         return None, str(e)
 
@@ -223,28 +370,39 @@ def _pytorch_reference_outputs_from_buffer(
 ) -> Dict[int, ReferenceOutput]:
     """Collect reference outputs from a PyTorch buffer manager.
 
-    ``data`` is always a host copy (one per output per graph); the host
-    fallback comparison needs it. With ``keep_device``, a device clone is
-    also kept so each engine can compare on the GPU without a host copy of
-    its own output.
+    With ``keep_device``, a GPU output stays on the device only: each engine
+    compares on the GPU, and the rare host fallback copies it to the host for
+    one comparison (``ReferenceOutput.host_data``). Otherwise ``data`` is a
+    host copy.
     """
     outputs: Dict[int, ReferenceOutput] = {}
     tensors = buffer_manager.get_tensors()
     for tensor_info in buffer_manager.get_output_tensors():
-        data = buffer_manager.get_output_data(tensor_info.uid)
-        if data is not None:
-            tensor = tensors.get(tensor_info.uid)
-            outputs[tensor_info.uid] = ReferenceOutput(
-                data=data,
-                tensor_uid=tensor_info.uid,
-                # Clone: the buffer manager frees its tensors on exit.
-                device_data=(
-                    tensor.detach().clone()
-                    if keep_device and tensor is not None and tensor.is_cuda
-                    else None
-                ),
+        uid = tensor_info.uid
+        tensor = tensors.get(uid)
+        if tensor is None:
+            continue
+        if keep_device and tensor.is_cuda:
+            outputs[uid] = ReferenceOutput(
+                data=None, tensor_uid=uid, device_data=_owned(tensor.detach())
+            )
+        else:
+            outputs[uid] = ReferenceOutput(
+                data=buffer_manager.get_output_data(uid), tensor_uid=uid
             )
     return outputs
+
+
+def _owned(tensor: Any) -> Any:
+    """``tensor`` itself, or a compact copy when it is a view of a larger storage.
+
+    The buffer manager only drops its references on exit, so a kept tensor
+    stays valid without a copy. A view would keep its whole base allocation
+    alive, which can be larger than a copy of the view.
+    """
+    if tensor.untyped_storage().nbytes() > tensor.numel() * tensor.element_size():
+        return tensor.clone()
+    return tensor
 
 
 def _graph_context(
@@ -256,6 +414,15 @@ def _graph_context(
 ) -> _GraphContext:
     """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
     graph_name = graph_json.get("name", graph_path.stem)
+    if config.input_recipe == "centered":
+        input_data = generate_input_data(tensor_infos, config.seed, graph_json)
+    else:
+        input_data = generate_input_data(
+            tensor_infos, config.seed, graph_json, recipe=config.input_recipe
+        )
+    fp = input_fingerprint(input_data, config.input_recipe, config.seed)
+    # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
+    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
     ctx = _GraphContext(
         graph_path=graph_path,
         graph_json=graph_json,
@@ -263,11 +430,13 @@ def _graph_context(
         tensor_infos=tensor_infos,
         config=config,
         reporter=reporter,
-        input_data=generate_input_data(tensor_infos, config.seed, graph_json),
+        input_data=input_data,
+        philox=find_rng_dump(graph_json),
+        input_fingerprint=fp,
     )
     if config.metrics.basic:
         try:
-            ctx.flops = compute_flops(graph_json)
+            ctx.flops = compute_flops(graph_json, ctx.input_data)
         except Exception as e:
             warn_once("analytical", f"compute_flops failed for {graph_name}: {e}")
         try:
@@ -277,16 +446,125 @@ def _graph_context(
     return ctx
 
 
-def _torch_version() -> str:
+def _package_version(distribution: str) -> str:
     try:
         from importlib.metadata import version
 
-        return version("torch")
+        return version(distribution)
     except Exception:
         return "unavailable"
 
 
 def _run_pytorch_row(
+    ctx: _GraphContext, role: Literal["engine", "reference"]
+) -> Tuple[ProviderEngineResult, Optional[Dict[int, ReferenceOutput]]]:
+    """Time the graph through PyTorch as one row (``_time_pytorch_row``).
+
+    Then return PyTorch's cached VRAM to the device. The buffer manager
+    empties the cache on exit, but the row's locals (and, after a failure,
+    the exception's frames) still hold the executor and its intermediates at
+    that point. They reach the cache only once the row returns. Without this
+    release, hipDNN's own allocations (``hipMalloc``) for the same graph can
+    fail although the device has room.
+    """
+    try:
+        return _time_pytorch_row(ctx, role)
+    finally:
+        _release_torch_cache()
+
+
+def _release_torch_cache() -> None:
+    """Free the tensors no longer referenced, then return PyTorch's cached VRAM.
+
+    ``gc.collect()`` frees tensors held only by reference cycles, which
+    ``empty_cache()`` alone cannot release.
+    """
+    torch = sys.modules.get("torch")
+    try:
+        if torch is None or not torch.cuda.is_initialized():
+            return
+        gc.collect()
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+_OUT_OF_MEMORY = re.compile(r"out ?of ?memory", re.IGNORECASE)
+
+
+def _gpu_memory_at_row_start() -> Optional[str]:
+    """Device memory as a row starts, reported if the row runs out of memory.
+
+    Read only when torch has already initialized the GPU: initializing it
+    here would itself take VRAM in a run that has no PyTorch rows. The
+    device-free figure counts every process on the GPU; the PyTorch cache
+    figure counts only this process.
+    """
+    torch = sys.modules.get("torch")
+    try:
+        if torch is None or not torch.cuda.is_initialized():
+            return None
+        free, total = torch.cuda.mem_get_info()
+        cached = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    except Exception:
+        return None
+    gib = float(1 << 30)
+    return (
+        f"at row start the GPU had {free / gib:.1f} of {total / gib:.1f} GiB free "
+        f"(all processes) and this process's PyTorch cache held "
+        f"{cached / gib:.1f} GiB unused"
+    )
+
+
+def _failure_message(error: Exception, memory_at_start: Optional[str]) -> str:
+    """``Type: message``, plus the row-start memory for out-of-memory errors."""
+    message = f"{type(error).__name__}: {error}"
+    if memory_at_start is not None and _OUT_OF_MEMORY.search(message):
+        message = f"{message} [{memory_at_start}]"
+    return message
+
+
+def _row_step(stage: str, fatal: bool) -> Optional[str]:
+    """What a reference row was doing when it failed, or None after both steps.
+
+    The row has two steps, and naming the timed loop is the wrong thing to say
+    about a failure of the second one. A failure after both (``post``: the
+    tuned run, the reference warnings) is neither step.
+    """
+    if stage == "timing":
+        return "Timing failed" if fatal else "Timing skipped"
+    if stage == "reference":
+        return "Reference output pass failed"
+    return None
+
+
+def _failed_pytorch_row(
+    row: ProviderEngineResult,
+    fatal: bool,
+    message: str,
+    role: Literal["engine", "reference"],
+    stage: str,
+) -> ProviderEngineResult:
+    """The failed PyTorch row: which step failed, and its timings if it has any.
+
+    A reference row has two steps. Once the timed loop is through, its numbers
+    are real, so a later failure leaves them on the row instead of replacing
+    it with a reason-only row.
+    """
+    step = _row_step(stage, fatal) if role == "reference" else None
+    if step is not None:
+        message = f"{step} ({message})."
+    if stage == "timing":
+        return _failed_row(_error_or_skip(fatal), row, message)
+    row.status = "error" if fatal else "skipped"
+    if fatal:
+        row.error_message = message
+    else:
+        row.skip_reason = message
+    return row
+
+
+def _time_pytorch_row(
     ctx: _GraphContext, role: Literal["engine", "reference"]
 ) -> Tuple[ProviderEngineResult, Optional[Dict[int, ReferenceOutput]]]:
     """Time the graph through PyTorch as one row.
@@ -296,7 +574,8 @@ def _run_pytorch_row(
     selection is strict. Any other failure of a default-dispatch reference
     is skipped (the CPU reference may still serve); any other failure of a
     strict SDPA selection or of the ``--runtime pytorch`` engine row is an
-    error.
+    error. A reference row that timed cleanly and then failed its output
+    pass keeps the timings it measured.
     """
     config = ctx.config
     strict = config.pytorch_sdpa_backend is not PyTorchSdpaBackendName.DEFAULT
@@ -306,9 +585,14 @@ def _run_pytorch_row(
         engine_name="pytorch",
         status="success",
         role=role,
-        engine_version=_torch_version(),
+        engine_version=_package_version("torch"),
     )
     outputs: Optional[Dict[int, ReferenceOutput]] = None
+    # "timing" until the timed loop is done, then "reference" while the
+    # reference output pass runs. Whichever one raises is what the row has to
+    # name, and a "reference" failure leaves real timings on the row.
+    stage = "timing"
+    memory_at_start = _gpu_memory_at_row_start()
     try:
         from . import pytorch_ops
         from .pytorch_buffer_manager import PyTorchCudaBufferManager
@@ -322,20 +606,50 @@ def _run_pytorch_row(
         )
         executor.prepare()
         # The executor's device, not the buffer manager's cuda:0 default.
-        with PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device) as bm:
-            bm.allocate_all()
-            bm.load_input_data(ctx.input_data)
-            bm.zero_outputs()
-            tensors = bm.get_tensors()
-            _measure_row(row, ctx, lambda: executor.benchmark(tensors))
-            if role == "reference":
-                bm.zero_outputs()
-                executor.execute_once(tensors)
-                # A profiling child allocates its own VRAM, so profiled runs
-                # keep host-only references (and DeviceBuffer I/O).
-                outputs = _pytorch_reference_outputs_from_buffer(
-                    bm, keep_device=not config.metrics.opt_in_pass_requested
+        rot_warnings: List[str] = []
+        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
+        if rot_warnings:
+            row.warnings = (row.warnings or []) + rot_warnings
+        with ExitStack() as stack:
+            bms = [
+                stack.enter_context(
+                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
                 )
+                for _ in range(n_rot)
+            ]
+            for bm in bms:
+                bm.allocate_all()
+                bm.load_input_data(ctx.input_data)
+                bm.zero_outputs()
+            bm = bms[0]
+            tensors = bm.get_tensors()
+            if n_rot > 1:
+                ring = [m.get_tensors() for m in bms]
+                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos)
+                _measure_row(
+                    row,
+                    ctx,
+                    lambda: executor.benchmark(
+                        tensors, tensors_ring=ring, rotated_bytes=rot_bytes
+                    ),
+                )
+            else:
+                _measure_row(row, ctx, lambda: executor.benchmark(tensors))
+            row.warnings = (row.warnings or []) + executor.notes
+            if config.pytorch_dispatch:
+                _record_dispatch(row, ctx, executor)
+            if role == "reference":
+                stage = "reference"
+                bm.zero_outputs()
+                # Timing above used the selected backend; the outputs the
+                # engine rows are graded against come from repeatable SDPA.
+                with pytorch_ops.reference_sdpa_pass():
+                    executor.execute_once(tensors)
+                # Keep GPU reference outputs on the device during OOTB timing
+                # so profiling flags do not change the parent buffer backend.
+                # Device references are freed before any profiling child runs.
+                outputs = _pytorch_reference_outputs_from_buffer(bm, keep_device=True)
+                stage = "post"
         if role == "reference":
             row.warnings = (row.warnings or []) + pytorch_ops.get_reference_warnings(
                 ctx.graph_json
@@ -343,32 +657,84 @@ def _run_pytorch_row(
         # After the OOTB buffers are released, so the child's allocations do
         # not stack on top of them.
         if config.oracle:
+            pt_oracle_kwargs: Dict[str, Any] = {}
+            if n_rot > 1:
+                pt_oracle_kwargs["rotate_count"] = n_rot
             run_pytorch_tuned(
                 row=row,
                 graph_path=ctx.graph_path,
                 graph_json=ctx.graph_json,
                 graph_name=ctx.graph_name,
                 config=config,
+                **pt_oracle_kwargs,
             )
     except StallFallbackError:
-        raise  # run_graph_* remeasures the whole graph unstalled.
+        raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:
-        return _failed_row(_error_or_skip(strict), row, str(e)), None
+        return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
         fatal = role == "engine" or strict
-        return _failed_row(_error_or_skip(fatal), row, f"{type(e).__name__}: {e}"), None
+        message = _failure_message(e, memory_at_start)
+        return _failed_pytorch_row(row, fatal, message, role, stage), None
     return row, outputs
+
+
+def _record_dispatch(
+    row: ProviderEngineResult, ctx: _GraphContext, executor: Any
+) -> None:
+    """Set ``row.ootb.dispatch`` from one profiled launch; never fails the row.
+
+    A failed capture leaves ``dispatch`` null; a trace without GPU kernels
+    leaves ``dispatch.kernels`` null. Each adds a row warning.
+    """
+    try:
+        dispatch = executor.capture_dispatch()
+    except Exception as e:
+        reason = f"{type(e).__name__}: {e}"
+    else:
+        row.ootb.dispatch = dispatch
+        if dispatch["kernels"]:
+            return
+        dispatch["kernels"] = None
+        reason = "the profiler saw no GPU kernel"
+    warning = f"{DISPATCH_NOT_RECORDED}: {reason}"
+    warn_once("dispatch", f"{ctx.graph_name}: {warning}")
+    row.warnings = (row.warnings or []) + [warning]
+
+
+class EnginePrimer:
+    """Primes an engine before its timed build.
+
+    Priming absorbs the engine's one-time build costs (provider setup, cold
+    plugin and kernel file reads), so the timed build starts warm. By default
+    every row primes. With ``once`` (``--fast``: one handle for the whole
+    run) only the first successful prime of each engine runs; later graphs
+    find the engine already warm.
+    """
+
+    def __init__(self, once: bool = False) -> None:
+        self._once = once
+        self._primed: Set[int] = set()
+
+    def prime(
+        self, handle: Any, graph_json_str: str, policy: TimingPolicy, engine_id: int
+    ) -> None:
+        if self._once and engine_id in self._primed:
+            return
+        Executor(graph_json_str, policy).prime(handle, engine_id)
+        self._primed.add(engine_id)
 
 
 def run_single_provider_engine(
     ctx: _GraphContext,
     handle: Any,
+    primer: EnginePrimer,
     engine_id: int,
     engine_name: str,
     engine_version: str,
     plugin_path: Optional[Path],
 ) -> ProviderEngineResult:
-    """Build, time, validate (and optionally tune/profile) one hipDNN engine."""
+    """Build, time and validate one hipDNN engine; then its tuned run in a child."""
     config = ctx.config
     plugin = str(plugin_path) if plugin_path is not None else None
     row = ProviderEngineResult(
@@ -379,92 +745,264 @@ def run_single_provider_engine(
         engine_version=engine_version,
         plugin_path=plugin,
     )
+    memory_at_start = _gpu_memory_at_row_start()
     try:
-        if tuned_in_process(ctx.graph_id, engine_id):
-            # Typically the stall-fallback rerun of a graph whose first
-            # attempt already ran this engine's search, or a repeated graph.
-            raise RuntimeError(
-                "OOTB not measurable: this engine already ran a tuned search on "
-                "this graph in this process, and hipDNN would serve its winner"
-            )
         # Absorb the engine's one-time build costs (provider setup, cold
-        # plugin and kernel file reads) before timing, so the OOTB and tuned
-        # build times start from the same state.
-        Executor(ctx.graph_json_str, config.timing_policy).prime(handle, engine_id)
+        # plugin and kernel file reads) before the timed build.
+        primer.prime(handle, ctx.graph_json_str, config.timing_policy, engine_id)
         executor = Executor(ctx.graph_json_str, config.timing_policy)
         executor.prepare(handle, engine_id=engine_id)
         row.ootb.cpu_build_time_ms = executor.build_time_ms
         if config.metrics.basic:
             row.ootb.workspace_bytes = executor.workspace_size
-        tuned = (
-            build_tuned_plan(
-                row=row,
-                handle=handle,
-                engine_id=engine_id,
-                graph_json_str=ctx.graph_json_str,
-                graph_name=ctx.graph_name,
-                config=config,
-            )
-            if config.oracle
-            else None
-        )
 
-        with BufferManager(
-            ctx.tensor_infos, device=_hipdnn_buffer_device(ctx.reference_outputs)
-        ) as bm:
-            bm.allocate_all()
-            bm.load_input_data(ctx.input_data)
-            bm.zero_outputs()
-            variant_pack = bm.create_variant_pack()
-            _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
-
-            if ctx.reference_outputs is not None:
+        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs)
+        rot_warnings: List[str] = []
+        n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
+        if rot_warnings:
+            row.warnings = (row.warnings or []) + rot_warnings
+        with ExitStack() as stack:
+            bms = [
+                stack.enter_context(BufferManager(ctx.tensor_infos, device=buf_dev))
+                for _ in range(n_rot)
+            ]
+            for bm in bms:
+                bm.allocate_all()
+                bm.load_input_data(ctx.input_data)
                 bm.zero_outputs()
-                executor.execute_once(handle, variant_pack)
-                row.ootb.correctness = check_correctness(
-                    bm,
-                    ctx.tensor_infos,
-                    ctx.reference_outputs,
-                    config.validation.provider.value,
-                    config,
+            bm = bms[0]
+            variant_pack = bm.create_variant_pack()
+            if n_rot > 1:
+                vps = [m.create_variant_pack() for m in bms]
+                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos)
+                _measure_row(
+                    row,
+                    ctx,
+                    lambda: executor.benchmark(
+                        handle,
+                        variant_pack,
+                        variant_packs=vps,
+                        rotated_bytes=rot_bytes,
+                    ),
                 )
-            elif config.validation.enabled:
-                # Validation was requested but no reference is usable: keep
-                # --validate a hard gate.
-                row.ootb.correctness = mismatch(
-                    config, ctx.reference_error or "Reference outputs unavailable"
-                )
+            else:
+                _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
-            if tuned is not None:
-                run_tuned_plan(
-                    tuned=tuned,
-                    row=row,
-                    graph_id=ctx.graph_id,
-                    engine_id=engine_id,
-                    graph_name=ctx.graph_name,
-                    config=config,
-                    bm=bm,
-                    variant_pack=variant_pack,
-                    tensor_infos=ctx.tensor_infos,
-                    reference_outputs=ctx.reference_outputs,
-                )
-        # Release both workspaces before the profiling child allocates its own
-        # VRAM; holding them roughly doubles peak VRAM on large graphs.
-        del executor, tuned
+            _validate_row(
+                row, ctx, bm, lambda: executor.execute_once(handle, variant_pack)
+            )
+        # Release the workspace before a child (tuned run, profiling) allocates
+        # its own VRAM.
+        del executor
     except StallFallbackError:
-        raise  # run_graph_* remeasures the whole graph unstalled.
+        raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
     except Exception as e:
         return _failed_row(
-            ProviderEngineResult.error_row, row, f"{type(e).__name__}: {e}"
+            ProviderEngineResult.error_row,
+            row,
+            _failure_message(e, memory_at_start),
         )
 
-    # Profiling re-runs the workload after the timed pass, so profiler
-    # overhead cannot pollute the headline numbers.
-    if config.metrics.opt_in_pass_requested:
-        _run_profiling(row, ctx, engine_id, engine_name, plugin_path)
+    # The tuned run and profiling run after the OOTB pass, each in its own
+    # process: the tuned run uses the kept tuned selection state while this
+    # process uses the OOTB one, and profiler overhead cannot pollute
+    # the headline numbers.
+    if config.oracle:
+        oracle_kwargs: Dict[str, Any] = {}
+        if n_rot > 1:
+            oracle_kwargs["rotate_count"] = n_rot
+        run_hipdnn_tuned(
+            row=row,
+            graph_path=ctx.graph_path,
+            graph_name=ctx.graph_name,
+            engine_id=engine_id,
+            plugin_path=plugin_path,
+            config=config,
+            validate=_tuned_validator(ctx),
+            **oracle_kwargs,
+        )
     return row
+
+
+def _validate_row(
+    row: ProviderEngineResult,
+    ctx: _GraphContext,
+    bm: Any,
+    execute_once: Callable[[], None],
+) -> None:
+    """Set ``row.ootb.correctness`` for one engine row.
+
+    With reference outputs, run the engine once more on zeroed outputs and
+    compare. When the reference was skipped on purpose (it does not fit in
+    host memory), the row is unchecked. When ``--validate`` has no usable
+    reference for another reason, the row fails, so ``--validate`` stays a
+    hard gate.
+
+    A Philox dropout graph runs the engine once more with its ``rng_dump``
+    buffer filled with NaN and the other outputs zeroed. The row is then
+    graded against its own dump (:func:`_check_philox_outputs`). When the
+    host copies of the dump do not fit in host memory, the engine does not
+    run again and the row is unchecked.
+    """
+    config = ctx.config
+    if (
+        ctx.philox is not None
+        and config.validation.enabled
+        and ctx.reference_error is None
+    ):
+        skip_reason = _rng_dump_skip_reason(ctx)
+        if skip_reason is not None:
+            row.ootb.correctness = unchecked(config, skip_reason)
+            return
+        bm.zero_outputs(nan_uids={ctx.philox.uid})
+        execute_once()
+        row.ootb.correctness = _check_philox_outputs(ctx, bm)
+    elif ctx.reference_outputs is not None:
+        bm.zero_outputs()
+        execute_once()
+        row.ootb.correctness = check_correctness(
+            bm,
+            ctx.tensor_infos,
+            ctx.reference_outputs,
+            config.validation.provider.value,
+            config,
+        )
+    elif ctx.validation_skip_reason is not None:
+        row.ootb.correctness = unchecked(config, ctx.validation_skip_reason)
+    elif config.validation.enabled:
+        row.ootb.correctness = mismatch(
+            config, ctx.reference_error or "Reference outputs unavailable"
+        )
+
+
+def _tuned_validator(
+    ctx: _GraphContext,
+) -> Optional[Callable[[Any], CorrectnessResult]]:
+    """How to grade the tuned plan's saved outputs, or None for no grading.
+
+    A Philox graph grades the tuned plan's own dump and output, as for the
+    OOTB row. Its tuned plan is not graded when validation is off, when the
+    graph has no usable reference provider, or when the dump does not fit
+    in host memory. Other graphs compare against the reference outputs when
+    they exist. Without a validator the tuned child saves no outputs.
+    """
+    config = ctx.config
+    if (
+        ctx.philox is not None
+        and config.validation.enabled
+        and ctx.reference_error is None
+        and _rng_dump_skip_reason(ctx) is None
+    ):
+        return lambda outputs: _check_philox_outputs(ctx, outputs)
+    reference_outputs = ctx.reference_outputs
+    if reference_outputs is not None:
+        return lambda outputs: check_correctness(
+            outputs,
+            ctx.tensor_infos,
+            reference_outputs,
+            config.validation.provider.value,
+            config,
+        )
+    return None
+
+
+def _rng_dump_skip_reason(ctx: _GraphContext) -> Optional[str]:
+    """Why the ``rng_dump`` of ``ctx.philox`` is not checked, or None.
+
+    The NaN fill writes one ``bytes`` object of the buffer size. The read
+    holds the copied bytes, a vector and the decoded array at once. The peak
+    is thus 3 x ``size_bytes``; the fill is freed before the read.
+    """
+    dump = next((t for t in ctx.tensor_infos if t.uid == ctx.philox.uid), None)
+    if dump is None:
+        return None
+    shortfall = _host_bytes_shortfall(3 * dump.size_bytes, "the rng_dump check")
+    if shortfall is None:
+        return None
+    reason = f"validation skipped: {shortfall}"
+    warn_once("validation", f"{ctx.graph_name}: {reason}")
+    return reason
+
+
+def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult:
+    """Grade the outputs of one plan of a Philox graph against its own dump.
+
+    ``outputs`` has ``get_output_data`` and ``get_output_tensor``: the row's
+    buffer manager, or the tuned child's saved outputs. The dump check runs
+    first. Then the reference applies this dump as its dropout mask, and
+    every output except the dump is compared.
+    """
+    config, philox = ctx.config, ctx.philox
+    dump = outputs.get_output_data(philox.uid)
+    if dump is None:
+        return mismatch(config, f"rng_dump output (tensor UID {philox.uid}) is missing")
+    bad_dump = check_rng_dump(dump, philox.probability, config)
+    if bad_dump is not None:
+        return bad_dump
+    provider, error = _reference_provider(config, ctx.graph_json)
+    if provider is None:
+        return mismatch(config, error or "Reference outputs unavailable")
+    reference = None
+    try:
+        reference, failure = _philox_reference(ctx, provider, dump)
+        if failure is not None:
+            return failure
+        return check_correctness(
+            outputs,
+            ctx.tensor_infos,
+            reference,
+            config.validation.provider.value,
+            config,
+            ignore_uids={philox.uid},
+        )
+    finally:
+        # Drop the reference before the release, so its VRAM is returned.
+        reference = None
+        _release_torch_cache()
+
+
+def _philox_reference(
+    ctx: _GraphContext, provider: ReferenceProvider, dump: Any
+) -> Tuple[Optional[Dict[int, ReferenceOutput]], Optional[CorrectnessResult]]:
+    """The reference outputs for ``dump``, or the verdict when there are none.
+
+    The reference runs on the GPU when PyTorch has one. After a GPU
+    out-of-memory error, or without a GPU, it runs on the host when it fits
+    in host memory. No SDPA backend scope is entered: the Philox path makes
+    no native SDPA call, so a strict scope would raise.
+    """
+    config = ctx.config
+
+    def compute(device: Optional[str]) -> Dict[int, ReferenceOutput]:
+        return provider.compute_reference(
+            ctx.graph_json,
+            ctx.input_data,
+            precision=ReferencePrecision.NATIVE,
+            device=device,
+            philox_dumps={ctx.philox.uid: dump},
+        )
+
+    if torch_support.gpu_available():
+        try:
+            return compute("cuda"), None
+        except Exception as e:
+            import torch
+
+            if not isinstance(e, torch.cuda.OutOfMemoryError):
+                return None, mismatch(config, str(e))
+        # Outside the except block: its traceback holds the failed attempt.
+        _release_torch_cache()
+    shortfall = _host_memory_shortfall(provider, ctx.graph_json)
+    if shortfall is not None:
+        reason = f"validation skipped: {shortfall}"
+        warn_once("validation", f"{ctx.graph_name}: {reason}")
+        return None, unchecked(config, reason)
+    try:
+        return compute(None), None
+    except Exception as e:
+        return None, mismatch(config, str(e))
 
 
 def _error_or_skip(fatal: bool) -> Callable[..., ProviderEngineResult]:
@@ -503,6 +1041,15 @@ def _run_profiling(
     ctx.reporter.profiling_start(engine_name)
     with Timer() as t:
         try:
+            prof_extra: Dict[str, Any] = {}
+            if ctx.config.input_recipe != "centered":
+                prof_extra["input_recipe"] = ctx.config.input_recipe
+            if (
+                row.ootb is not None
+                and row.ootb.timing is not None
+                and row.ootb.timing.rotated_buffers > 1
+            ):
+                prof_extra["rotate_buffers"] = row.ootb.timing.rotated_buffers
             extra = run_profiling_passes(
                 graph_path=ctx.graph_path,
                 engine_id=engine_id,
@@ -511,6 +1058,7 @@ def _run_profiling(
                 warmup_iters=ctx.config.warmup_iters,
                 metrics_config=ctx.config.metrics,
                 plugin_path=plugin_path,
+                **prof_extra,
             )
         except Exception as e:
             msg = f"{type(e).__name__}: {e}"
@@ -527,12 +1075,35 @@ def _prepare_references(
 
     Sets ``ctx.reference_outputs`` or ``ctx.reference_error``. A strict
     PyTorch SDPA selection never falls back to the CPU reference after the
-    timed native path fails.
+    timed native path fails. The CPU reference is skipped when its estimated
+    host memory does not fit (``ctx.validation_skip_reason``): the engine rows
+    are then unchecked, not failed. A graph with Philox dropout and no
+    ``rng_dump`` gets no reference: its engine rows fail. A graph with an
+    ``rng_dump`` gets no reference row either: each engine row builds its
+    own reference from its dump (:func:`_check_philox_outputs`). An
+    ``rng_dump`` that is not a FLOAT graph tensor fails the engine rows.
+
+    With ``--reference-precision float64`` (the default), a graph the provider
+    can compute in float64 gets a float64 reference: on the GPU after the
+    timed row, else on the host. If the float64 reference fails or does not
+    fit, the native reference serves and the reference row gets a note.
     """
     config = ctx.config
     provider, ctx.reference_error = _reference_provider(config, ctx.graph_json)
     if provider is None:
         warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
+        return None
+    # Decide before the host-memory check: a large graph must fail here too,
+    # not become unchecked.
+    philox_error = philox_without_dump(ctx.graph_json)
+    if philox_error is not None:
+        ctx.reference_error = philox_error
+        warn_once("validation", f"{ctx.graph_name}: {philox_error}")
+        return None
+    if ctx.philox is not None:
+        ctx.reference_error = _rng_dump_type_error(ctx)
+        if ctx.reference_error is not None:
+            warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
         return None
 
     outputs: Optional[Dict[int, ReferenceOutput]] = None
@@ -543,8 +1114,18 @@ def _prepare_references(
         return row
 
     row = _report_row(ctx.reporter, "pytorch reference", run)
+    float64 = (
+        config.validation.precision is ReferencePrecision.FLOAT64
+        and provider.supports_float64(ctx.graph_json)
+    )
     if outputs is not None:
-        ctx.reference_outputs = outputs
+        # Drop the local name: ctx.reference_outputs then holds the only
+        # reference to the native outputs, so the float64 pass can free them.
+        ctx.reference_outputs, outputs = outputs, None
+        if float64:
+            # The timed row ran, so PyTorch has a GPU. The native outputs stay
+            # the reference if the float64 one fails.
+            _use_float64_reference(ctx, provider, row, device="cuda")
     elif config.pytorch_sdpa_backend is not PyTorchSdpaBackendName.DEFAULT:
         ctx.reference_error = (
             row.error_message
@@ -555,10 +1136,140 @@ def _prepare_references(
             )
         )
     else:
-        ctx.reference_outputs, ctx.reference_error = _compute_reference_outputs_once(
-            provider, ctx.graph_json, ctx.input_data, config
-        )
+        if float64:
+            shortfall = _host_memory_shortfall(
+                provider, ctx.graph_json, ReferencePrecision.FLOAT64
+            )
+            if shortfall is not None:
+                _note_native_reference(ctx, row, shortfall)
+            elif _use_float64_reference(ctx, provider, row, device=None):
+                return row
+        shortfall = _host_memory_shortfall(provider, ctx.graph_json)
+        if shortfall is not None:
+            ctx.validation_skip_reason = f"validation skipped: {shortfall}"
+            ctx.reference_error = ctx.validation_skip_reason
+            warn_once("validation", f"{ctx.graph_name}: {ctx.validation_skip_reason}")
+        else:
+            with Timer() as cpu_timer:
+                cpu_outputs, cpu_error = _compute_reference_outputs_once(
+                    provider, ctx.graph_json, ctx.input_data, config
+                )
+            ctx.reference_outputs, ctx.reference_error = cpu_outputs, cpu_error
+            # The timed row produced no outputs. Its reason already names the
+            # step that failed; add that engines are still graded and what the
+            # CPU fallback cost, since no row times it.
+            if row.status == "skipped" and ctx.reference_outputs is not None:
+                row.skip_reason = (
+                    f"{row.skip_reason} "
+                    "Engine outputs are still validated against reference "
+                    "outputs computed on the CPU, which took "
+                    f"{cpu_timer.elapsed_ms / 1000:.1f} s."
+                )
     return row
+
+
+def _rng_dump_type_error(ctx: _GraphContext) -> Optional[str]:
+    """Why the ``rng_dump`` of ``ctx.philox`` cannot be checked, or None.
+
+    The NaN fill before the validation run and the 0/1 check need a FLOAT
+    graph tensor.
+    """
+    uid = ctx.philox.uid
+    dump = next((t for t in ctx.tensor_infos if t.uid == uid), None)
+    if dump is not None and dump.dtype.name == "float":
+        return None
+    found = "no graph tensor" if dump is None else f"data type {dump.data_type}"
+    return (
+        f"rng_dump output (tensor UID {uid}) has {found}; validation needs a "
+        "FLOAT rng_dump"
+    )
+
+
+def _use_float64_reference(
+    ctx: _GraphContext,
+    provider: ReferenceProvider,
+    row: ProviderEngineResult,
+    device: Optional[str],
+) -> bool:
+    """Make a float64 reference ``ctx.reference_outputs``; False if it failed.
+
+    A failure (for example a GPU out-of-memory error) keeps the current
+    reference and adds a note to ``row``. Profiled runs keep host-only
+    references, as the timed row does.
+    """
+    outputs, error = _compute_reference_outputs_once(
+        provider,
+        ctx.graph_json,
+        ctx.input_data,
+        ctx.config,
+        ReferencePrecision.FLOAT64,
+        device,
+    )
+    if outputs is None:
+        _release_torch_cache()
+        _note_native_reference(ctx, row, error or "no outputs")
+        return False
+    for ref in outputs.values():
+        if ref.device_data is None:
+            continue
+        ref.device_data = _owned(ref.device_data)
+    ctx.reference_outputs = outputs
+    # Return the float64 temporaries and the replaced native outputs to the
+    # device before the engine rows allocate.
+    _release_torch_cache()
+    return True
+
+
+def _note_native_reference(
+    ctx: _GraphContext, row: ProviderEngineResult, reason: str
+) -> None:
+    """Record on the reference row why the float64 reference is not used."""
+    note = f"float64 reference not used ({reason}); using the graph data types"
+    row.warnings = (row.warnings or []) + [note]
+    warn_once("validation", f"{ctx.graph_name}: {note}")
+
+
+#: Share of the available host memory the CPU reference (or the host copies
+#: of an rng_dump) may use; the rest is left for the engine rows of the same
+#: graph and for the estimate's error.
+_REFERENCE_HOST_FRACTION = 0.8
+
+
+def _host_memory_shortfall(
+    provider: ReferenceProvider,
+    graph_json: Dict[str, Any],
+    precision: ReferencePrecision = ReferencePrecision.NATIVE,
+) -> Optional[str]:
+    """Why the CPU reference would not fit in host memory, or None."""
+    kind = "float64 " if precision is ReferencePrecision.FLOAT64 else ""
+    return _host_bytes_shortfall(
+        provider.estimate_host_bytes(graph_json, precision),
+        f"the {kind}CPU reference",
+    )
+
+
+def _host_bytes_shortfall(needed: Optional[int], what: str) -> Optional[str]:
+    """Why ``what`` (``needed`` bytes) would not fit in host memory, or None.
+
+    Without an estimate or a reading of the available memory, the work
+    runs as before.
+    """
+    if needed is None:
+        return None
+    try:
+        import psutil
+
+        available = psutil.virtual_memory().available
+    except Exception as e:
+        warn_once("validation", f"host memory reading failed: {e}")
+        return None
+    if needed <= available * _REFERENCE_HOST_FRACTION:
+        return None
+    gib = float(1 << 30)
+    return (
+        f"{what} needs about {needed / gib:.1f} GiB "
+        f"of host memory and {available / gib:.1f} GiB is available"
+    )
 
 
 def _with_stall_fallback(
@@ -573,108 +1284,243 @@ def _with_stall_fallback(
     graph instead of mixing staged and events rows. Each rerun row records
     the reason in ``timing.fallback_reason`` and ``warnings``.
     """
+    mixed_mode = False
     try:
         return run(config)
     except StallFallbackError as e:
-        reporter.warning(f"{e}; remeasuring every row of this graph without stalling")
-        unstalled = copy.copy(config)
-        unstalled.timing_policy = replace(config.timing_policy, stall_gate=False)
-        return run(unstalled)
+        reason = str(e)
+        mixed_mode = isinstance(e, MixedModeFallbackError)
+    # Rerun outside the except block: the caught exception's traceback holds
+    # every frame of the first attempt, with its inputs, references, device
+    # buffers and workspaces, until the block exits.
+    reporter.warning(f"{reason}; remeasuring every row of this graph without stalling")
+    unstalled = copy.copy(config)
+    unstalled.timing_policy = replace(
+        config.timing_policy,
+        stall_gate=False,
+        stall_fallback_reason=(
+            MIXED_MODE_RERUN_REASON if mixed_mode else STALL_RERUN_REASON
+        ),
+    )
+    result = run(unstalled)
+    if mixed_mode:
+        for row in result.results:
+            for plan in (row.ootb, row.oracle):
+                if (
+                    plan is not None
+                    and plan.timing is not None
+                    and plan.timing.fallback_reason == STALL_RERUN_REASON
+                ):
+                    plan.timing.fallback_reason = MIXED_MODE_RERUN_REASON
+            if row.warnings:
+                row.warnings = [
+                    w.replace(STALL_RERUN_REASON, MIXED_MODE_RERUN_REASON)
+                    for w in row.warnings
+                ]
+    return result
 
 
-def run_graph_all_providers(
+@dataclass
+class RuntimePlan:
+    """What one runtime runs for one graph, decided before inputs exist.
+
+    Attributes:
+        runtime: Runtime name; it prefixes ``message`` and ``error`` when a
+            run selects several runtimes.
+        engine_ids: Engines that apply (0 for each non-hipDNN row); empty
+            means none.
+        rows: Builds the rows. It gets the shared graph context, or None when
+            no plan of the graph needs inputs.
+        message: Why no engine applies.
+        error: Why selection failed; the runtime then adds no rows.
+        needs_inputs: The rows, or the reference row this runtime promises
+            for a graph without engines, need generated inputs.
+    """
+
+    runtime: str
+    engine_ids: List[int] = field(default_factory=list)
+    rows: Callable[[Optional[_GraphContext]], List[ProviderEngineResult]] = (
+        lambda ctx: []
+    )
+    message: Optional[str] = None
+    error: Optional[str] = None
+    needs_inputs: bool = False
+
+
+#: ``plan(graph_path, graph_json, tensor_infos, config, reporter)``. A new
+#: runtime adds one planner; :func:`run_graph` composes any of them.
+GraphPlanner = Callable[
+    [Path, Dict[str, Any], list, SuiteConfig, Reporter], RuntimePlan
+]
+
+
+def run_graph(
     graph_path: Path,
     graph_json: Dict[str, Any],
     tensor_infos: list,
     config: SuiteConfig,
-    handle: Any,
     reporter: Reporter,
+    planners: Sequence[GraphPlanner],
 ) -> GraphResult:
-    """Run a single graph against every selected or discovered hipDNN engine.
+    """Run one graph through every planner's runtime, in order.
 
-    An unsupported graph (no applicable engine) yields ``engine_ids=[]`` and
-    no engine rows; with ``--validate pytorch`` the timed PyTorch reference
-    row is still emitted when PyTorch can run the graph. Discovery and input
-    generation failures set ``GraphResult.error``. A stall-gate failure
-    reruns the whole graph without stalling (``_with_stall_fallback``).
-
-    Args:
-        graph_path: Path to the graph JSON file.
-        graph_json: Parsed graph JSON dictionary.
-        tensor_infos: TensorInfo objects for the graph.
-        config: Suite configuration.
-        handle: hipdnn.Handle, or None to create one per engine (per-engine
-            plugin paths).
-        reporter: Progress sink.
+    Inputs and the ``--validate`` reference row are computed once and shared
+    by every runtime. A runtime that does not apply adds no rows; its reason
+    becomes ``GraphResult.message`` only when no runtime applies. A selection
+    failure sets ``GraphResult.error`` and the other runtimes still run. A
+    stall-gate failure reruns the whole graph without stalling
+    (``_with_stall_fallback``), so all rows share one timing mode.
     """
     return _with_stall_fallback(
-        lambda cfg: _run_graph_all_providers(
-            graph_path, graph_json, tensor_infos, cfg, handle, reporter
+        lambda cfg: _run_graph(
+            graph_path, graph_json, tensor_infos, cfg, reporter, planners
         ),
         config,
         reporter,
     )
 
 
-def _run_graph_all_providers(
+def _run_graph(
     graph_path: Path,
     graph_json: Dict[str, Any],
     tensor_infos: list,
     config: SuiteConfig,
-    handle: Any,
     reporter: Reporter,
+    planners: Sequence[GraphPlanner],
 ) -> GraphResult:
-    """One attempt of :func:`run_graph_all_providers` with ``config``'s policy."""
+    """One attempt of :func:`run_graph` with ``config``'s policy."""
     graph = GraphResult(
         graph_name=graph_json.get("name", graph_path.stem),
         graph_path=str(graph_path),
         results=[],
         graph_id=graph_id_for(graph_json),
     )
+    plans = [
+        plan(graph_path, graph_json, tensor_infos, config, reporter)
+        for plan in planners
+    ]
 
-    graph_json_str = json.dumps(graph_json)
-    if config.engine_filter is not None:
-        # Explicit --engine is a selection, not a post-discovery filter. Keep
-        # the caller's order so per-engine plugin paths are deterministic.
-        engine_ids = list(config.engine_filter)
-    else:
+    def labelled(plan: RuntimePlan, text: str) -> str:
+        return f"{plan.runtime}: {text}" if len(plans) > 1 else text
+
+    errors = [labelled(p, p.error) for p in plans if p.error is not None]
+    graph.error = "; ".join(errors) or None
+    graph.engine_ids = [e for p in plans for e in p.engine_ids]
+    if not graph.engine_ids:
+        messages = [labelled(p, p.message) for p in plans if p.message]
+        graph.message = "; ".join(messages) or None
+
+    ctx: Optional[_GraphContext] = None
+    if any(p.needs_inputs for p in plans):
         try:
-            discovery = Executor(graph_json_str, config.timing_policy)
-            # SuiteConfig requires --engine with several plugin paths, so the
-            # shared handle exists whenever discovery runs.
-            engine_ids = discovery.discover_engines(handle)
+            ctx = _graph_context(graph_path, graph_json, tensor_infos, config, reporter)
         except UnsupportedGraphError as e:
-            engine_ids = []
+            graph.engine_ids = []
             graph.message = str(e)
-        except Exception as e:
-            graph.error = f"Engine discovery failed: {type(e).__name__}: {e}"
             return graph
-    graph.engine_ids = engine_ids
-
-    try:
-        ctx = _graph_context(graph_path, graph_json, tensor_infos, config, reporter)
-        ctx.graph_json_str, ctx.graph_id = graph_json_str, graph.graph_id
-    except Exception as e:
-        graph.error = f"Input data generation failed: {type(e).__name__}: {e}"
-        return graph
-
-    if config.validation.enabled:
-        reference_row = _prepare_references(ctx)
-        if reference_row is not None:
-            graph.results.append(reference_row)
-
-    for selection in config.engine_selections_for(engine_ids):
-        graph.results.append(
-            _run_engine_selection(
-                ctx, handle, selection.engine_id, selection.plugin_path
+        except Exception as e:
+            errors.append(f"Input data generation failed: {type(e).__name__}: {e}")
+            graph.error = "; ".join(errors)
+            return graph
+        ctx.graph_json_str = json.dumps(graph_json)
+        graph.input_fingerprint = ctx.input_fingerprint
+        if config.validation.enabled:
+            reference_row = _prepare_references(ctx)
+            if reference_row is not None:
+                graph.results.append(reference_row)
+    for plan in plans:
+        graph.results.extend(plan.rows(ctx))
+    if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
+        modes = {
+            r.ootb.timing.mode
+            for r in graph.results
+            if r.status == "success" and r.ootb.timing is not None
+        }
+        if "staged" in modes and "events" in modes:
+            raise MixedModeFallbackError(
+                "mixed staged and events timing within this graph"
             )
-        )
+    if ctx is not None and config.metrics.opt_in_pass_requested:
+        # Free GPU reference tensors before launching external profiler
+        # children so profiling never shifts parent buffer allocation during
+        # OOTB timing and children still get full VRAM.
+        ctx.reference_outputs = None
+        _release_torch_cache()
+        for row in graph.results:
+            if (
+                row.runtime == "hipdnn"
+                and row.role == "engine"
+                and row.status == "success"
+                and isinstance(row.engine_id, int)
+            ):
+                plugin = Path(row.plugin_path) if row.plugin_path else None
+                _run_profiling(row, ctx, row.engine_id, row.engine_name or "", plugin)
     return graph
+
+
+def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
+    """Plan every selected or discovered hipDNN engine.
+
+    Explicit ``--engine`` IDs run in the caller's order; otherwise the graph's
+    ranked engines are discovered. A graph without engines still needs inputs:
+    with ``--validate pytorch`` the timed PyTorch reference row is emitted
+    when PyTorch can run the graph.
+
+    Args:
+        handle: hipdnn.Handle, or None to create one per engine (per-engine
+            plugin paths).
+        prime_once: Prime each engine only before its first build of the run
+            (``--fast``), not before every graph.
+    """
+    primer = EnginePrimer(once=prime_once)
+
+    def plan(
+        graph_path: Path,
+        graph_json: Dict[str, Any],
+        tensor_infos: list,
+        config: SuiteConfig,
+        reporter: Reporter,
+    ) -> RuntimePlan:
+        message = None
+        if config.engine_filter is not None:
+            # Explicit --engine is a selection, not a post-discovery filter.
+            # Keep the caller's order so per-engine plugin paths are
+            # deterministic.
+            engine_ids = list(config.engine_filter)
+        else:
+            try:
+                # SuiteConfig requires --engine with several plugin paths, so
+                # the shared handle exists whenever discovery runs. The
+                # discovery graph is a temporary: it is not kept alive for the
+                # engine rows.
+                engine_ids = Executor(
+                    json.dumps(graph_json), config.timing_policy
+                ).discover_engines(handle)
+            except UnsupportedGraphError as e:
+                engine_ids, message = [], str(e)
+            except Exception as e:
+                return RuntimePlan(
+                    "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
+                )
+        selections = config.engine_selections_for(engine_ids)
+        return RuntimePlan(
+            "hipdnn",
+            engine_ids=engine_ids,
+            rows=lambda ctx: [
+                _run_engine_selection(ctx, handle, primer, s.engine_id, s.plugin_path)
+                for s in selections
+            ],
+            message=message,
+            needs_inputs=True,
+        )
+
+    return plan
 
 
 def _run_engine_selection(
     ctx: _GraphContext,
     handle: Any,
+    primer: EnginePrimer,
     engine_id: int,
     plugin_path: Optional[Path],
 ) -> ProviderEngineResult:
@@ -703,49 +1549,23 @@ def _run_engine_selection(
         ctx.reporter,
         name,
         lambda: run_single_provider_engine(
-            ctx, handle, engine_id, name, version, plugin_path
+            ctx, handle, primer, engine_id, name, version, plugin_path
         ),
     )
 
 
-def run_graph_pytorch(
+def pytorch_plan(
     graph_path: Path,
     graph_json: Dict[str, Any],
     tensor_infos: list,
     config: SuiteConfig,
     reporter: Reporter,
-) -> GraphResult:
-    """Run a single graph through the PyTorch executor as the sole engine row.
+) -> RuntimePlan:
+    """Plan the graph through the PyTorch executor as one engine row.
 
-    The ``--runtime pytorch`` counterpart of :func:`run_graph_all_providers`:
-    no hipDNN engine discovery, plugins, or reference validation.
+    An unsupported operation gives an error or skipped row without inputs
+    (a static inspection).
     """
-    return _with_stall_fallback(
-        lambda cfg: _run_graph_pytorch(
-            graph_path, graph_json, tensor_infos, cfg, reporter
-        ),
-        config,
-        reporter,
-    )
-
-
-def _run_graph_pytorch(
-    graph_path: Path,
-    graph_json: Dict[str, Any],
-    tensor_infos: list,
-    config: SuiteConfig,
-    reporter: Reporter,
-) -> GraphResult:
-    graph = GraphResult(
-        graph_name=graph_json.get("name", graph_path.stem),
-        graph_path=str(graph_path),
-        results=[],
-        engine_ids=[0],
-        graph_id=graph_id_for(graph_json),
-    )
-
-    # Unsupported operations are an unsupported-graph signal, checked before
-    # input generation (a static inspection).
     from . import pytorch_ops
 
     unsupported = sorted(pytorch_ops.get_unsupported_operations(graph_json))
@@ -754,22 +1574,297 @@ def _run_graph_pytorch(
         make = _error_or_skip(
             config.pytorch_sdpa_backend is not PyTorchSdpaBackendName.DEFAULT
         )
-        graph.results.append(
-            _report_row(
-                reporter,
-                "pytorch",
-                lambda: make("pytorch", None, msg, engine_name="pytorch"),
-            )
+        return RuntimePlan(
+            "pytorch",
+            engine_ids=[0],
+            rows=lambda ctx: [
+                _report_row(
+                    reporter,
+                    "pytorch",
+                    lambda: make("pytorch", None, msg, engine_name="pytorch"),
+                )
+            ],
         )
-        return graph
-
-    try:
-        ctx = _graph_context(graph_path, graph_json, tensor_infos, config, reporter)
-    except Exception as e:
-        graph.error = f"Input data generation failed: {type(e).__name__}: {e}"
-        return graph
-
-    graph.results.append(
-        _report_row(reporter, "pytorch", lambda: _run_pytorch_row(ctx, "engine")[0])
+    return RuntimePlan(
+        "pytorch",
+        engine_ids=[0],
+        rows=lambda ctx: [
+            _report_row(reporter, "pytorch", lambda: _run_pytorch_row(ctx, "engine")[0])
+        ],
+        needs_inputs=True,
     )
-    return graph
+
+
+@dataclass(frozen=True)
+class RockeSession:
+    """Per-suite rocKE state: the shipped-kernel catalog and the device.
+
+    Attributes:
+        catalog: hipDNN-shipped rocKE variants for ``arch``.
+        arch: GPU architecture name (``gfx950``).
+        num_cus: Compute-unit count for rocKE's dispatcher.
+        version: Installed ``rocke`` package version.
+        loaded: Code objects loaded so far, by ``(library, toc_key)``. A
+            variant loads once per suite, and every row that runs it reuses
+            the module.
+    """
+
+    catalog: Catalog
+    arch: str
+    num_cus: int
+    version: str
+    loaded: Dict[Tuple[Path, str], Any] = field(default_factory=dict)
+
+
+def rocke_session(config: SuiteConfig, reporter: Reporter) -> RockeSession:
+    """Read the device and the shipped rocKE catalog once per suite.
+
+    Raises:
+        OSError, ValueError, KeyError: A descriptor file is unreadable or
+            malformed.
+    """
+    import torch
+
+    from ..common.torch_support import device_arch, device_num_cus
+    from .rocke_sdpa import load_catalog
+
+    device = torch.device("cuda")
+    arch = device_arch(device)
+    catalog = load_catalog(config.plugin_paths or [], arch)
+    if not catalog:
+        reporter.warning(
+            f"no hipDNN-shipped rocKE kernels for {arch} under the plugin path; "
+            "only the rocKE auto kernel runs"
+        )
+    return RockeSession(
+        catalog=catalog,
+        arch=arch,
+        num_cus=device_num_cus(device),
+        version=_package_version("rocke"),
+    )
+
+
+def rocke_planner(session: RockeSession) -> GraphPlanner:
+    """Plan every rocKE kernel that runs an SDPA graph.
+
+    One row for each hipDNN-shipped variant that runs the graph, then one row
+    for rocKE's auto kernel. A graph that no rocKE kernel runs gets no rows
+    and no inputs; alone, its status is ``no_engines``.
+    """
+
+    def plan(
+        graph_path: Path,
+        graph_json: Dict[str, Any],
+        tensor_infos: list,
+        config: SuiteConfig,
+        reporter: Reporter,
+    ) -> RuntimePlan:
+        try:
+            problem = sdpa_problem(graph_json, tensor_infos)
+            kernels: List[RockeKernel] = list(catalog_kernels(session.catalog, problem))
+            reasons = [] if kernels else ["no hipDNN-shipped rocKE variant matches"]
+            try:
+                kernels.append(auto_kernel(problem, session.arch, session.num_cus))
+            except UnsupportedGraphError as e:
+                reasons.append(str(e))
+        except UnsupportedGraphError as e:
+            return RuntimePlan("rocke", message=str(e))
+        except Exception as e:
+            return RuntimePlan(
+                "rocke",
+                error=f"rocKE kernel selection failed: {type(e).__name__}: {e}",
+            )
+        if not kernels:
+            return RuntimePlan("rocke", message="; ".join(reasons))
+
+        def rows(ctx: Optional[_GraphContext]) -> List[ProviderEngineResult]:
+            return [
+                _report_row(
+                    reporter,
+                    kernel.name,
+                    lambda k=kernel: _run_rocke_row(ctx, k, problem, session),
+                )
+                for kernel in kernels
+            ]
+
+        # No hipDNN engine IDs: one 0 sentinel per row, as for PyTorch.
+        return RuntimePlan(
+            "rocke", engine_ids=[0] * len(kernels), rows=rows, needs_inputs=True
+        )
+
+    return plan
+
+
+def _run_rocke_row(
+    ctx: _GraphContext,
+    kernel: RockeKernel,
+    problem: SdpaProblem,
+    session: RockeSession,
+) -> ProviderEngineResult:
+    """Load, time and validate one rocKE kernel."""
+
+    def executor() -> Any:
+        from .rocke_executor import RockeExecutor
+
+        return RockeExecutor(
+            kernel, problem, ctx.config.timing_policy, loaded=session.loaded
+        )
+
+    return _run_executor_row(ctx, "rocke", kernel.name, session.version, executor)
+
+
+def _run_executor_row(
+    ctx: _GraphContext,
+    runtime: str,
+    name: str,
+    version: str,
+    make_executor: Callable[[], Any],
+) -> ProviderEngineResult:
+    """Prepare, time and validate one row of a runtime that launches on torch tensors.
+
+    The executor (rocKE or AITER) provides ``device``, ``prepare``,
+    ``build_time_ms``, ``benchmark`` and ``execute_once``.
+    """
+    row = ProviderEngineResult(
+        runtime=runtime,
+        # The row name is stable across runs, so it is the engine ID.
+        engine_id=name,
+        engine_name=name,
+        status="success",
+        engine_version=version,
+    )
+    try:
+        from .pytorch_buffer_manager import PyTorchCudaBufferManager
+
+        rot_warnings: List[str] = []
+        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
+        if rot_warnings:
+            row.warnings = (row.warnings or []) + rot_warnings
+        executor = make_executor()
+        with ExitStack() as stack:
+            bms = [
+                stack.enter_context(
+                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
+                )
+                for _ in range(n_rot)
+            ]
+            for bm in bms:
+                bm.allocate_all()
+                bm.load_input_data(ctx.input_data)
+                bm.zero_outputs()
+            bm = bms[0]
+            executor.prepare(bm.get_tensors())
+            row.ootb.cpu_build_time_ms = executor.build_time_ms
+            if n_rot > 1:
+                ring = [m.get_tensors() for m in bms]
+                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos)
+                _measure_row(
+                    row,
+                    ctx,
+                    lambda: executor.benchmark(
+                        tensors_ring=ring, rotated_bytes=rot_bytes
+                    ),
+                )
+            else:
+                _measure_row(row, ctx, executor.benchmark)
+            _validate_row(row, ctx, bm, executor.execute_once)
+    except StallFallbackError:
+        raise  # run_graph remeasures the whole graph unstalled.
+    except UnsupportedGraphError as e:
+        return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
+    except Exception as e:
+        return _failed_row(
+            ProviderEngineResult.error_row, row, f"{type(e).__name__}: {e}"
+        )
+    return row
+
+
+@dataclass(frozen=True)
+class AiterSession:
+    """Per-suite AITER state.
+
+    Attributes:
+        device: The device facts that AITER's backend checks read.
+        version: Installed ``amd-aiter`` package version.
+    """
+
+    device: AiterDevice
+    version: str
+
+
+def aiter_session() -> AiterSession:
+    """Read the device once per suite.
+
+    Raises:
+        Exception: AITER's Triton MHA module does not import.
+    """
+    import torch
+
+    from .aiter_executor import aiter_device
+
+    return AiterSession(
+        device=aiter_device(torch.device("cuda")),
+        version=_package_version("amd-aiter"),
+    )
+
+
+def aiter_planner(session: AiterSession) -> GraphPlanner:
+    """Plan ``aiter:auto`` and every AITER backend that runs an SDPA graph.
+
+    With ``--runtime aiter:auto`` only ``aiter:auto`` runs. A graph that AITER
+    cannot run gets no rows and no inputs; alone, its status is
+    ``no_engines``.
+    """
+
+    def plan(
+        graph_path: Path,
+        graph_json: Dict[str, Any],
+        tensor_infos: list,
+        config: SuiteConfig,
+        reporter: Reporter,
+    ) -> RuntimePlan:
+        try:
+            problem = aiter_problem(graph_json, tensor_infos)
+            backends = backend_rows(
+                problem, session.device, auto_only=config.aiter_rows is AiterRows.AUTO
+            )
+        except UnsupportedGraphError as e:
+            return RuntimePlan("aiter", message=str(e))
+        except Exception as e:
+            return RuntimePlan(
+                "aiter",
+                error=f"AITER backend selection failed: {type(e).__name__}: {e}",
+            )
+
+        def rows(ctx: Optional[_GraphContext]) -> List[ProviderEngineResult]:
+            return [
+                _report_row(
+                    reporter,
+                    backend.row_name,
+                    lambda b=backend: _run_aiter_row(ctx, b, problem, session),
+                )
+                for backend in backends
+            ]
+
+        # No hipDNN engine IDs: one 0 sentinel per row, as for PyTorch.
+        return RuntimePlan(
+            "aiter", engine_ids=[0] * len(backends), rows=rows, needs_inputs=True
+        )
+
+    return plan
+
+
+def _run_aiter_row(
+    ctx: _GraphContext,
+    backend: AiterBackend,
+    problem: DenseSdpa,
+    session: AiterSession,
+) -> ProviderEngineResult:
+    """Compile or load, time and validate one AITER backend."""
+
+    def executor() -> Any:
+        from .aiter_executor import AiterExecutor
+
+        return AiterExecutor(backend, problem, ctx.config.timing_policy)
+
+    return _run_executor_row(ctx, "aiter", backend.row_name, session.version, executor)

@@ -10,17 +10,21 @@ import re
 from dataclasses import dataclass, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 from ..config.benchmark_config import (
     CACHE_MODE_CHOICES,
+    INPUT_RECIPE_CHOICES,
+    RUNTIME_VARIANTS,
     RuntimeName,
     MetricsConfig,
     PMC_SET_CHOICES,
     PyTorchSdpaBackendName,
     ReferenceProviderName,
+    ReferencePrecision,
     SuiteConfig,
     ValidationConfig,
+    parse_runtimes,
 )
 
 
@@ -32,6 +36,7 @@ class ConfigKind(str, Enum):
     PATH = "path"
     PATH_LIST = "path_list"
     PATH_OR_PATH_LIST = "path_or_path_list"
+    STRING_LIST = "string_list"
 
 
 @dataclass(frozen=True)
@@ -153,11 +158,31 @@ def _parse_engine_list(s: str) -> List[int]:
 
 
 def _parse_plugin_path_list(s: str) -> List[Path]:
-    """Parse --plugin-path as a comma-separated list of plugin directories."""
+    """Parse --plugin-path as a comma list of plugin directories or library files."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one path")
     return [Path(p) for p in parts]
+
+
+def _parse_runtime_list(s: str) -> str:
+    """Validate ``--runtime`` (one runtime or a comma list); keep the text."""
+    try:
+        parse_runtimes(s)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return s
+
+
+def _parse_tag(s: str) -> str:
+    """Validate one ``--tag KEY=VALUE`` term; return it as lowercase ``key=value``."""
+    from ..graph.store import parse_tag
+
+    try:
+        key, value = parse_tag(s)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return f"{key}={value}"
 
 
 def _bool_option(
@@ -209,10 +234,23 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         group="Input",
         nargs="+",
         metavar="PATH",
-        help="graph JSON files, directories, globs, or tarballs "
-        "(.tar, .tar.gz, .tgz, .tar.bz2, .tar.xz)",
+        help="graph JSON files, directories, globs, tarballs "
+        "(.tar, .tar.gz, .tgz, .tar.bz2, .tar.xz) or graph store prefixes "
+        "(s3://BUCKET/PREFIX/, copied to a local cache)",
         config_key="graphs",
         config_kind=ConfigKind.PATH_LIST,
+    ),
+    CliOption(
+        flags=("--tag",),
+        dest="tag",
+        group="Input",
+        parser_type=_parse_tag,
+        action="append",
+        metavar="KEY=VALUE",
+        help="run only graphs whose metadata has this tag; repeatable: "
+        "AND across keys, OR within a key",
+        config_key="tags",
+        config_kind=ConfigKind.STRING_LIST,
     ),
     CliOption(
         flags=("--config",),
@@ -265,7 +303,22 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Run",
         CACHE_MODE_CHOICES,
         _default(SuiteConfig, "cache_mode"),
-        "GPU L2/MALL: warm keeps them; cold flushes them before each timed iteration",
+        "GPU L2/MALL: warm keeps them; cold runs a read-only capacity sweep "
+        "before each timed iteration; rotate cycles independent I/O buffer sets "
+        "(works with --timing-block)",
+    ),
+    CliOption(
+        flags=("--rotate-buffers",),
+        dest="rotate_buffers",
+        group="Run",
+        parser_type=_at_least(int, 0),
+        default=_default(SuiteConfig, "rotate_buffers"),
+        metavar="N",
+        help="number of rotated I/O buffer sets for --cache-mode rotate "
+        "(0 = auto-size from LLC capacity, or >= 2)",
+        config_key="rotate_buffers",
+        config_kind=ConfigKind.SCALAR,
+        config_type=int,
     ),
     CliOption(
         flags=("--timing-block",),
@@ -291,14 +344,35 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_kind=ConfigKind.SCALAR,
         config_type=int,
     ),
-    # Runtime/Selection
     _choice_option(
-        ("--runtime", "-r"),
-        "runtime",
-        "Runtime/Selection",
-        _values(RuntimeName),
-        _default(SuiteConfig, "runtime"),
-        "hipdnn runs engine plugins; pytorch runs the graph through PyTorch",
+        ("--input-recipe",),
+        "input_recipe",
+        "Run",
+        INPUT_RECIPE_CHOICES,
+        _default(SuiteConfig, "input_recipe"),
+        "input value distribution: centered (seeded N(0,1), signed conv, "
+        "positive norm scales/variances), llm (fitted heavy-tail model-like), "
+        "heavy_tail (outlier mixture), legacy (U[0,1)), zeros (diagnostic)",
+    ),
+    # Runtime/Selection
+    CliOption(
+        flags=("--runtime", "-r"),
+        dest="runtime",
+        group="Runtime/Selection",
+        parser_type=_parse_runtime_list,
+        default=_default(SuiteConfig, "runtime"),
+        metavar="RUNTIMES",
+        help="comma list of "
+        + ", ".join([*_values(RuntimeName), *RUNTIME_VARIANTS])
+        + ": hipdnn runs engine plugins; pytorch runs the graph through PyTorch; "
+        "rocke launches rocKE kernels directly (SDPA forward today); "
+        "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
+        "(AITER's own backend selection) and one row per backend; aiter:auto "
+        "runs only the aiter:auto row. Several runtimes add their rows to each "
+        "graph, for example hipdnn,rocke",
+        config_key="runtime",
+        config_kind=ConfigKind.SCALAR,
+        config_type=str,
     ),
     CliOption(
         flags=("--engine", "-e"),
@@ -316,8 +390,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         group="Runtime/Selection",
         parser_type=_parse_plugin_path_list,
         metavar="PATHS",
-        help="plugin dir, or comma list matching --engine order "
-        "(default: $ROCM_PATH/lib/hipdnn_plugins/engines, else the pip ROCm SDK)",
+        help="plugin dir or plugin library file, or comma list matching --engine "
+        "order (default: $ROCM_PATH/lib/hipdnn_plugins/engines, else the pip ROCm SDK)",
         config_key="plugin_path",
         config_kind=ConfigKind.PATH_OR_PATH_LIST,
     ),
@@ -328,17 +402,41 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         SuiteConfig,
         "autotune",
         "benchmark candidate kernels on first execute and cache the winner "
-        "(HIPDNN_FORCE_BENCHMARKING=1); pair with --hipdnn-cache-dir",
+        "(HIPDNN_FORCE_BENCHMARKING=1), in the tuned state of the work dir",
     ),
     CliOption(
-        flags=("--hipdnn-cache-dir",),
-        dest="hipdnn_cache_dir",
+        flags=("--benchmark-work-dir",),
+        dest="benchmark_work_dir",
         group="Runtime/Selection",
         parser_type=Path,
         metavar="PATH",
-        help="per-run HIPDNN_CACHE_DIR so tuned winners do not leak between runs",
-        config_key="hipdnn_cache_dir",
+        help="work dir: cache/ (compile caches), ootb/ (hipDNN cache and MIOpen "
+        "user DB of runs that do not tune, --fast included) and tuned/ (the "
+        "same for --autotune and --oracle tuned runs), all kept (default: "
+        "$DNN_BENCH_WORKSPACE/work, else $XDG_CACHE_HOME/dnn-benchmark/work, "
+        "else <tmp>/dnn-benchmark-<user>/work)",
+        config_key="benchmark_work_dir",
         config_kind=ConfigKind.PATH,
+    ),
+    _bool_option(
+        ("--fresh-state",),
+        "fresh_state",
+        "Runtime/Selection",
+        SuiteConfig,
+        "fresh_state",
+        "start this command on a new, empty hipDNN cache and MIOpen user DB in "
+        "the system temp dir, removed at exit (cold first-run numbers); "
+        "--oracle tuned runs still use the tuned state",
+    ),
+    _bool_option(
+        ("--fast",),
+        "fast",
+        "Runtime/Selection",
+        SuiteConfig,
+        "fast",
+        "run every graph through one engine in this process: one handle, only "
+        "the plugin under test loaded, warm caches (requires one -e and "
+        "--plugin-path naming the plugin library file)",
     ),
     _choice_option(
         ("--pytorch-sdpa-backend",),
@@ -360,6 +458,16 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_key="pytorch_rocm_fa_library",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
+    ),
+    _bool_option(
+        ("--pytorch-dispatch",),
+        "pytorch_dispatch",
+        "Runtime/Selection",
+        SuiteConfig,
+        "pytorch_dispatch",
+        "record the SDPA backend and GPU kernels of each PyTorch row: one "
+        "untimed torch.profiler launch after the timed loop; do not use while "
+        "another torch.profiler session runs in the process",
     ),
     # Validation
     _choice_option(
@@ -397,6 +505,15 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_type=float,
         config_optional=True,
     ),
+    _choice_option(
+        ("--reference-precision",),
+        "reference_precision",
+        "Validation",
+        _values(ReferencePrecision),
+        _default(ValidationConfig, "precision"),
+        "float64 computes convolution references in float64; native uses the "
+        "graph data types (the same library kernels as the engines)",
+    ),
     # Comparison
     _bool_option(
         ("--oracle",),
@@ -405,7 +522,20 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         SuiteConfig,
         "oracle",
         "also build and time a global.benchmarking=1 plan per engine, and a "
-        "tuned PyTorch run in a child process (much slower; not with --autotune)",
+        "tuned PyTorch run, each in its own child process (much slower; not "
+        "with --autotune)",
+    ),
+    CliOption(
+        flags=("--oracle-timeout",),
+        dest="oracle_timeout",
+        group="Comparison",
+        parser_type=_at_least(int, 0),
+        default=_default(SuiteConfig, "oracle_timeout_s"),
+        metavar="SECONDS",
+        help="timeout of each tuned child process (one per row); 0 disables",
+        config_key="oracle_timeout",
+        config_kind=ConfigKind.SCALAR,
+        config_type=int,
     ),
     # Output
     CliOption(
@@ -512,7 +642,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 0),
         default=_default(MetricsConfig, "profiling_timeout_s"),
         metavar="SECONDS",
-        help="timeout per profiler or tuned-PyTorch subprocess; 0 disables",
+        help="timeout per profiler subprocess; 0 disables",
         config_key="profiling_timeout",
         config_kind=ConfigKind.SCALAR,
         config_type=int,
@@ -536,6 +666,9 @@ examples:
       --plugin-path /path/to/build_a/engines,/path/to/build_b/engines
   dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.json
   dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch --pytorch-sdpa-backend flash
+  dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ --tag source=rocke \\
+      --tag operation=sdpa --runtime hipdnn,rocke --timing-block 50
+  dnn-benchmark -g graphs/sample_sdpa.json --runtime hipdnn,aiter --validate pytorch
   dnn-benchmark --config sample_configs/basic.toml.example -g graphs/sample_conv_fwd.json
 
 engines:
@@ -577,6 +710,31 @@ def _add_cli_option(
     groups[option.group].add_argument(*option.flags, **kwargs)
 
 
+#: Flags that the result schema v2 overhaul renamed or removed.
+_RENAMED_FLAGS = {
+    "--backend": "use --runtime/-r",
+    "-b": "use --runtime/-r",
+    "--emit-trace": "use --trace",
+    "--metrics-tier": "use --metrics or --no-metrics",
+    "--cache-dir": "use --benchmark-work-dir",
+    "--hipdnn-cache-dir": "use --benchmark-work-dir",
+    "--oracle-mode": "use --oracle; the plan and exhaustive modes are removed",
+}
+_UNRECOGNIZED = "unrecognized arguments: "
+
+
+class _Parser(argparse.ArgumentParser):
+    """Adds a hint to the usage error for each renamed flag."""
+
+    def error(self, message: str) -> NoReturn:
+        if message.startswith(_UNRECOGNIZED):
+            tokens = message[len(_UNRECOGNIZED) :].split()
+            for flag in dict.fromkeys(t.split("=", 1)[0] for t in tokens):
+                if flag in _RENAMED_FLAGS:
+                    message += f"\n  {flag} was renamed: {_RENAMED_FLAGS[flag]}"
+        super().error(message)
+
+
 def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser:
     """Create the argument parser for dnn-benchmark CLI.
 
@@ -585,7 +743,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
             the parsed namespace. The CLI entry point uses this so config-file
             values can be merged as ``defaults < config < explicit CLI``.
     """
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="dnn-benchmark",
         usage="%(prog)s -g PATH [PATH ...] [options]\n"
         "       %(prog)s --config FILE [options]\n"
@@ -611,6 +769,15 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
         "--internal-profiling-run",
         action="store_true",
         default=False,
+        help=argparse.SUPPRESS,
+    )
+    # Hidden: the --oracle tuned-PyTorch child of a graph that the parent
+    # remeasured after a stall-gate failure times unstalled too.
+    parser.add_argument(
+        "--no-stall-gate",
+        dest="stall_gate",
+        action="store_false",
+        default=True,
         help=argparse.SUPPRESS,
     )
     return parser

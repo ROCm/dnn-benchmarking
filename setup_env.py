@@ -22,6 +22,8 @@ top level; any such probe runs in a subprocess against the *venv* interpreter.
 
 import argparse
 import contextlib
+import dataclasses
+import datetime
 import functools
 import json
 import os
@@ -32,16 +34,60 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import NoReturn
+from typing import Dict, List, NoReturn, Optional, Tuple
 
 
 IS_WINDOWS = platform.system() == "Windows"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+ROCM_PIN_FILE = SCRIPT_DIR / "rocm-pin.json"
 ROCM_LIBRARIES_DIR = SCRIPT_DIR / "rocm-libraries"
+ROCM_LIBRARIES_REPO_URL = "https://github.com/ROCm/rocm-libraries.git"
+# Root directories that setup and the hipDNN/provider configure read. Only
+# shared/ctest supplies a file from shared; the rest of that tree is unnecessary.
+ROCM_LIBRARIES_ROOT_DIRS = (".dvc", "cmake", "shared/ctest")
+ROCM_LIBRARIES_SPARSE_DIRS = (
+    *ROCM_LIBRARIES_ROOT_DIRS,
+    "projects/hipdnn",
+    "dnn-providers",
+)
 HIPDNN_ROOT = ROCM_LIBRARIES_DIR / "projects" / "hipdnn"
+PROVIDER_DESCRIPTOR_ROOT = (
+    ROCM_LIBRARIES_DIR
+    / "dnn-providers"
+    / "hip-kernel-provider"
+    / "src"
+    / "engines"
+    / "kernel_ingestor_engine"
+    / "descriptors"
+)
+
+AITER_DIR = SCRIPT_DIR / "aiter"
+# AITER submodules that its JIT compiles against: the CK headers and the CK
+# code generator of its CK forward kernels.
+AITER_SUBMODULES = ("3rdparty/composable_kernel",)
+
+
+def aiter_build_requires(aiter_dir: Path) -> list[str]:
+    """AITER's build requirements (``[build-system] requires``).
+
+    AITER is installed without build isolation: in an isolated build its
+    setup.py sees neither torch nor torch's Triton, ignores
+    ``AITER_USE_SYSTEM_TRITON`` and runs its install_triton.sh, which
+    uninstalls and reinstalls Triton with the first ``python3`` on ``PATH``.
+    So these requirements go into the venv first.
+    """
+    import tomllib
+
+    with open(aiter_dir / "pyproject.toml", "rb") as f:
+        return list(tomllib.load(f)["build-system"]["requires"])
+
+
 DEFAULT_ROCM_PREFIX = "/opt/rocm"
 
 
@@ -51,6 +97,28 @@ ROCM_NIGHTLY_BASE = "https://nightly.repo.amd.com/rocm"
 # (torch[device-<arch>]) rather than a per-arch/per-OS URL bucket, so Linux
 # and Windows always resolve the exact same torch/rocm-sdk-* build.
 ROCM_TORCH_INDEX_URL = f"{ROCM_NIGHTLY_BASE}/whl-next/"
+
+# Quartz (https://github.com/ROCm/Quartz) publishes one status.json for each
+# TheRock nightly. Setup reads it to pick the ROCm PyTorch nightly. The
+# consumer guide is docs/status-json in that repository.
+QUARTZ_NIGHTLY_URL = "https://raw.githubusercontent.com/ROCm/quartz/main/nightly/"
+# The status.json schema major that setup reads. A newer minor only adds
+# optional fields; another major can move the fields that setup reads.
+QUARTZ_SCHEMA_MAJOR = "2"
+# Setup searches the newest nightly and the nightlies of this many days in
+# total, then stops with an error.
+QUARTZ_LOOKBACK_DAYS = 14
+QUARTZ_TIMEOUT_S = 30
+# The Quartz test suites (pipelines.<suite>.test) whose result for the GPU
+# architecture setup checks.
+QUARTZ_TEST_SUITES = ("rocm", "pytorch")
+# The ROCm wheel version of a nightly, for example 10.3.0a20261117. The group
+# is the build date.
+_NIGHTLY_VERSION = re.compile(r"\d+\.\d+\.\d+a(\d{8})")
+# TheRock repository whose rocm-libraries submodule gitlink supplies the
+# rocm-libraries commit that a Quartz-selected ROCm nightly was built from.
+THEROCK_REPO_URL = "https://github.com/ROCm/TheRock.git"
+THEROCK_ROCM_LIBRARIES_PATH = "rocm-libraries"
 
 # Windows has no rocm_agent_enumerator/rocminfo to detect the local arch with,
 # so fall back to a default target known to have published wheels.
@@ -75,6 +143,13 @@ TORCH_RECORD = "dnn-bench-torch.json"
 # -D define after it drops off the configure line, so a dir configured
 # differently is wiped.
 BUILD_RECORD = "dnn-bench-prefixes.json"
+
+# Written into the venv after setup installs ROCm PyTorch: the ROCm wheel
+# version, the TheRock build date and commit from Quartz, the Quartz test
+# suites with no result for the GPU architecture, and what selected
+# the build. dnn_benchmarking.metrics.machine_info reads it into the result
+# environment, and a reused venv checks --rocm-version against it.
+ROCM_BUILD_RECORD = "dnn-bench-rocm-build.json"
 
 
 # --- Small process helpers -------------------------------------------------
@@ -106,6 +181,13 @@ def run(cmd, *, env=None, check=True, **kwargs):
     return subprocess.run(list(cmd), env=env, check=check, **kwargs)
 
 
+#: Oldest CMake that builds everything setup builds. rocm-libraries needs
+#: 3.25.2 (CMakeLists.txt, CMakePresets.json "version": 6); the hipDNN Python
+#: bindings need 3.26 (projects/hipdnn/python/frontend_bindings/CMakeLists.txt).
+CMAKE_MIN_VERSION = (3, 26)
+_CMAKE_VERSION = re.compile(r"cmake version (\d+)\.(\d+)")
+
+
 def require_working_cmake() -> str:
     """Return the PATH-selected CMake executable after a startup check."""
     cmake = shutil.which("cmake")
@@ -114,7 +196,7 @@ def require_working_cmake() -> str:
     try:
         result = subprocess.run(
             [cmake, "--version"],
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             check=False,
@@ -126,6 +208,19 @@ def require_working_cmake() -> str:
             f"cmake at {cmake} failed its startup check (exit {result.returncode}).",
             result.stderr.strip()
             or "Fix the selected cmake executable or PATH before retrying.",
+        )
+    floor = ".".join(map(str, CMAKE_MIN_VERSION))
+    found = _CMAKE_VERSION.search(result.stdout or "")
+    if found is None:
+        warn(f"cannot read the version of cmake at {cmake}; setup needs {floor}+.")
+    elif tuple(map(int, found.groups())) < CMAKE_MIN_VERSION:
+        # An old cmake fails later with only "Could not read presets ...:
+        # Unrecognized "version" field".
+        fail(
+            f"cmake at {cmake} is version {found.group(1)}.{found.group(2)}; "
+            f"setup needs cmake {floor} or later.",
+            f"Put a newer cmake first on PATH, for example from "
+            f"`python3 -m pip install 'cmake>={floor}'`.",
         )
     return cmake
 
@@ -139,6 +234,507 @@ def git_output(args) -> str:
     """Run git and return its stdout, stripped; raise on nonzero exit."""
     result = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
     return result.stdout.strip()
+
+
+# --- ROCm nightly selection (Quartz) ----------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RocmBuild:
+    """The TheRock build that setup installs ROCm PyTorch from.
+
+    ``rocm_version`` is the ROCm wheel version that pip pins; "" installs the
+    newest build on ``index_url``. ``build_date``, ``therock_commit``,
+    ``status_url``, ``untested`` and ``rocm_libraries_commit`` come from
+    ``rocm-pin.json`` or Quartz, or are None when unavailable. ``untested``
+    names the Quartz test suites with no result for the GPU architecture.
+    ``source`` names what selected the build.
+    """
+
+    rocm_version: str
+    index_url: str
+    source: str
+    build_date: Optional[str] = None
+    therock_commit: Optional[str] = None
+    status_url: Optional[str] = None
+    untested: Optional[Tuple[str, ...]] = None
+    rocm_libraries_commit: Optional[str] = None
+
+
+def quartz_platform() -> str:
+    """The ``summary`` key of this host's platform in a Quartz status.json."""
+    return "windows" if IS_WINDOWS else "linux"
+
+
+def fetch_quartz_text(url: str) -> Optional[str]:
+    """The body of ``url``, or None when the server answers 404 Not Found.
+
+    A nightly that did not run has no status.json, so 404 is an expected
+    answer. Every other failure stops setup with the URL.
+    """
+    try:
+        with urllib.request.urlopen(url, timeout=QUARTZ_TIMEOUT_S) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        fail(f"cannot read {url}: {exc}")
+    except (urllib.error.URLError, TimeoutError) as exc:
+        fail(f"cannot read {url}: {exc}")
+
+
+def _parse_quartz_status(url: str, body: str) -> dict:
+    """The status.json document in ``body``; exit when setup cannot read it."""
+    try:
+        document = json.loads(body)
+    except ValueError as exc:
+        fail(f"{url} is not valid JSON: {exc}")
+    major = str(document.get("schema_version", "")).split(".")[0]
+    if major != QUARTZ_SCHEMA_MAJOR:
+        fail(
+            f"{url} has status.json schema {document.get('schema_version')!r}; "
+            f"setup reads schema {QUARTZ_SCHEMA_MAJOR}.x only.",
+            "Update the Quartz reader in setup_env.py, or pass --rocm-version.",
+        )
+    return document
+
+
+def _quartz_status_url(build_date: str) -> str:
+    return f"{QUARTZ_NIGHTLY_URL}{build_date}/status.json"
+
+
+def quartz_arch_matches(gpu_arch: str, target: str) -> bool:
+    """True when the TheRock build target ``target`` covers ``gpu_arch``.
+
+    Quartz lists the targets that TheRock built: one GPU (``gfx90a``,
+    ``gfx950-dcgpu``) or a family whose last character is ``X``
+    (``gfx94X-dcgpu`` covers gfx942, ``gfx110X-all`` covers gfx1100 to
+    gfx1103). The part after ``-`` names a product line, not a GPU.
+    """
+    family = target.split("-", 1)[0].lower()
+    arch = gpu_arch.lower()
+    if family.endswith("x"):
+        return len(arch) == len(family) and arch.startswith(family[:-1])
+    return arch == family
+
+
+def quartz_target(targets, gpu_arch: str) -> Optional[str]:
+    """The TheRock build target among ``targets`` that covers ``gpu_arch``.
+
+    A target for the one GPU wins over a family target. None when no
+    target covers ``gpu_arch``.
+    """
+    matches = [target for target in targets if quartz_arch_matches(gpu_arch, target)]
+    exact = [t for t in matches if not t.split("-", 1)[0].lower().endswith("x")]
+    return (exact or matches or [None])[0]
+
+
+def quartz_arch_tests(
+    document: dict, platform_name: str, gpu_arch: str
+) -> Tuple[Dict[str, Tuple[str, str]], Tuple[str, ...]]:
+    """The Quartz test results of ``gpu_arch`` on ``platform_name``.
+
+    Returns ``{suite: (target, status)}`` for each suite in QUARTZ_TEST_SUITES
+    that has a test entry for a target that covers ``gpu_arch``, and the
+    suites without one. Setup reads the status of the target only. Quartz
+    rolls the PyTorch variants up into it: ``failure`` when a variant failed,
+    else ``in_progress`` while a variant runs.
+    """
+    pipelines = document.get("pipelines", {})
+    results = {}
+    untested = []
+    for suite in QUARTZ_TEST_SUITES:
+        entries = pipelines.get(suite, {}).get("test", {}).get(platform_name, {})
+        target = quartz_target(entries, gpu_arch)
+        if target is None:
+            untested.append(suite)
+        else:
+            results[suite] = (target, str(entries[target].get("status") or "absent"))
+    return results, tuple(untested)
+
+
+def quartz_rejection(
+    document: dict,
+    platform_name: str,
+    gpu_arch: str,
+    *,
+    check_tests: bool = True,
+) -> str:
+    """Why the build cannot supply ROCm PyTorch for ``gpu_arch``; "" if it can.
+
+    Setup needs the ROCm and the PyTorch build of ``platform_name`` to be
+    ``success``, and ``gpu_arch`` among the built architectures. When
+    ``check_tests`` is True, the ROCm and PyTorch tests of ``gpu_arch`` must
+    also be ``success`` when Quartz has them; a suite with no entry for
+    ``gpu_arch`` does not reject the build. Setup does not read the test
+    counters or ``overall_status``: they fold in every architecture, and some
+    are routinely red. The result names every check that fails, separated by
+    "; ".
+    """
+    if document.get("release_type") != "nightly":
+        return f"release_type is {document.get('release_type')!r}, not 'nightly'"
+    if document.get("build_variant", "release") != "release":
+        return f"build_variant is {document.get('build_variant')!r}"
+    if not _NIGHTLY_VERSION.fullmatch(str(document.get("rocm_version", ""))):
+        return f"rocm_version {document.get('rocm_version')!r} is not a nightly"
+    summary = document.get("summary", {}).get(platform_name)
+    if not summary:
+        return f"no {platform_name} build"
+    reasons = []
+    if quartz_target(summary.get("architectures", []), gpu_arch) is None:
+        reasons.append(f"{gpu_arch} is not among its {platform_name} architectures")
+    for pipeline in ("rocm", "pytorch"):
+        status = summary.get(pipeline, {}).get("build", {}).get("status")
+        if status != "success":
+            reasons.append(f"{platform_name} {pipeline} build is {status or 'absent'}")
+    if not summary.get("urls", {}).get("wheels"):
+        reasons.append(f"no {platform_name} wheels URL")
+    if check_tests:
+        results, _ = quartz_arch_tests(document, platform_name, gpu_arch)
+        for suite, (target, status) in results.items():
+            if status != "success":
+                reasons.append(
+                    f"{platform_name} {suite} tests of {target} are {status}"
+                )
+    return "; ".join(reasons)
+
+
+def _rocm_build_from_quartz(
+    document: dict,
+    url: str,
+    platform_name: str,
+    gpu_arch: str,
+    source: str,
+    index_url: str = "",
+) -> RocmBuild:
+    """The build that ``document`` describes. An explicit ``index_url`` wins
+    over the wheels URL of the document."""
+    urls = document.get("summary", {}).get(platform_name, {}).get("urls", {})
+    _, untested = quartz_arch_tests(document, platform_name, gpu_arch)
+    return RocmBuild(
+        rocm_version=document["rocm_version"],
+        index_url=index_url or urls.get("wheels") or ROCM_TORCH_INDEX_URL,
+        source=source,
+        build_date=document.get("build_date") or None,
+        therock_commit=document.get("therock_commit") or None,
+        status_url=url,
+        untested=untested,
+    )
+
+
+def _newest_quartz_nightly() -> datetime.date:
+    """The build date of the nightly that ``nightly/latest.json`` names.
+
+    The pointer is a git symlink, so raw GitHub serves its target path (for
+    example ``20261118/status.json``) instead of the document.
+    """
+    url = f"{QUARTZ_NIGHTLY_URL}latest.json"
+    body = fetch_quartz_text(url)
+    if body is None:
+        fail(f"Quartz publishes no {url}.", "Pass --rocm-version to install a build.")
+    if body.lstrip().startswith("{"):
+        build_date = str(_parse_quartz_status(url, body).get("build_date", ""))
+    else:
+        build_date = body.strip().split("/", 1)[0]
+    try:
+        return datetime.datetime.strptime(build_date, "%Y%m%d").date()
+    except ValueError:
+        fail(f"{url} names no nightly build date: {body.strip()[:80]!r}")
+
+
+def _find_quartz_nightly(
+    platform_name: str,
+    gpu_arch: str,
+    index_url: str = "",
+    *,
+    require_platform_builds: Tuple[Tuple[str, str], ...] = (),
+) -> Tuple[Optional[RocmBuild], List[str], datetime.date]:
+    """Search back QUARTZ_LOOKBACK_DAYS for a usable nightly for ``gpu_arch``.
+
+    ``require_platform_builds`` takes additional ``(platform, gpu_arch)`` pairs
+    whose ROCm and PyTorch builds and wheels URL must also be ``success``
+    without rejecting on test entries for those extra platforms.
+    """
+    newest = _newest_quartz_nightly()
+    rejected: List[str] = []
+    for days_back in range(QUARTZ_LOOKBACK_DAYS):
+        build_date = (newest - datetime.timedelta(days=days_back)).strftime("%Y%m%d")
+        url = _quartz_status_url(build_date)
+        body = fetch_quartz_text(url)
+        if body is None:
+            rejected.append(f"  {build_date}: no status.json")
+            continue
+        document = _parse_quartz_status(url, body)
+        reasons = []
+        reason = quartz_rejection(document, platform_name, gpu_arch)
+        if reason:
+            reasons.append(reason)
+        for extra_platform, extra_arch in require_platform_builds:
+            extra_reason = quartz_rejection(
+                document, extra_platform, extra_arch, check_tests=False
+            )
+            if extra_reason and extra_reason not in reasons:
+                reasons.append(extra_reason)
+        if reasons:
+            rejected.append(
+                f"  {build_date} ({document.get('rocm_version')}): {'; '.join(reasons)}"
+            )
+            continue
+        return (
+            _rocm_build_from_quartz(
+                document, url, platform_name, gpu_arch, "quartz", index_url
+            ),
+            rejected,
+            newest,
+        )
+    return None, rejected, newest
+
+
+def find_quartz_nightly(
+    platform_name: str,
+    gpu_arch: str,
+    index_url: str = "",
+    *,
+    require_platform_builds: Tuple[Tuple[str, str], ...] = (),
+) -> Optional[RocmBuild]:
+    """The newest usable Quartz nightly for ``gpu_arch``, or None if none passed."""
+    build, _, _ = _find_quartz_nightly(
+        platform_name,
+        gpu_arch,
+        index_url,
+        require_platform_builds=require_platform_builds,
+    )
+    return build
+
+
+def select_quartz_nightly(
+    platform_name: str, gpu_arch: str, index_url: str = ""
+) -> RocmBuild:
+    """The newest nightly that Quartz reports usable for ``gpu_arch``."""
+    build, rejected, newest = _find_quartz_nightly(platform_name, gpu_arch, index_url)
+    if build is not None:
+        return build
+    fail(
+        f"Quartz reports no usable ROCm nightly for {platform_name} {gpu_arch} in "
+        f"the {QUARTZ_LOOKBACK_DAYS} days up to {newest:%Y%m%d}:",
+        *rejected,
+        "Pass --rocm-version VERSION to install a specific build.",
+    )
+
+
+def describe_rocm_version(
+    rocm_version: str, index_url: str, platform_name: str, gpu_arch: str
+) -> RocmBuild:
+    """The --rocm-version build, with its Quartz metadata when Quartz has it.
+
+    An explicit version is installed even when Quartz reports it unusable,
+    so an older run can be reproduced; setup only warns. A version that is
+    not a nightly, or a nightly from before Quartz, has no build date or
+    TheRock commit. ``index_url`` is --torch-index-url, "" when not given.
+    """
+    match = _NIGHTLY_VERSION.fullmatch(rocm_version)
+    url = _quartz_status_url(match[1]) if match else ""
+    body = fetch_quartz_text(url) if url else None
+    document = _parse_quartz_status(url, body) if body is not None else {}
+    if document.get("rocm_version") != rocm_version:
+        warn(
+            f"Quartz has no nightly status.json for ROCm {rocm_version}.",
+            "The results record no TheRock build date, commit or test coverage "
+            "for it.",
+        )
+        return RocmBuild(
+            rocm_version, index_url or ROCM_TORCH_INDEX_URL, "--rocm-version"
+        )
+    reason = quartz_rejection(document, platform_name, gpu_arch)
+    if reason:
+        warn(
+            f"Quartz reports that ROCm {rocm_version} is not usable: {reason}.",
+            "Installing it because --rocm-version names it.",
+        )
+    return _rocm_build_from_quartz(
+        document, url, platform_name, gpu_arch, "--rocm-version", index_url
+    )
+
+
+def _parse_rocm_pin_entry(entry: object, label: str, source_name: str) -> RocmBuild:
+    if not isinstance(entry, dict):
+        fail(f"{label} must be a JSON object.")
+    rocm_version = str(entry.get("rocm_version") or "").strip()
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+!-]*", rocm_version):
+        fail(
+            f"{label} has invalid rocm_version {entry.get('rocm_version')!r}.",
+            "Expected a ROCm wheel version such as 10.3.0a20261123.",
+        )
+    rocm_libraries_commit = (
+        str(entry.get("rocm_libraries_commit") or "").strip().lower()
+    )
+    if not re.fullmatch(r"[0-9a-f]{40}", rocm_libraries_commit):
+        fail(
+            f"{label} has invalid rocm_libraries_commit "
+            f"{entry.get('rocm_libraries_commit')!r}.",
+            "Expected a 40-character commit SHA.",
+        )
+    therock_raw = entry.get("therock_commit")
+    therock_commit: Optional[str] = None
+    if therock_raw:
+        therock_commit = str(therock_raw).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", therock_commit):
+            fail(
+                f"{label} has invalid therock_commit {therock_raw!r}.",
+                "Expected a 40-character commit SHA.",
+            )
+    build_date = str(entry.get("build_date") or "").strip() or None
+    index_url = str(entry.get("index_url") or "").strip() or ROCM_TORCH_INDEX_URL
+    status_url = _quartz_status_url(build_date) if build_date else None
+    return RocmBuild(
+        rocm_version=rocm_version,
+        index_url=index_url,
+        source=source_name,
+        build_date=build_date,
+        therock_commit=therock_commit,
+        status_url=status_url,
+        untested=None,
+        rocm_libraries_commit=rocm_libraries_commit,
+    )
+
+
+def read_rocm_pins(
+    path: Optional[Path] = None,
+) -> Tuple[str, Dict[str, RocmBuild]]:
+    """Read all per-arch pins and the default arch key from ``rocm-pin.json``."""
+    pin_path = ROCM_PIN_FILE if path is None else path
+    try:
+        data = json.loads(pin_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        fail(
+            f"cannot read ROCm pin file {pin_path}: {exc}.",
+            "Restore rocm-pin.json, or pass --rocm-version and --rocm-libraries-ref.",
+        )
+    if not isinstance(data, dict):
+        fail(f"{pin_path} must contain a JSON object.")
+    archs_raw = data.get("archs")
+    if not isinstance(archs_raw, dict) or not archs_raw:
+        fail(f"{pin_path} must contain a non-empty 'archs' object.")
+    pins: Dict[str, RocmBuild] = {}
+    for arch_key, entry in archs_raw.items():
+        if not isinstance(arch_key, str) or not arch_key.strip():
+            fail(f"{pin_path} has an empty architecture key in 'archs'.")
+        norm_arch = arch_key.strip().lower()
+        pins[norm_arch] = _parse_rocm_pin_entry(
+            entry, f"{pin_path}['archs'][{norm_arch!r}]", pin_path.name
+        )
+    default_arch = str(data.get("default") or "").strip().lower()
+    if default_arch not in pins:
+        fail(
+            f"{pin_path} has invalid default arch {data.get('default')!r}.",
+            f"Expected one of: {', '.join(pins)}.",
+        )
+    return default_arch, pins
+
+
+def read_rocm_pin(
+    gpu_arch: Optional[str] = None, path: Optional[Path] = None
+) -> RocmBuild:
+    """Read the checked-in ROCm + rocm-libraries pin for ``gpu_arch``.
+
+    Falls back to the ``default`` arch in ``rocm-pin.json`` when ``gpu_arch``
+    is None or has no explicit entry.
+    """
+    default_arch, pins = read_rocm_pins(path)
+    if gpu_arch:
+        norm = gpu_arch.strip().lower()
+        if norm in pins:
+            return pins[norm]
+    return pins[default_arch]
+
+
+def _fetch_therock_rocm_libraries_commit(
+    therock_commit: str, repo_url: Optional[str] = None
+) -> str:
+    """Resolve the rocm-libraries gitlink at ``therock_commit`` in TheRock.
+
+    Raises ``RuntimeError`` on invalid input, missing git, fetch failure, or a
+    missing submodule entry so callers can choose fatal vs advisory handling.
+    """
+    url = repo_url or THEROCK_REPO_URL
+    commit = therock_commit.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise RuntimeError(
+            f"expected a 40-character TheRock commit SHA, got {therock_commit!r}."
+        )
+    with tempfile.TemporaryDirectory(prefix="therock-ref-") as tmp:
+        git = ["-C", tmp]
+        try:
+            git_output(["init", "--bare", "--quiet", tmp])
+            git_output(
+                [
+                    *git,
+                    "fetch",
+                    "--quiet",
+                    "--depth",
+                    "1",
+                    "--filter=tree:0",
+                    url,
+                    commit,
+                ]
+            )
+            entry = git_output(
+                [*git, "ls-tree", "FETCH_HEAD", "--", THEROCK_ROCM_LIBRARIES_PATH]
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"git not found on PATH; cannot resolve {THEROCK_ROCM_LIBRARIES_PATH} "
+                f"commit for TheRock {commit}."
+            ) from exc
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()
+            msg = (
+                f"cannot resolve {THEROCK_ROCM_LIBRARIES_PATH} commit for "
+                f"TheRock {commit} from {url}."
+            )
+            if detail:
+                msg = f"{msg}\n{detail}"
+            raise RuntimeError(msg) from exc
+    parts = entry.split()
+    if (
+        len(parts) != 4
+        or parts[0] != "160000"
+        or parts[1] != "commit"
+        or not re.fullmatch(r"[0-9a-f]{40}", parts[2])
+        or parts[3] != THEROCK_ROCM_LIBRARIES_PATH
+    ):
+        raise RuntimeError(
+            f"TheRock commit {commit} has no '{THEROCK_ROCM_LIBRARIES_PATH}' "
+            f"submodule entry in {url} (got {entry!r})."
+        )
+    return parts[2]
+
+
+def resolve_therock_rocm_libraries_commit(
+    therock_commit: str,
+    repo_url: Optional[str] = None,
+    *,
+    required: bool = True,
+) -> Optional[str]:
+    """The rocm-libraries submodule commit pinned by ``therock_commit`` in TheRock.
+
+    Uses a bare, tree-filtered git fetch of the single commit (~10 KB, no
+    GitHub REST API rate limit) and reads the ``rocm-libraries`` gitlink via
+    ``git ls-tree``. When ``required`` is True, exits with an actionable error
+    on failure; when False (advisory check for an existing checkout), warns and
+    returns None.
+    """
+    try:
+        return _fetch_therock_rocm_libraries_commit(therock_commit, repo_url)
+    except RuntimeError as exc:
+        lines = str(exc).splitlines()
+        if required:
+            fail(
+                *lines,
+                "Pass --rocm-libraries-ref <sha> to select rocm-libraries explicitly.",
+            )
+        warn(*lines, "Keeping the existing rocm-libraries/ checkout.")
+        return None
 
 
 def default_workspace() -> Path:
@@ -268,18 +864,12 @@ for root in roots:
             if not lib_dir.is_dir() or not any(lib_dir.glob("libMIOpen.so*")):
                 continue
         elif kind == "core":
+            # Not gated on how amdsmi is packaged: since about rocm 10.1 the
+            # core wheel ships share/amd_smi/amdsmi without setup.py or
+            # pyproject.toml, and comgr and rocprofiler also use this prefix.
             if not child.name.startswith("_rocm_sdk_core"):
                 continue
-            amd_smi_dir = child.joinpath("share/amd_smi")
-            if not (
-                child.joinpath("lib").is_dir()
-                and any(child.joinpath("lib").glob("libamd_smi.so*"))
-                and amd_smi_dir.is_dir()
-                and (
-                    amd_smi_dir.joinpath("setup.py").is_file()
-                    or amd_smi_dir.joinpath("pyproject.toml").is_file()
-                )
-            ):
+            if not child.joinpath("lib").is_dir():
                 continue
         else:
             print(f"ERROR: unknown ROCm wheel prefix kind: {kind}", file=sys.stderr)
@@ -369,6 +959,24 @@ else:
 print("\n" + mode)
 """
 
+# Compile the AITER backends that --runtime aiter runs on this GPU (see
+# aiter_executor.prebuild). Exit 1 when any of them fails.
+_AITER_PREBUILD = r"""
+import sys
+
+from dnn_benchmarking.execution import aiter_executor
+
+reason = aiter_executor.prebuild_skip_reason()
+if reason:
+    print(f"  Nothing to compile: {reason}.")
+    sys.exit(0)
+failed = 0
+for label, error in aiter_executor.prebuild():
+    failed += error is not None
+    print(f"  {label}: {error}" if error else f"  {label}", flush=True)
+sys.exit(1 if failed else 0)
+"""
+
 
 # --- CLI -------------------------------------------------------------------
 
@@ -381,6 +989,19 @@ def _commit_sha(value: str) -> str:
             f"expected a full 40-character commit SHA, got {value!r}"
         )
     return sha
+
+
+def _rocm_version(value: str) -> str:
+    """--rocm-version: 'latest' (Quartz) or a wheel version such as 10.3.0a20261123."""
+    version = value.strip()
+    if version.lower() == "latest":
+        return "latest"
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+!-]*", version):
+        raise argparse.ArgumentTypeError(
+            f"expected 'latest' or a ROCm wheel version such as 10.3.0a20261123, "
+            f"got {value!r}"
+        )
+    return version
 
 
 def _cmake_define(value: str) -> str:
@@ -421,7 +1042,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="rocm",
         help=(
             "Select how torch is provided. Default: rocm\n"
-            "  rocm: install ROCm torch nightly, use ROCm libraries/toolchain "
+            "  rocm: install the ROCm torch nightly pinned in rocm-pin.json "
+            "(or --rocm-version latest / VERSION), use ROCm libraries/toolchain "
             "from the torch wheel's bundled ROCm SDK packages, and build local "
             "hipDNN/provider artifacts when absent.\n"
             "  cuda: install CUDA torch from PyPI (or --torch-index-url) for the "
@@ -450,12 +1072,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-editable",
         dest="editable_install",
         action="store_false",
-        help="Install dnn-benchmarking into the venv instead of linking to the source tree.",
+        help=(
+            "Install dnn-benchmarking and the rocKE packages into the venv "
+            "instead of linking to the source tree."
+        ),
     )
     parser.add_argument(
         "--torch-index-url",
         default="",
-        help="Override the pip index URL used for torch.",
+        help=(
+            "Override the pip index URL used for torch. In rocm mode without "
+            "--rocm-version, setup does not read Quartz and installs the "
+            "newest ROCm torch on this index."
+        ),
+    )
+    parser.add_argument(
+        "--rocm-version",
+        type=_rocm_version,
+        default=None,
+        metavar="VERSION",
+        help=(
+            "ROCm wheel version for --torch-mode rocm: 'latest' (the newest "
+            f"nightly of the last {QUARTZ_LOOKBACK_DAYS} days that Quartz "
+            "reports usable for the GPU architecture) or a specific version "
+            "such as 10.3.0a20261123 (installed even when Quartz reports it "
+            "failed, to reproduce an older run). Default: the version pinned "
+            "in rocm-pin.json."
+        ),
     )
     parser.add_argument(
         "--gpu-arch",
@@ -479,10 +1122,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--reuse-artifacts",
         action="store_true",
         help=(
-            "Skip building hipDNN/the provider plugins from source and use "
-            "whatever is already installed in the selected ROCm prefix (e.g. a "
-            "prior build in the same workspace). Fails if hipDNN is absent there "
-            "-- this never falls back to building."
+            "Skip building hipDNN, providers and Python bindings; use the "
+            "installed hipDNN prefix and hipdnn_frontend package instead. "
+            "ROCm, CPU and none modes require a pre-existing venv with the "
+            "requested torch mode and no --clean. --torch-mode existing keeps "
+            "the installed torch; CUDA-only setups need no hipDNN bindings."
+        ),
+    )
+    parser.add_argument(
+        "--no-aiter",
+        dest="aiter",
+        action="store_false",
+        help=(
+            "Skip the AITER stage (fetch, install and kernel compile for "
+            "--runtime aiter). Other runtimes do not need it."
         ),
     )
     parser.add_argument(
@@ -492,7 +1145,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Delete and recreate the virtual environment and wipe the hipDNN/"
             "provider and binding CMake build directories. By default setup "
             "reuses the existing venv (and its torch) and rebuilds incrementally; "
-            "changing its --torch-mode, --gpu-arch or --torch-index-url then "
+            "changing its --torch-mode, --gpu-arch, --torch-index-url or "
+            "--rocm-version then "
             "requires --clean. A build directory configured with other CMake "
             "arguments (another --workspace, --rocm-prefix, GPU arch or "
             "--cmake-arg) is wiped without --clean."
@@ -505,10 +1159,10 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Full 40-character rocm-libraries commit to fetch when "
             "rocm-libraries/ is absent. "
-            "Default: the submodule commit pinned in this repository (`git "
-            "rev-parse HEAD:rocm-libraries`). Needed where no git metadata "
-            "exists (Docker builds, source tarballs); without it setup falls "
-            "back to the moving .gitmodules branch and warns."
+            "Default: in rocm mode with --rocm-version latest or a "
+            "Quartz-known --rocm-version, the rocm-libraries commit pinned by "
+            "that nightly's TheRock commit; otherwise rocm_libraries_commit "
+            "from rocm-pin.json."
         ),
     )
     parser.add_argument(
@@ -525,8 +1179,9 @@ def build_parser() -> argparse.ArgumentParser:
             "absent, because argparse reads a bare '-DFOO=ON' as an option "
             "rather than a value unless it is written '--cmake-arg=-DFOO=ON'. "
             "On Linux, rocKE (HIPKERNELPROVIDER_ENABLE_ROCKE, "
-            "HIPDNN_ENABLE_KERNEL_INGESTOR) is ON by default; set both OFF to "
-            "skip it."
+            "HIPDNN_ENABLE_KERNEL_INGESTOR) and FlyDSL "
+            "(HIPKERNELPROVIDER_ENABLE_FLYDSL) are ON by default; set them OFF "
+            "to skip them."
         ),
     )
     parser.add_argument(
@@ -551,12 +1206,14 @@ class Setup:
     def __init__(self, args: argparse.Namespace) -> None:
         self.torch_mode = args.torch_mode
         self.reuse_artifacts = args.reuse_artifacts
+        self.with_aiter = args.aiter
         self.auto_yes = args.yes
         self.clean = args.clean
         self.rocm_prefix = args.rocm_prefix
         self.rocm_libraries_ref = args.rocm_libraries_ref
         self.gpu_arch_override = args.gpu_arch
         self.torch_index_url = args.torch_index_url
+        self.rocm_version = args.rocm_version
         self.editable_install = args.editable_install
         self.extra_cmake_args = list(args.cmake_args)
         self.resolved_torch_index_url = ""
@@ -612,54 +1269,106 @@ class Setup:
 
     # -- rocm-libraries checkout --------------------------------------------
 
+    def _resolve_rocm_libraries_ref(
+        self, *, required: bool = True
+    ) -> Tuple[str, str, Optional[str]]:
+        """Return ``(ref, source, therock_commit)`` for the rocm-libraries checkout.
+
+        Precedence:
+        1. Explicit ``--rocm-libraries-ref``.
+        2. In ``rocm`` mode (or ``existing`` on a ROCm venv), the cached
+           ``rocm_libraries_commit`` in ``ROCM_BUILD_RECORD`` (already set when
+           installed from ``rocm-pin.json``), or resolved from its Quartz
+           ``therock_commit`` via ``ROCm/TheRock`` so ``miopen-provider`` and
+           hipDNN stay in lockstep with the wheel's MIOpen.
+        3. ``rocm_libraries_commit`` from the checked-in ``rocm-pin.json``.
+        """
+        if self.rocm_libraries_ref:
+            return self.rocm_libraries_ref, "--rocm-libraries-ref", None
+        if self.installed_torch_mode == "rocm":
+            record = self._read_venv_record(ROCM_BUILD_RECORD)
+            if record:
+                therock_commit = record.get("therock_commit")
+                if not isinstance(therock_commit, str) or not therock_commit:
+                    therock_commit = None
+                recorded_ref = record.get("rocm_libraries_commit")
+                if isinstance(recorded_ref, str) and re.fullmatch(
+                    r"[0-9a-f]{40}", recorded_ref
+                ):
+                    source = str(record.get("source") or "quartz")
+                    return recorded_ref, source, therock_commit
+                if therock_commit:
+                    print(
+                        "Resolving rocm-libraries commit for TheRock "
+                        f"{therock_commit[:12]}..."
+                    )
+                    ref = resolve_therock_rocm_libraries_commit(
+                        therock_commit, required=required
+                    )
+                    if ref is None:
+                        return "", "quartz", therock_commit
+                    record["rocm_libraries_commit"] = ref
+                    try:
+                        (self.venv_dir / ROCM_BUILD_RECORD).write_text(
+                            json.dumps(record) + "\n"
+                        )
+                    except OSError:
+                        pass
+                    return ref, "quartz", therock_commit
+        pin = read_rocm_pin(self.gpu_arch or self.gpu_arch_override)
+        return pin.rocm_libraries_commit or "", pin.source, pin.therock_commit
+
     def ensure_rocm_libraries_checkout(self) -> None:
         """Fetch rocm-libraries if absent.
 
-        It is a git submodule (see .gitmodules), so `git submodule update
-        --init` also works. This is the fast path used only when the directory
-        isn't already a checkout: a sparse, blobless clone of the pinned
-        submodule commit (or --rocm-libraries-ref), limited to the hipDNN/
-        provider sources and root CMake tooling this script builds.
-        To build against a different ref, check it out directly, e.g.
+        Clones a sparse, blobless checkout of the resolved commit
+        (--rocm-libraries-ref, else the commit matched to the installed ROCm
+        build, else rocm-pin.json), limited to the hipDNN/provider sources and
+        root CMake tooling this script builds. To build against a different
+        ref, check it out directly, e.g.
         `git -C rocm-libraries fetch --depth 1 origin <ref> &&
          git -C rocm-libraries checkout FETCH_HEAD`.
         """
-        gitmodules = str(SCRIPT_DIR / ".gitmodules")
-        ref = self.rocm_libraries_ref
-        if not ref:
-            try:
-                ref = git_output(
-                    ["-C", str(SCRIPT_DIR), "rev-parse", "HEAD:rocm-libraries"]
-                )
-            except subprocess.CalledProcessError:
-                ref = git_output(
-                    ["config", "-f", gitmodules, "submodule.rocm-libraries.branch"]
-                )
-                warn(
-                    "could not resolve the pinned rocm-libraries commit (no git "
-                    "metadata, e.g. a Docker build or source tarball); falling "
-                    f"back to the MOVING branch '{ref}'.",
-                    "The hipDNN/provider build is not reproducible. Pass "
-                    "--rocm-libraries-ref <sha> (`git rev-parse "
-                    "HEAD:rocm-libraries` in a checkout of this repository).",
-                )
+        has_checkout = (ROCM_LIBRARIES_DIR / ".git").exists()
+        ref, source, therock_commit = self._resolve_rocm_libraries_ref(
+            required=not has_checkout
+        )
         # Only a full commit id can be compared with HEAD; a branch moves.
         pinned = re.fullmatch(r"[0-9a-f]{40}", ref) is not None
 
-        if (ROCM_LIBRARIES_DIR / ".git").exists():
-            if not (ROCM_LIBRARIES_DIR / "cmake").is_dir():
+        if has_checkout:
+            # A sparse clone made by an older setup lacks root dirs added since.
+            missing = [
+                path
+                for path in ROCM_LIBRARIES_ROOT_DIRS
+                if not (ROCM_LIBRARIES_DIR / path).is_dir()
+            ]
+            if missing and self._rocm_libraries_is_sparse():
                 run_git(
-                    ["-C", str(ROCM_LIBRARIES_DIR), "sparse-checkout", "add", "cmake"]
+                    ["-C", str(ROCM_LIBRARIES_DIR), "sparse-checkout", "add", *missing]
                 )
             # An existing checkout is reused as-is, so a pin bump or a broken
             # sparse clone would otherwise go unnoticed.
             head = git_output(["-C", str(ROCM_LIBRARIES_DIR), "rev-parse", "HEAD"])
             if pinned and head != ref:
-                warn(
-                    f"rocm-libraries is at {head[:12]}, not the pinned {ref[:12]}. "
-                    "Check out that commit in rocm-libraries/ (e.g. `git submodule "
-                    "update rocm-libraries`) or delete the directory to fetch it."
-                )
+                if source == "quartz":
+                    therock_note = (
+                        f" (matched to TheRock {therock_commit[:12]})"
+                        if therock_commit
+                        else " (matched to the Quartz ROCm nightly)"
+                    )
+                    warn(
+                        f"rocm-libraries is at {head[:12]}, not {ref[:12]}"
+                        f"{therock_note}. Check out that commit in "
+                        "rocm-libraries/ or delete the directory to fetch it "
+                        "(or pass --rocm-libraries-ref to override)."
+                    )
+                else:
+                    warn(
+                        f"rocm-libraries is at {head[:12]}, not the pinned "
+                        f"{ref[:12]}. Check out that commit in rocm-libraries/ "
+                        "or delete the directory to fetch it."
+                    )
             if not (ROCM_LIBRARIES_DIR / "CMakePresets.json").is_file():
                 warn(
                     "rocm-libraries/CMakePresets.json is missing (a non-cone "
@@ -667,17 +1376,16 @@ class Setup:
                 )
             return
 
-        # An uninitialised submodule leaves an empty directory; anything else
-        # here is not ours to delete without asking.
+        # Leave any non-empty non-git directory intact unless confirmed.
         if ROCM_LIBRARIES_DIR.exists() and any(ROCM_LIBRARIES_DIR.iterdir()):
             self._confirm(
                 f"replace {ROCM_LIBRARIES_DIR}, which is not a git checkout and "
                 "is not empty"
             )
-        url = git_output(["config", "-f", gitmodules, "submodule.rocm-libraries.url"])
+        url = ROCM_LIBRARIES_REPO_URL
         print(
             f"Fetching rocm-libraries ({ref}) via sparse checkout "
-            "(cmake, projects/hipdnn, dnn-providers)..."
+            f"({', '.join(ROCM_LIBRARIES_SPARSE_DIRS)})..."
         )
         # Clone beside the target and move it in only once checked out: a
         # failed or interrupted fetch must not leave a .git directory behind
@@ -703,16 +1411,7 @@ class Setup:
             # CMakePresets.json. `set --cone` needs git 2.35; `init --cone` is
             # older.
             run_git([*git, "sparse-checkout", "init", "--cone"])
-            run_git(
-                [
-                    *git,
-                    "sparse-checkout",
-                    "set",
-                    "cmake",
-                    "projects/hipdnn",
-                    "dnn-providers",
-                ]
-            )
+            run_git([*git, "sparse-checkout", "set", *ROCM_LIBRARIES_SPARSE_DIRS])
             run_git([*git, "fetch", "--quiet", "--depth", "1", "origin", ref])
             run_git([*git, "checkout", "--quiet", "FETCH_HEAD"])
         except BaseException:
@@ -722,6 +1421,153 @@ class Setup:
         if ROCM_LIBRARIES_DIR.exists():
             rmtree(ROCM_LIBRARIES_DIR)
         os.replace(staging, ROCM_LIBRARIES_DIR)
+
+    @staticmethod
+    def _rocm_libraries_is_sparse() -> bool:
+        try:
+            return (
+                git_output(
+                    [
+                        "-C",
+                        str(ROCM_LIBRARIES_DIR),
+                        "config",
+                        "--get",
+                        "core.sparseCheckout",
+                    ]
+                )
+                == "true"
+            )
+        except subprocess.CalledProcessError:
+            return False
+
+    @staticmethod
+    def _pinned_submodule_commit(name: str, fallback_note: str) -> str:
+        """The commit this repository pins for submodule ``name``.
+
+        Without git metadata (a Docker build or a source tarball) there is no
+        pin to read, so warn and return the submodule's moving branch.
+        """
+        try:
+            return git_output(["-C", str(SCRIPT_DIR), "rev-parse", f"HEAD:{name}"])
+        except subprocess.CalledProcessError:
+            branch = git_output(
+                [
+                    "config",
+                    "-f",
+                    str(SCRIPT_DIR / ".gitmodules"),
+                    f"submodule.{name}.branch",
+                ]
+            )
+            warn(
+                f"could not resolve the pinned {name} commit (no git metadata, "
+                "e.g. a Docker build or source tarball); falling back to the "
+                f"MOVING branch '{branch}'.",
+                fallback_note,
+            )
+            return branch
+
+    # -- AITER ----------------------------------------------------------------
+
+    def ensure_aiter_checkout(self) -> None:
+        """Fetch AITER at its pinned submodule commit if absent.
+
+        `git submodule update --init --recursive aiter` also works. This path
+        fetches only the pinned commit and the AITER submodules that its JIT
+        compiles against (AITER_SUBMODULES), each at depth 1. An existing
+        checkout is reused as-is.
+        """
+        ref = self._pinned_submodule_commit(
+            "aiter", "The AITER rows are not reproducible."
+        )
+        pinned = re.fullmatch(r"[0-9a-f]{40}", ref) is not None
+        if (AITER_DIR / ".git").exists():
+            head = git_output(["-C", str(AITER_DIR), "rev-parse", "HEAD"])
+            if pinned and head != ref:
+                warn(
+                    f"aiter is at {head[:12]}, not the pinned {ref[:12]}. Check "
+                    "out that commit in aiter/ (e.g. `git submodule update "
+                    "--recursive aiter`) or delete the directory to fetch it."
+                )
+            self._init_aiter_submodules(AITER_DIR)
+            return
+
+        # An uninitialised submodule leaves an empty directory; anything else
+        # here is not ours to delete without asking.
+        if AITER_DIR.exists() and any(AITER_DIR.iterdir()):
+            self._confirm(
+                f"replace {AITER_DIR}, which is not a git checkout and is not empty"
+            )
+        url = git_output(
+            ["config", "-f", str(SCRIPT_DIR / ".gitmodules"), "submodule.aiter.url"]
+        )
+        print(f"Fetching aiter ({ref}) at depth 1...")
+        # Same staging as rocm-libraries: an interrupted fetch must not leave
+        # a .git directory that the next run would reuse.
+        staging = AITER_DIR.with_name(AITER_DIR.name + ".partial")
+        if staging.exists():
+            rmtree(staging)
+        git = ["-C", str(staging)]
+        try:
+            run_git(["init", "--quiet", str(staging)])
+            run_git([*git, "remote", "add", "origin", url])
+            run_git([*git, "fetch", "--quiet", "--depth", "1", "origin", ref])
+            run_git([*git, "checkout", "--quiet", "FETCH_HEAD"])
+            self._fetch_tags_at(staging, ref)
+            self._init_aiter_submodules(staging)
+        except BaseException:
+            if staging.exists():
+                rmtree(staging)
+            raise
+        if AITER_DIR.exists():
+            rmtree(AITER_DIR)
+        os.replace(staging, AITER_DIR)
+
+    @staticmethod
+    def _fetch_tags_at(checkout: Path, commit: str) -> None:
+        """Fetch the tags of ``origin`` that point at ``commit``.
+
+        AITER's package version comes from ``git describe`` (setuptools_scm).
+        A depth-1 fetch has no tags, so a release commit would install as
+        ``0.1.1.dev1+g<sha>`` and the result files would record that version.
+        """
+        listing = git_output(["-C", str(checkout), "ls-remote", "--tags", "origin"])
+        tags = set()
+        for line in listing.splitlines():
+            sha, _, name = line.partition("\t")
+            if sha == commit:
+                tags.add(name.removeprefix("refs/tags/").removesuffix("^{}"))
+        for tag in sorted(tags):
+            ref = f"refs/tags/{tag}"
+            run_git(
+                ["-C", str(checkout), "fetch", "--quiet", "--depth", "1", "origin"]
+                + [f"{ref}:{ref}"]
+            )
+
+    @staticmethod
+    def _init_aiter_submodules(checkout: Path) -> None:
+        """Fetch each AITER submodule that is not checked out, at depth 1.
+
+        A checked-out submodule is left alone, so local changes survive.
+        """
+        missing = [
+            path
+            for path in AITER_SUBMODULES
+            if not (checkout / path).is_dir() or not any((checkout / path).iterdir())
+        ]
+        if missing:
+            run_git(
+                [
+                    "-C",
+                    str(checkout),
+                    "submodule",
+                    "update",
+                    "--quiet",
+                    "--init",
+                    "--depth",
+                    "1",
+                    *missing,
+                ]
+            )
 
     # -- venv lifecycle -----------------------------------------------------
 
@@ -752,6 +1598,10 @@ class Setup:
         lines = [
             f"export PYTHONPYCACHEPREFIX={shlex.quote(str(self.workspace / 'pycache'))}",
             f"export DNN_BENCH_WORKSPACE={shlex.quote(str(self.workspace))}",
+            # Where the AITER stage compiled AITER's modules (see
+            # aiter_executor.prepare_aiter_environment): a plain `import
+            # aiter` in the venv then loads them instead of compiling again.
+            f"export AITER_JIT_DIR={shlex.quote(str(self.venv_dir / 'aiter-jit'))}",
         ]
         if rocm_prefix:
             lines.append(f"export ROCM_PATH={shlex.quote(rocm_prefix)}")
@@ -807,6 +1657,11 @@ class Setup:
         return arch
 
     @functools.cached_property
+    def cmake(self) -> str:
+        """The checked cmake executable; the check runs once per Setup."""
+        return require_working_cmake()
+
+    @functools.cached_property
     def hip_arch_args(self):
         """GPU_TARGETS/AMDGPU_TARGETS flags for the HIP device-code builds.
 
@@ -826,9 +1681,21 @@ class Setup:
     def _detect_gpu_arch() -> str:
         """The one GPU arch the ROCm tools report, "" when none.
 
-        gfx000 is the CPU agent. A host with several distinct archs has no
-        single right answer, so the user must choose.
+        A host with several distinct archs has no single right answer, so the
+        user must choose.
         """
+        tool, archs = Setup._detected_gpu_archs()
+        if len(archs) > 1:
+            fail(
+                f"{tool} reports several GPU architectures: {', '.join(archs)}.",
+                "Pass --gpu-arch to choose the one to install and build for.",
+            )
+        return archs[0] if archs else ""
+
+    @staticmethod
+    def _detected_gpu_archs() -> tuple:
+        """(tool, sorted GPU archs) from the first ROCm tool that reports any,
+        or ("", []). gfx000 is the CPU agent."""
         for tool in ("rocm_agent_enumerator", "rocminfo"):
             if not shutil.which(tool):
                 continue
@@ -844,14 +1711,9 @@ class Setup:
                 warn(f"{tool} did not finish within {DETECT_TIMEOUT_S}s; ignoring it.")
                 continue
             archs = sorted(set(_GFX_ARCH.findall(out)) - {"gfx000"})
-            if len(archs) > 1:
-                fail(
-                    f"{tool} reports several GPU architectures: {', '.join(archs)}.",
-                    "Pass --gpu-arch to choose the one to install and build for.",
-                )
             if archs:
-                return archs[0]
-        return ""
+                return tool, archs
+        return "", []
 
     # -- ROCm wheel prefix discovery ----------------------------------------
 
@@ -917,12 +1779,15 @@ class Setup:
                 "--rocm-prefix.",
             )
 
+        # The devel package must match the ROCm wheels already in the venv.
+        version = (self._read_venv_record(ROCM_BUILD_RECORD) or {}).get("rocm_version")
+        package = f"rocm-sdk-devel=={version}" if version else "rocm-sdk-devel"
         print(
             "ROCm SDK compiler/toolchain prefix not found; installing "
-            f"rocm-sdk-devel from {index_url}...",
+            f"{package} from {index_url}...",
             file=sys.stderr,
         )
-        self.pip("install", "--pre", "rocm-sdk-devel", "--index-url", index_url)
+        self.pip("install", "--pre", package, "--index-url", index_url)
 
         root = self._rocm_sdk_devel_root(report_errors=True)
         if root:
@@ -945,6 +1810,27 @@ class Setup:
             (path / "setup.py").is_file() or (path / "pyproject.toml").is_file()
         )
 
+    def _link_wheel_amdsmi(self, package: Path, link: Path) -> bool:
+        """Put the SDK wheel's ready-made amdsmi package on the venv path.
+
+        pip cannot install it: it has no setup.py or pyproject.toml. The
+        package loads libamd_smi relative to its resolved path, so a symlink
+        keeps that lookup and a copy would break it.
+        """
+        print(f"Linking amdsmi Python bindings from {package}...")
+        try:
+            if link.is_symlink():  # stale link from an earlier setup
+                link.unlink()
+            link.symlink_to(package, target_is_directory=True)
+        except OSError as error:
+            warn(f"cannot link {link} to {package}: {error}")
+            return False
+        if self.amdsmi_importable():
+            return True
+        link.unlink()
+        warn(f"amdsmi from {package} does not import; trying other sources.")
+        return False
+
     def maybe_install_amdsmi(self, *prefixes: str) -> None:
         if self.amdsmi_importable():
             return
@@ -952,7 +1838,14 @@ class Setup:
         candidates = []
         prefix, status = self.find_rocm_wheel_prefix("core")
         if status == 0:
-            candidates.append(Path(prefix) / "share" / "amd_smi")
+            source = Path(prefix) / "share" / "amd_smi"
+            package = source / "amdsmi"
+            if self._is_amdsmi_source(source):
+                candidates.append(source)
+            elif (package / "__init__.py").is_file() and self._link_wheel_amdsmi(
+                package, Path(prefix).parent / "amdsmi"
+            ):
+                return
         elif status != 1:
             warn("ROCm SDK core discovery failed; skipping SDK amdsmi candidate.")
         candidates += [
@@ -1026,7 +1919,9 @@ class Setup:
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
         if self.torch_mode == "rocm":
-            return self.ensure_rocm_wheel_devel_prefix(self.resolved_torch_index_url)
+            # Reuse must not install the devel SDK into an existing venv.
+            index_url = "" if self.reuse_artifacts else self.resolved_torch_index_url
+            return self.ensure_rocm_wheel_devel_prefix(index_url)
         if self.torch_mode == "existing" and self.installed_torch_mode == "rocm":
             return self.ensure_rocm_wheel_devel_prefix("")
         return self.resolve_installed_rocm_prefix()
@@ -1096,68 +1991,184 @@ class Setup:
                 return
             arch = self._require_gpu_arch()
             print(f"GPU arch: {arch}")
-            print(f"Installing ROCm PyTorch from {index_url}")
-            # ROCm nightlies are pre-release, so --pre lets pip select them.
-            # device-<arch> is the pip extra that pulls the matching
-            # rocm-sdk-device-<arch> package; the base rocm-sdk-core/-libraries
-            # packages are OS/arch-agnostic on this index, so Linux and
-            # Windows always resolve the exact same nightly.
-            self.pip(
-                "install",
-                "--pre",
-                f"torch[device-{arch}]",
-                f"rocm[libraries,devel,device-{arch}]",
-                "--index-url",
-                index_url,
-            )
+            build = self.select_rocm_build(arch)
+            index_url = self.resolved_torch_index_url = build.index_url
+            self.install_rocm_torch(build, arch)
 
         self.installed_torch_mode = self.get_torch_mode()
         self.require_torch_mode(mode)
         (self.venv_dir / TORCH_RECORD).write_text(
             json.dumps({"torch_index_url": index_url, "gpu_arch": arch}) + "\n"
         )
+        if mode == "rocm":
+            self.write_rocm_build_record(build)
+
+    def select_rocm_build(self, arch: str) -> RocmBuild:
+        """The ROCm build to install: --rocm-version (latest or explicit), else
+        the newest build on --torch-index-url, else rocm-pin.json."""
+        platform_name = quartz_platform()
+        if self.rocm_version == "latest":
+            print(
+                f"Selecting the newest ROCm nightly from Quartz ({QUARTZ_NIGHTLY_URL})"
+            )
+            return select_quartz_nightly(platform_name, arch, self.torch_index_url)
+        if self.rocm_version:
+            if ROCM_PIN_FILE.is_file():
+                pin = read_rocm_pin(arch)
+                if pin.rocm_version == self.rocm_version:
+                    return dataclasses.replace(
+                        pin,
+                        index_url=self.torch_index_url or pin.index_url,
+                    )
+            return describe_rocm_version(
+                self.rocm_version, self.torch_index_url, platform_name, arch
+            )
+        if self.torch_index_url:
+            return RocmBuild("", self.torch_index_url, "--torch-index-url")
+        default_arch, pins = read_rocm_pins()
+        norm_arch = arch.strip().lower()
+        if norm_arch in pins:
+            return pins[norm_arch]
+        print(
+            f"{ROCM_PIN_FILE.name} has no entry for {arch}; "
+            f"using default ({default_arch})."
+        )
+        return pins[default_arch]
+
+    def install_rocm_torch(self, build: RocmBuild, arch: str) -> None:
+        """Install ROCm PyTorch and the ROCm SDK wheels of ``build``."""
+        if build.rocm_version:
+            print(
+                f"Installing ROCm PyTorch for ROCm {build.rocm_version} "
+                f"(TheRock {build.therock_commit or 'commit unknown'}, "
+                f"built {build.build_date or 'on an unknown date'}) "
+                f"from {build.index_url}"
+            )
+        else:
+            print(f"Installing the newest ROCm PyTorch from {build.index_url}")
+        if build.untested:
+            print(
+                f"Quartz has no {' or '.join(build.untested)} test result for "
+                f"{arch} in this nightly; setup records it as untested."
+            )
+        # The torch wheel requires rocm[libraries]==<its ROCm version>, so the
+        # pin on rocm also selects a torch of that build.
+        pin = f"=={build.rocm_version}" if build.rocm_version else ""
+        # ROCm nightlies are pre-release, so --pre lets pip select them.
+        # device-<arch> is the pip extra that pulls the matching
+        # rocm-sdk-device-<arch> package; the base rocm-sdk-core/-libraries
+        # packages are OS/arch-agnostic on this index, so Linux and
+        # Windows always resolve the exact same nightly.
+        self.pip(
+            "install",
+            "--pre",
+            f"torch[device-{arch}]",
+            f"rocm[libraries,devel,device-{arch}]{pin}",
+            "--index-url",
+            build.index_url,
+        )
+
+    def installed_rocm_version(self) -> str:
+        """The version of the ``rocm`` package in the venv."""
+        result = self.probe("import importlib.metadata as m; print(m.version('rocm'))")
+        if result.returncode != 0:
+            fail(
+                "cannot read the version of the installed rocm package.",
+                result.stderr.strip(),
+            )
+        return result.stdout.strip()
+
+    def write_rocm_build_record(self, build: RocmBuild) -> None:
+        """Record the installed ROCm build for the result environment."""
+        record = {
+            "rocm_version": build.rocm_version or self.installed_rocm_version(),
+            "build_date": build.build_date,
+            "therock_commit": build.therock_commit,
+            "rocm_libraries_commit": build.rocm_libraries_commit,
+            "source": build.source,
+            "status_url": build.status_url,
+            "index_url": build.index_url,
+            "untested": None if build.untested is None else list(build.untested),
+        }
+        (self.venv_dir / ROCM_BUILD_RECORD).write_text(json.dumps(record) + "\n")
+
+    def _read_venv_record(self, name: str) -> Optional[dict]:
+        """A JSON record that setup wrote into the venv, or None when absent
+        or unreadable."""
+        try:
+            return json.loads((self.venv_dir / name).read_text())
+        except (OSError, ValueError):
+            return None
 
     def require_same_torch_source(self, check_arch: bool = False) -> None:
         """Fail when an explicit flag differs from what the reused venv holds.
 
-        Compares --torch-index-url (and --gpu-arch with ``check_arch``) with
-        the TORCH_RECORD written when setup installed torch. A venv without
-        the record (torch installed some other way) cannot be checked. With
-        ``check_arch`` and no --gpu-arch, the build uses the recorded arch;
-        with no --torch-index-url, the toolchain uses the recorded index.
+        Compares --torch-index-url (and, with ``check_arch``, --gpu-arch and
+        --rocm-version) with the TORCH_RECORD and ROCM_BUILD_RECORD written
+        when setup installed torch. A venv without the record (torch
+        installed some other way) cannot be checked. With
+        ``check_arch`` and no --gpu-arch, the build uses the recorded arch,
+        and fails when the detected GPU has another arch; with no
+        --torch-index-url, the toolchain uses the recorded index.
         """
-        try:
-            record = json.loads((self.venv_dir / TORCH_RECORD).read_text())
-        except (OSError, ValueError):
-            record = None
+        record = self._read_venv_record(TORCH_RECORD)
         if (
             check_arch
             and not self.gpu_arch_override
             and record
             and record.get("gpu_arch")
         ):
-            self.gpu_arch = record["gpu_arch"]
+            recorded = record["gpu_arch"]
+            # Detection alone, not self.gpu_arch: its Windows default is no
+            # evidence of the GPU in this host. A multi-arch host may keep a
+            # venv recorded for any of its archs.
+            _, detected = self._detected_gpu_archs()
+            if detected and recorded not in detected:
+                found = ", ".join(detected)
+                fail(
+                    f"this host has {found} GPU(s), but {self.venv_dir} was "
+                    f"set up for {recorded}.",
+                    "Pass --clean to set up the venv again (with --gpu-arch "
+                    f"when the host has several archs), or --gpu-arch {recorded} "
+                    f"to keep the {recorded} build.",
+                )
+            self.gpu_arch = recorded
             print(f"GPU arch: {self.gpu_arch} (recorded in {self.venv_dir})")
         if check_arch and not self.torch_index_url and record:
             self.resolved_torch_index_url = record.get(
                 "torch_index_url", self.resolved_torch_index_url
             )
-        checks = [("--torch-index-url", self.torch_index_url, "torch_index_url")]
+        checks = [
+            ("--torch-index-url", self.torch_index_url, TORCH_RECORD, "torch_index_url")
+        ]
         if check_arch:
-            checks.append(("--gpu-arch", self.gpu_arch_override, "gpu_arch"))
-        for flag, value, key in checks:
+            if self.rocm_version == "latest":
+                fail(
+                    "--rocm-version latest requests a fresh Quartz nightly and "
+                    f"cannot reuse {self.venv_dir}.",
+                    "Pass --clean to recreate the virtual environment, or omit "
+                    "--rocm-version to keep the installed build.",
+                )
+            checks.append(
+                ("--gpu-arch", self.gpu_arch_override, TORCH_RECORD, "gpu_arch")
+            )
+            checks.append(
+                ("--rocm-version", self.rocm_version, ROCM_BUILD_RECORD, "rocm_version")
+            )
+        for flag, value, record_name, key in checks:
             if not value:
                 continue
-            if record is None:
+            recorded = self._read_venv_record(record_name)
+            if recorded is None:
                 warn(
-                    f"{self.venv_dir} has no {TORCH_RECORD}, so setup cannot check "
+                    f"{self.venv_dir} has no {record_name}, so setup cannot check "
                     f"that its torch matches {flag} {value}.",
                     "Pass --clean if it does not.",
                 )
-            elif record.get(key) != value:
+            elif recorded.get(key) != value:
                 fail(
                     f"{flag} {value} differs from the "
-                    f"'{record.get(key) or 'default'}' that {self.venv_dir} "
+                    f"'{recorded.get(key) or 'default'}' that {self.venv_dir} "
                     "was set up with.",
                     "Pass --clean to recreate the virtual environment, or use "
                     "another --workspace.",
@@ -1244,22 +2255,72 @@ class Setup:
         # pulled in.
         deps = ["build"]
         if not IS_WINDOWS:
-            deps += ["msgpack>=1.0.0", "zstandard>=0.20.0"]
+            deps += [
+                "dvc[s3]>=3,<4",
+                "msgpack>=1.0.0",
+                "zstandard>=0.20.0",
+            ]
         self.pip("install", *deps)
 
+    def pull_provider_artifacts(self) -> None:
+        """Materialize every DVC-backed kernel-ingestor descriptor."""
+        # hip-kernel-provider checks both descriptors/ and sibling
+        # test_descriptors/ when HIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON,
+        # even with HIPKERNELPROVIDER_ENABLE_TESTS=OFF.
+        roots = (
+            PROVIDER_DESCRIPTOR_ROOT,
+            PROVIDER_DESCRIPTOR_ROOT.parent / "test_descriptors",
+        )
+        pointers = sorted(
+            pointer for root in roots for pointer in root.glob("**/*.dvc")
+        )
+        if not pointers:
+            return
+        targets = [
+            pointer.relative_to(ROCM_LIBRARIES_DIR).as_posix() for pointer in pointers
+        ]
+        env = dict(self.env)
+        ca_bundle = env.get("PIP_CERT") or env.get("SSL_CERT_FILE")
+        if ca_bundle:
+            env.setdefault("AWS_CA_BUNDLE", ca_bundle)
+        # Keep the DVC cache inside the writable workspace when no global DVC
+        # config dir is set, avoiding EROFS failures on read-only repo mounts.
+        if not env.get("DVC_GLOBAL_CONFIG_DIR"):
+            dvc_cfg_dir = self.workspace / "dvc-config"
+            dvc_cache = self.workspace / "dvc-cache"
+            dvc_cfg_dir.mkdir(parents=True, exist_ok=True)
+            dvc_cache.mkdir(parents=True, exist_ok=True)
+            (dvc_cfg_dir / "config").write_text(
+                f"[cache]\n    dir = {dvc_cache}\n", encoding="utf-8"
+            )
+            env["DVC_GLOBAL_CONFIG_DIR"] = str(dvc_cfg_dir)
+        print(f"Pulling {len(targets)} provider descriptor artifact(s)...")
+        run(
+            [self.py, "-m", "dvc", "pull", *targets],
+            cwd=ROCM_LIBRARIES_DIR,
+            env=env,
+        )
+
     def rocke_args(self, toolchain_prefix: str) -> list[str]:
-        """Configure defines that build rocKE and its ingestor engines.
+        """Configure defines that build rocKE, FlyDSL and their ingestor engines.
 
         Every rocKE engine, including descriptor-backed ones such as
-        hipkernel:Gfx950AttentionDense, ships only with both gates ON. Linux
+        hipkernel:Gfx950AttentionDense, ships only with both rocKE gates ON.
+        FlyDSL's prebuilt objects (for example the SDPA backward engines
+        hipkernel:flydsl_sdpa_bwd_split and hipkernel:flydsl_sdpa_bwd_merged)
+        ship only with the ingestor ON too. pull_provider_artifacts fetches
+        their DVC directories; REQUIRE_DVC_DESCRIPTORS makes a missing one a
+        configure error, not an engine that silently ships no kernels. Linux
         only: the Windows ROCm build of rocKE is untested, so Windows keeps the
-        rocm-libraries defaults (both OFF).
+        rocm-libraries defaults (all OFF).
         """
         if IS_WINDOWS:
             return []
         args = [
             "-DHIPKERNELPROVIDER_ENABLE_ROCKE=ON",
             "-DHIPDNN_ENABLE_KERNEL_INGESTOR=ON",
+            "-DHIPKERNELPROVIDER_ENABLE_FLYDSL=ON",
+            "-DHIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON",
             "-DHIPKERNELPROVIDER_KPACK_ALLOW_FETCH=ON",
             f"-DPython3_EXECUTABLE={self.py}",
             # The ingestor headers' std::stable_sort trips libstdc++ 12's
@@ -1307,7 +2368,7 @@ class Setup:
         record.write_text(json.dumps(wanted) + "\n")
 
     def build_superbuild(self, install_prefix: str, toolchain_prefix: str) -> None:
-        cmake = require_working_cmake()
+        cmake = self.cmake
         if not shutil.which("ninja"):
             fail("ninja not found on PATH.")
 
@@ -1355,7 +2416,7 @@ class Setup:
     def build_and_install_bindings(
         self, install_prefix: str, toolchain_prefix: str
     ) -> None:
-        cmake = require_working_cmake()
+        cmake = self.cmake
         python_dir = HIPDNN_ROOT / "python"
         bindings_source = python_dir / "frontend_bindings"
         if not bindings_source.is_dir():
@@ -1465,8 +2526,107 @@ class Setup:
     def install_bindings(self) -> None:
         if self.do_build:
             self.build_and_install_bindings(self.install_prefix, self.toolchain_prefix)
-        elif self.probe("import hipdnn_frontend").returncode != 0:
-            warn("hipdnn_frontend is not importable in this environment.")
+            return
+        # --reuse-artifacts builds no bindings, so the venv has to carry them
+        # already. Look for the installed package instead of importing it: the
+        # native libraries behind it may need a GPU or a ROCm runtime that this
+        # host cannot initialise, which says nothing about the install.
+        installed = self.probe(
+            "import importlib.util, sys; "
+            "sys.exit(importlib.util.find_spec('hipdnn_frontend') is None)"
+        )
+        if installed.returncode == 0:
+            return
+        if installed.stderr.strip():
+            fail(
+                f"could not inspect {self.venv_dir} for hipdnn_frontend.",
+                installed.stderr.strip(),
+            )
+        fail(
+            "--reuse-artifacts builds no hipDNN Python bindings, and "
+            f"hipdnn_frontend is not installed in {self.venv_dir}.",
+            "Install hipdnn_frontend in this venv first, or drop "
+            "--reuse-artifacts to build hipDNN and its bindings.",
+        )
+
+    def install_rocke_packages(self) -> None:
+        """Install rocKE's Python packages for ``--runtime rocke``.
+
+        They come from the rocm-libraries checkout that the plugins build
+        from, so rocKE's specs and runtime match the kernels hipDNN ships. The
+        library package provides the generic top-level names ``kernels``,
+        ``builders`` and ``dispatch``; rocKE keeps them in a dedicated venv.
+        ``--no-editable`` copies both packages into the venv so it survives
+        without the source tree.
+        """
+        rocke = ROCM_LIBRARIES_DIR / "dnn-providers" / "hip-kernel-provider" / "rocke"
+        if not (rocke / "library" / "pyproject.toml").is_file():
+            warn(
+                f"rocKE sources not found under {rocke}.",
+                "--runtime rocke needs them; check the rocm-libraries checkout.",
+            )
+            return
+        platform, library = str(rocke / "platform"), str(rocke / "library")
+        if self.editable_install:
+            # compat mode writes a .pth to the source root, as rocKE's
+            # BUILDING.md requires.
+            compat = ("--config-settings", "editable_mode=compat")
+            platform_args: tuple[str, ...] = (*compat, "-e", platform)
+            library_args: tuple[str, ...] = (*compat, "-e", library)
+        else:
+            platform_args, library_args = (platform,), (library,)
+        # The library resolves `rocke` from the platform install.
+        self.pip("install", *platform_args)
+        self.pip("install", "--no-deps", *library_args)
+
+    def install_aiter(self) -> None:
+        """Install the pinned AITER for ``--runtime aiter`` and compile its kernels.
+
+        AITER compiles its host modules (JIT) against the installed torch, so
+        it is installed from source (the ``aiter`` submodule) and only with
+        ROCm torch, without build isolation (see :func:`aiter_build_requires`).
+        On a GPU that AITER supports, the stage then runs every AITER backend
+        once on small problems (``aiter_executor.prebuild``); the compiled
+        modules stay in ``<venv>/aiter-jit``. --reuse-artifacts fetches no
+        AITER sources: it installs an existing ``aiter/`` checkout or skips.
+        """
+        if self.installed_torch_mode != "rocm":
+            print(
+                f"Skipping AITER: --runtime aiter needs ROCm torch, not "
+                f"'{self.installed_torch_mode}'."
+            )
+            return
+        if self.reuse_artifacts and not (AITER_DIR / ".git").exists():
+            print(
+                "Skipping AITER: --reuse-artifacts fetches no sources and aiter/ "
+                "is not checked out (`git submodule update --init --recursive "
+                "aiter`)."
+            )
+            return
+        self.ensure_aiter_checkout()
+        env = dict(self.env, AITER_USE_SYSTEM_TRITON="1")
+        # AITER's setup.py reads the HIP version from ROCM_HOME, else
+        # ROCM_PATH. ROCM_PATH is the hipDNN prefix (the libraries wheel with
+        # ROCm torch), which has no hipconfig and no version file. Without
+        # /opt/rocm or a hipconfig on PATH, the build then stops with "ROCm
+        # version file not found". The toolchain prefix has both.
+        env.setdefault("ROCM_HOME", self.toolchain_prefix)
+        # AITER's runtime imports (pyyaml, ...) are in requirements.txt only.
+        self.pip("install", "-r", str(AITER_DIR / "requirements.txt"), env=env)
+        self.pip("install", *aiter_build_requires(AITER_DIR), env=env)
+        # compat mode puts aiter/ on sys.path through a .pth file. The default
+        # finder loses to the aiter/ checkout itself, which imports as an empty
+        # namespace package from the repository root (python -c, python -m).
+        compat = ("--config-settings", "editable_mode=compat")
+        self.pip(
+            "install", "--no-build-isolation", *compat, "-e", str(AITER_DIR), env=env
+        )
+        prebuild = run([self.py, "-c", _AITER_PREBUILD], env=env, check=False)
+        if prebuild.returncode != 0:
+            warn(
+                "Some AITER backends did not compile or run (see above).",
+                "Their --runtime aiter rows report the same error.",
+            )
 
     def install_runtime_extras(self) -> None:
         self.maybe_install_amdsmi(
@@ -1487,12 +2647,23 @@ class Setup:
         """
         if self.auto_yes:
             return
-        if not sys.stdin.isatty():
+        if sys.stdin is None or not sys.stdin.isatty():
             fail(
                 f"setup needs confirmation to {action}, but stdin is not a terminal.",
                 "Pass -y to proceed non-interactively.",
             )
-        answer = input(f"This will {action}. Continue? [Y/n] ")
+        try:
+            answer = input(f"This will {action}. Continue? [Y/n] ")
+        except (EOFError, OSError, RuntimeError) as exc:
+            # A tty can still be closed between the check and the read. Only a
+            # genuinely lost stdin is reported this way; input() raises
+            # RuntimeError for other reasons, which must not be swallowed.
+            if isinstance(exc, RuntimeError) and "lost sys.stdin" not in str(exc):
+                raise
+            fail(
+                f"setup needs confirmation to {action}, but stdin could not be read.",
+                "Pass -y to proceed non-interactively.",
+            )
         if answer.strip().lower() not in ("", "y", "yes"):
             print("Aborted.")
             sys.exit(0)
@@ -1601,8 +2772,19 @@ class Setup:
 
     def run(self) -> int:
         self.require_python_version()
-        self.workspace.mkdir(parents=True, exist_ok=True)
-        if venv_python(self.venv_dir).exists() and not self.clean:
+        has_venv = venv_python(self.venv_dir).exists()
+        if (
+            self.reuse_artifacts
+            and self.torch_mode != "cuda"
+            and (self.clean or not has_venv)
+        ):
+            fail(
+                f"--reuse-artifacts with --torch-mode {self.torch_mode} needs "
+                "a pre-existing virtual environment that will not be cleaned.",
+                f"No reusable venv at {self.venv_dir}. Prepare one with "
+                "hipdnn_frontend, or drop --reuse-artifacts to build its bindings.",
+            )
+        if has_venv and not self.clean:
             self.installed_torch_mode = self.get_torch_mode()
         elif self.torch_mode == "existing":
             fail(
@@ -1611,6 +2793,45 @@ class Setup:
                 "Use --torch-mode rocm or --torch-mode cpu to create one and "
                 "install torch automatically.",
             )
+        if self.reuse_artifacts and has_venv and not self.clean:
+            if self.torch_mode in ("rocm", "cpu", "cuda"):
+                if self.installed_torch_mode != self.torch_mode:
+                    fail(
+                        f"--reuse-artifacts with --torch-mode {self.torch_mode} "
+                        f"cannot reuse {self.venv_dir}: it contains torch mode "
+                        f"'{self.installed_torch_mode}'.",
+                        "Use --torch-mode existing to keep that torch, or drop "
+                        "--reuse-artifacts and pass --clean to change modes.",
+                    )
+                self.require_same_torch_source(check_arch=self.torch_mode == "rocm")
+            elif (
+                self.torch_mode == "existing" and self.installed_torch_mode == "missing"
+            ):
+                fail(
+                    "--reuse-artifacts with --torch-mode existing needs torch "
+                    f"already installed in {self.venv_dir}.",
+                    "Install torch in that venv first, or drop --reuse-artifacts.",
+                )
+            elif self.torch_mode == "none":
+                if self.installed_torch_mode != "missing":
+                    fail(
+                        "--reuse-artifacts with --torch-mode none needs a venv "
+                        f"without torch; found '{self.installed_torch_mode}'.",
+                        "Use --torch-mode existing to keep its installed torch.",
+                    )
+                # An installed but broken torch also probes as "missing".
+                torch = self.probe(
+                    "import importlib.util, sys; "
+                    "sys.exit(importlib.util.find_spec('torch') is not None)"
+                )
+                if torch.returncode:
+                    fail(
+                        "--reuse-artifacts with --torch-mode none needs a venv "
+                        "without torch.",
+                        torch.stderr.strip()
+                        or "Remove torch from this venv before reusing it.",
+                    )
+        self.workspace.mkdir(parents=True, exist_ok=True)
         # CUDA torch supports only the PyTorch execution backend: no hipDNN
         # Python bindings, engine plugins, amdsmi, or ROCm prefix.
         cuda = self.torch_mode == "cuda" or (
@@ -1619,6 +2840,10 @@ class Setup:
         if cuda:
             self.do_build = False
         self.confirm_build()
+        if self.do_build:
+            # Before any stage downloads wheels: an old cmake fails only at
+            # the hipDNN build, many minutes later.
+            self.cmake
 
         stages = [
             ("Virtual environment", self.setup_venv),
@@ -1631,16 +2856,25 @@ class Setup:
                 "bindings, and ROCm environment setup."
             )
         else:
-            stages.append(
-                ("rocm-libraries sources", self.ensure_rocm_libraries_checkout)
-            )
             if self.do_build:
-                stages.append(("Build dependencies", self.install_build_deps))
+                stages += [
+                    ("rocm-libraries sources", self.ensure_rocm_libraries_checkout),
+                    ("Build dependencies", self.install_build_deps),
+                    ("Provider descriptor artifacts", self.pull_provider_artifacts),
+                ]
             stages += [
                 ("hipDNN and provider plugins", self.build_hipdnn),
                 ("hipDNN Python bindings", self.install_bindings),
-                ("amdsmi and rocprofiler libraries", self.install_runtime_extras),
             ]
+            if not IS_WINDOWS:
+                # The Windows ROCm build of rocKE is untested (see rocke_args).
+                stages.append(("rocKE Python packages", self.install_rocke_packages))
+            # AITER's source install needs FlyDSL, which ships Linux wheels only.
+            if not IS_WINDOWS and self.with_aiter:
+                stages.append(("AITER", self.install_aiter))
+            stages.append(
+                ("amdsmi and rocprofiler libraries", self.install_runtime_extras)
+            )
         stages.append(("Verify installation", self.verify))
 
         self.n_stages = len(stages)
@@ -1702,6 +2936,8 @@ def main(argv=None) -> int:
         parser.error(
             "--clean deletes the virtual environment --torch-mode existing reuses"
         )
+    if args.rocm_version and args.torch_mode != "rocm":
+        parser.error("--rocm-version needs --torch-mode rocm")
     setup = Setup(args)
     try:
         return setup.run()

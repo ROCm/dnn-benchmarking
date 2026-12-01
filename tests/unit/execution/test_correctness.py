@@ -3,12 +3,20 @@
 
 """Tests for execution.correctness (per-engine output comparison)."""
 
+import math
+
 import numpy as np
 import pytest
 
 from dnn_benchmarking.config.benchmark_config import SuiteConfig, ValidationConfig
-from dnn_benchmarking.execution.correctness import check_correctness, tolerance_for
-from dnn_benchmarking.graph.tensor_info import TensorInfo
+from dnn_benchmarking.execution.correctness import (
+    check_correctness,
+    check_rng_dump,
+    tolerance_for,
+)
+from dnn_benchmarking.graph.loader import GraphLoader
+from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
+from dnn_benchmarking.graph.varlen import resolve_varlen_layouts
 from dnn_benchmarking.validation import ReferenceOutput
 
 
@@ -125,6 +133,68 @@ def test_fp8_zero_reference_accepts_only_the_smallest_subnormal(
     assert c.n_mismatch == 1
 
 
+def _graph_outputs(node_type, data_type="half"):
+    """Output TensorInfo of a one-node graph, through the loader."""
+    graph = {
+        "tensors": [
+            {
+                "uid": 1,
+                "name": "y",
+                "dims": [4],
+                "strides": [1],
+                "data_type": data_type,
+                "virtual": False,
+            }
+        ],
+        "nodes": [{"type": node_type, "inputs": {}, "outputs": {"y_tensor_uid": 1}}],
+    }
+    return GraphLoader().extract_tensor_info(graph)
+
+
+@pytest.mark.parametrize(
+    "node_type, actual, passes",
+    [
+        # fp16 ULP at 1024 is 1: SDPA backward gradients may land 2 ULP apart.
+        ("SdpaBackwardAttributes", [1026, 1024, 1022, 1024], True),
+        ("SdpaBackwardAttributes", [1040, 1024, 1024, 1024], False),
+        ("PointwiseAttributes", [1026, 1024, 1022, 1024], False),
+    ],
+)
+def test_fp16_sdpa_backward_tolerates_two_ulp(node_type, actual, passes):
+    ref = {1: _ref([1024, 1024, 1024, 1024])}
+    bm = _HostBM({1: np.array(actual, np.float32)})
+
+    c = check_correctness(bm, _graph_outputs(node_type), ref, "pytorch", _config())
+
+    assert c.tolerance_match is passes
+
+
+@pytest.mark.parametrize(
+    "node_type, actual, passes",
+    [
+        # A near-zero bf16 dQ element 1.22e-3 off: the gfx950 FlyDSL engines
+        # round dS to bf16 before the dQ product.
+        ("SdpaBackwardAttributes", [1.22e-3, 0.0, 0.0, 0.0], True),
+        ("SdpaBackwardAttributes", [2.5e-3, 0.0, 0.0, 0.0], False),
+        ("PointwiseAttributes", [1.22e-3, 0.0, 0.0, 0.0], False),
+    ],
+)
+def test_bf16_sdpa_backward_tolerates_near_zero_rounding(node_type, actual, passes):
+    ref = {1: _ref([0.0, 0.0, 0.0, 0.0])}
+    bm = _HostBM({1: np.array(actual, np.float32)})
+
+    c = check_correctness(
+        bm, _graph_outputs(node_type, "bfloat16"), ref, "pytorch", _config()
+    )
+
+    assert c.tolerance_match is passes
+
+
+def test_explicit_tolerance_wins_over_the_sdpa_backward_default():
+    (out,) = _graph_outputs("SdpaBackwardAttributes")
+    assert tolerance_for(_config(1e-3, 1e-3), out) == (1e-3, 1e-3)
+
+
 def test_aggregates_over_outputs_and_names_the_failing_output():
     ref = {1: _ref([1, 2, 3, 4]), 2: _ref([1, 1, 1, 1])}
     bm = _HostBM(
@@ -178,7 +248,7 @@ def test_passing_outputs_report_diffs_without_message():
     "refs, outputs, reason",
     [
         ({}, {1: np.zeros(4, np.float32)}, "did not produce output tensor UID 1"),
-        ({1: _ref([0, 0, 0, 0])}, {}, "No output tensors to compare"),
+        ({1: _ref([0, 0, 0, 0])}, {}, "Engine did not produce output tensor UID 1"),
     ],
 )
 def test_missing_side_is_a_failure_not_a_pass(refs, outputs, reason):
@@ -247,7 +317,8 @@ def test_device_e8m0_compares_code_steps():
 
 
 def test_device_compare_out_of_memory_falls_back_to_host(monkeypatch):
-    """An OOM in the device compare is not a verdict; the host data decides."""
+    """An OOM in the device compare is not a verdict: the host data decides,
+    with the host copy taken from a device-only reference."""
     torch = pytest.importorskip("torch")
     from dnn_benchmarking.execution import correctness
 
@@ -269,8 +340,274 @@ def test_device_compare_out_of_memory_falls_back_to_host(monkeypatch):
 
     ref = {
         1: ReferenceOutput(
-            data=np.ones(4, np.float32), tensor_uid=1, device_data=torch.zeros(4)
+            data=None, tensor_uid=1, device_data=torch.ones(4, dtype=torch.bfloat16)
         )
     }
 
     assert check_correctness(DeviceBM(), [_out(1)], ref, "pytorch", _config()).passed
+
+
+def _dump(ones, n, seed=0):
+    """A float32 0/1 dump [1, 1, 1, n] with ``ones`` ones at shuffled places."""
+    values = np.zeros(n, np.float32)
+    values[:ones] = 1.0
+    np.random.default_rng(seed).shuffle(values)
+    return values.reshape(1, 1, 1, n)
+
+
+def _keep_rate_edges(p, n):
+    """The fewest and the most ones that the harness bound accepts."""
+    keep = 1.0 - float(np.float32(p))
+    bound = 6.0 * math.sqrt(keep * (1.0 - keep) * n) + 1.0
+    inside = [k for k in range(n + 1) if abs(k - keep * n) <= bound]
+    assert 0 < inside[0] and inside[-1] < n  # Both edges have a neighbour outside.
+    return inside[0], inside[-1]
+
+
+_P = 0.1
+_N = 1000
+_LOW, _HIGH = _keep_rate_edges(_P, _N)
+
+
+@pytest.mark.parametrize(
+    "value, passes",
+    [
+        (0.5, False),
+        (2.0, False),
+        (np.nan, False),
+        (np.inf, False),
+        (-0.0, True),
+        (1.0, True),
+    ],
+)
+def test_rng_dump_rejects_values_outside_0_1(value, passes):
+    values = _dump(900, _N)
+    values.reshape(-1)[437] = value
+    values.reshape(-1)[800] = value
+
+    c = check_rng_dump(values, _P, _config())
+
+    if passes:
+        assert c is None
+    else:
+        assert c is not None and c.explicitly_failed
+        assert "437" in c.error_message  # The first bad index, not the last.
+
+
+@pytest.mark.parametrize(
+    "n, ones, passes",
+    [
+        (_N, 900, True),
+        (_N, 500, False),
+        (_N, _LOW, True),
+        (_N, _LOW - 1, False),
+        (_N, _HIGH, True),
+        (_N, _HIGH + 1, False),
+        (0, 0, True),
+    ],
+    ids=[
+        "rate_0.9",
+        "rate_0.5",
+        "low_edge",
+        "below_low_edge",
+        "high_edge",
+        "above_high_edge",
+        "empty",
+    ],
+)
+def test_rng_dump_keep_rate_bound(n, ones, passes):
+    c = check_rng_dump(_dump(ones, n), _P, _config())
+
+    if passes:
+        assert c is None
+    else:
+        assert c is not None and c.explicitly_failed
+
+
+@pytest.mark.parametrize("n, passes", [(1, True), (2, False), (1000, False)])
+def test_rng_dump_all_zero_at_p_zero_fails(n, passes):
+    """At p = 0 the count-form bound is exactly 1, so an all-zero dump
+    passes only at n = 1. hipDNN's own rate form allows the same single
+    element in real arithmetic, but rounds it away at larger n."""
+    c = check_rng_dump(_dump(0, n), 0.0, _config())
+
+    if passes:
+        assert c is None
+    else:
+        assert c is not None and c.explicitly_failed
+
+
+@pytest.mark.parametrize("n", [3, 7, 42, 81, 100])
+def test_rng_dump_one_zero_at_p_zero_passes(n):
+    """At p = 0 the count bound is exact (``abs(ones - n) <= 1``), so one
+    zero in an all-ones dump passes. A rate comparison instead rounds one
+    ULP past the bound and rejects it for most n, including these five."""
+    c = check_rng_dump(_dump(n - 1, n), 0.0, _config())
+    assert c is None
+
+
+@pytest.mark.parametrize("n", [3, 7, 42, 81, 100])
+def test_rng_dump_two_zeros_at_p_zero_fails(n):
+    c = check_rng_dump(_dump(n - 2, n), 0.0, _config())
+    assert c is not None and c.explicitly_failed
+
+
+@pytest.mark.parametrize("p", [1.5, -0.1, 1.0, np.nan])
+def test_rng_dump_with_probability_outside_0_1_fails(p):
+    """The handler accepts p in [0, 1) only. The dump check fails such a row
+    by its probability, whatever the dump holds."""
+    c = check_rng_dump(_dump(0, _N), p, _config())
+
+    assert c is not None and c.explicitly_failed
+    assert "dropout_probability" in c.error_message
+
+
+@pytest.mark.parametrize(
+    "refs",
+    [{1: _ref([1, 2, 3, 4])}, {1: _ref([1, 2, 3, 4]), 2: _ref([0, 0, 0, 0])}],
+    ids=["no_reference", "differing_reference"],
+)
+def test_check_correctness_ignores_the_listed_uids(refs):
+    bm = _HostBM(
+        {
+            1: np.array([1, 2, 3, 4], np.float32),
+            2: np.array([1, 0, 1, 1], np.float32),
+        }
+    )
+    outputs = [_out(1), _out(2)]
+
+    ignored = check_correctness(
+        bm, outputs, refs, "pytorch", _config(), ignore_uids={2}
+    )
+    compared = check_correctness(bm, outputs, refs, "pytorch", _config())
+
+    assert ignored.passed
+    assert ignored.n_total == 4
+    assert compared.explicitly_failed
+
+
+def _varlen_out(uid, lengths, data_type="float", ragged=True):
+    """A ``[2, 1, 3, 2]`` output with per-batch ``lengths``; ragged batches
+    start at their offsets, padded ones at ``b * strides[0]``."""
+    starts = (0, lengths[0] * 2) if ragged else None
+    end = sum(lengths) * 2 if ragged else None
+    return TensorInfo(
+        uid=uid,
+        name=f"t{uid}",
+        dims=[2, 1, 3, 2],
+        strides=[6, 6, 2, 1],
+        data_type=data_type,
+        is_virtual=False,
+        is_output=True,
+        ragged_offset_tensor_uid=9 if ragged else None,
+        varlen=VarlenLayout(lengths=lengths, starts=starts, end=end),
+    )
+
+
+def test_ragged_output_ignores_padding_and_counts_valid_elements():
+    expected = np.ones((2, 1, 3, 2), np.float32)
+    actual = expected.copy()
+    actual[0, :, 2:, :] = np.nan  # past batch 0's length of 2
+    actual[1, :, 3:, :] = 99.0  # empty slice: batch 1 is full
+    ref = {1: _ref(expected)}
+
+    c = check_correctness(
+        _HostBM({1: actual}), [_varlen_out(1, (2, 3))], ref, "pytorch", _config()
+    )
+
+    assert c.tolerance_match is True
+    assert c.n_total == (2 + 3) * 2
+
+
+def test_padded_output_compares_its_padding():
+    # hipDNN defines the rows past a length (O = 0, zero gradients), so an
+    # engine that leaves garbage there fails.
+    expected = np.ones((2, 1, 3, 2), np.float32)
+    expected[0, :, 2:, :] = 0.0
+    actual = expected.copy()
+    actual[0, :, 2:, :] = 5.0  # past batch 0's length of 2
+    ref = {1: _ref(expected)}
+    out = _varlen_out(1, (2, 3), ragged=False)
+
+    c = check_correctness(_HostBM({1: actual}), [out], ref, "pytorch", _config())
+
+    assert c.tolerance_match is False
+    assert c.n_mismatch == 2
+    assert c.n_total == 2 * 3 * 2
+
+
+def test_varlen_output_fails_on_a_wrong_valid_value():
+    expected = np.ones((2, 1, 3, 2), np.float32)
+    actual = expected.copy()
+    actual[0, 0, 1, 0] = 2.0
+    ref = {1: _ref(expected)}
+
+    c = check_correctness(
+        _HostBM({1: actual}), [_varlen_out(1, (2, 3))], ref, "pytorch", _config()
+    )
+
+    assert c.tolerance_match is False
+    assert c.n_mismatch == 1
+
+
+def test_ragged_device_output_ignores_padding():
+    torch = pytest.importorskip("torch")
+    expected = torch.ones(2, 1, 3, 2)
+    actual = expected.clone()
+    actual[0, :, 2:, :] = float("nan")
+
+    class DeviceBM:
+        def get_output_tensor(self, uid):
+            return actual
+
+    ref = {
+        1: ReferenceOutput(
+            data=expected.numpy(), tensor_uid=1, device_data=expected.clone()
+        )
+    }
+
+    c = check_correctness(
+        DeviceBM(), [_varlen_out(1, (2, 3))], ref, "pytorch", _config()
+    )
+
+    assert c.tolerance_match is True
+
+
+_SDPA_GRAPH = {
+    "nodes": [
+        {
+            "type": "SdpaAttributes",
+            "inputs": {"q_tensor_uid": 10},
+            "outputs": {"o_tensor_uid": 2, "stats_tensor_uid": 1},
+        }
+    ]
+}
+
+
+def _sdpa_output(uid):
+    """Output ``uid`` of ``_SDPA_GRAPH`` with the fields the graph decides."""
+    (info,) = resolve_varlen_layouts([_out(uid)], _SDPA_GRAPH, {})
+    return info
+
+
+def test_sdpa_stats_output_matches_negative_infinity():
+    """A row with no live key has a log-sum-exp of -inf on both sides."""
+    values = np.array([0.5, -np.inf, 1.0, 2.0], np.float32)
+    ref = {1: _ref(values)}
+    bm = _HostBM({1: values.copy()})
+
+    resolved = check_correctness(bm, [_sdpa_output(1)], ref, "pytorch", _config())
+    unresolved = check_correctness(bm, [_out(1)], ref, "pytorch", _config())
+
+    assert resolved.tolerance_match is True
+    assert unresolved.tolerance_match is False
+
+
+def test_infinity_in_a_non_stats_output_still_fails():
+    values = np.array([0.5, -np.inf, 1.0, 2.0], np.float32)
+    ref = {2: _ref(values)}
+    bm = _HostBM({2: values.copy()})
+
+    c = check_correctness(bm, [_sdpa_output(2)], ref, "pytorch", _config())
+
+    assert c.tolerance_match is False

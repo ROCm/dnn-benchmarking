@@ -1,11 +1,11 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Suite result data model and result JSON schema v2.
+"""Suite result data model and result JSON schema v3.
 
 Top-level structure is graph-first: SuiteResult holds run info, the
 environment and a list of GraphResult, each holding ProviderEngineResult
-rows. Python attribute names are stable; the v2 JSON key names are applied
+rows. Python attribute names are stable; the v3 JSON key names are applied
 only in ``to_dict``. Every key is always present (null when not
 applicable) so consumers never probe for key presence.
 """
@@ -26,32 +26,47 @@ from typing import Any, Dict, List, Literal, Optional, Union
 from .. import __version__
 from .statistics import BenchmarkStats, TimingInfo
 
-SUITE_RESULT_SCHEMA_VERSION = 2
+SUITE_RESULT_SCHEMA_VERSION = 3
+
+#: Versions that ``SuiteResult.load`` reads. Version 2 differs only in
+#: ``graph_id``: 12 hex characters of the hash of the whole graph JSON.
+LOADABLE_SCHEMA_VERSIONS = (2, 3)
 
 # Keys of run.config / environment that are always emitted (null when the
 # producer did not supply them). Extra producer keys are kept as-is.
 RUN_CONFIG_KEYS = (
     "runtime",
+    "runtimes",
     "engine_filter",
     "plugin_paths",
     "warmup_iters",
     "iters",
     "min_time_ms",
     "cache_mode",
+    "rotate_buffers",
     "timing_block",
     "seed",
+    "input_recipe",
+    "input_recipe_version",
     "validate",
     "rtol",
     "atol",
+    "reference_precision",
     "oracle",
     "autotune",
-    "hipdnn_cache_dir",
+    "benchmark_work_dir",
+    "fresh_state",
+    "fast",
     "pytorch_sdpa_backend",
     "pytorch_rocm_fa_library",
+    "pytorch_dispatch",
+    "aiter_rows",
     "metrics",
     "profiling",
 )
 PROFILING_KEYS = ("pmc", "trace", "perf", "roofline")
+# Keys of a plan's ``dispatch`` object (PyTorch rows only).
+DISPATCH_KEYS = ("sdpa_backend", "fa_library", "kernels")
 ENVIRONMENT_KEYS = (
     "hostname",
     "cpu_model",
@@ -72,6 +87,10 @@ ENVIRONMENT_KEYS = (
     "cuda_version",
     "cudnn_version",
     "hipdnn_version",
+    "rocm_build_version",
+    "rocm_build_date",
+    "therock_commit",
+    "rocm_build_untested",
     "python_version",
     "torch_version",
     "amdsmi_available",
@@ -116,9 +135,23 @@ def engine_id_hex(engine_id: Optional[int]) -> Optional[str]:
 
 
 def graph_id_for(graph_json: Dict[str, Any]) -> str:
-    """Stable join key for a graph: sha256 of its canonical JSON, 12 hex chars."""
-    canonical = json.dumps(graph_json, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()[:12]
+    """Geometry hash of a graph: the stable join key, 64 hex characters.
+
+    The SHA-256 of the canonical JSON of the graph without the top-level
+    ``name`` and ``metadata``. A rename or a retag keeps the id.
+
+    Raises:
+        ValueError: The graph holds NaN or infinity.
+    """
+    geometry = {k: v for k, v in graph_json.items() if k not in ("name", "metadata")}
+    canonical = json.dumps(
+        geometry,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _with_keys(d: Optional[Dict[str, Any]], keys: tuple) -> Dict[str, Any]:
@@ -169,6 +202,9 @@ class CorrectnessResult:
         n_mismatch: Elements outside tolerance, summed over outputs.
         n_total: Elements compared, summed over outputs.
         worst_output_uid: Tensor UID of the output with the largest diff.
+        reference_precision: Arithmetic of the reference the outputs were
+            compared with: ``float64`` or ``native`` (the graph data types).
+            None when no comparison ran.
     """
 
     tolerance_match: Optional[bool]
@@ -180,6 +216,7 @@ class CorrectnessResult:
     n_mismatch: Optional[int] = None
     n_total: Optional[int] = None
     worst_output_uid: Optional[int] = None
+    reference_precision: Optional[str] = None
 
     @property
     def passed(self) -> bool:
@@ -198,7 +235,7 @@ class CorrectnessResult:
         return self.tolerance_match is False
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 ``correctness`` object."""
+        """Convert to the v3 ``correctness`` object."""
         return {
             "match": self.tolerance_match,
             "rtol": self.rtol,
@@ -208,6 +245,7 @@ class CorrectnessResult:
             "n_mismatch": self.n_mismatch,
             "n_total": self.n_total,
             "worst_output_uid": self.worst_output_uid,
+            "reference_precision": self.reference_precision,
             "message": self.error_message,
         }
 
@@ -229,6 +267,9 @@ class PlanResult:
         derived_tflops_per_s: Graph FLOPs over the kernel median.
         derived_gbytes_per_s: Graph I/O bytes over the kernel median.
         correctness: Comparison of this plan's outputs with the reference.
+        dispatch: PyTorch rows: what one untimed launch of the timed path
+            ran (keys per :data:`DISPATCH_KEYS`). None on other rows, or
+            when the capture failed.
     """
 
     cpu_build_time_ms: Optional[float] = None
@@ -239,9 +280,10 @@ class PlanResult:
     derived_tflops_per_s: Optional[float] = None
     derived_gbytes_per_s: Optional[float] = None
     correctness: Optional[CorrectnessResult] = None
+    dispatch: Optional[Dict[str, Any]] = None
 
     def plan_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 plan object (``ootb`` and ``oracle``)."""
+        """Convert to the v3 plan object (``ootb`` and ``oracle``)."""
         return {
             "build_ms": self.cpu_build_time_ms,
             "timing": self.timing.to_dict() if self.timing is not None else None,
@@ -252,6 +294,11 @@ class PlanResult:
             "gbps": self.derived_gbytes_per_s,
             "correctness": (
                 self.correctness.to_dict() if self.correctness is not None else None
+            ),
+            "dispatch": (
+                _with_keys(self.dispatch, DISPATCH_KEYS)
+                if self.dispatch is not None
+                else None
             ),
         }
 
@@ -275,7 +322,7 @@ class OracleResult(PlanResult):
     tuning_available: bool
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 ``oracle`` object: the plan object plus tuning."""
+        """Convert to the v3 ``oracle`` object: the plan object plus tuning."""
         return {**self.plan_dict(), "tuning_available": self.tuning_available}
 
 
@@ -290,8 +337,10 @@ class ProviderEngineResult:
     plan objects.
 
     Attributes:
-        runtime: Runtime that produced the row, ``hipdnn`` or ``pytorch``.
-        engine_id: Engine ID used; None when the row has no hipDNN engine.
+        runtime: Runtime that produced the row: ``hipdnn``, ``pytorch`` or
+            ``rocke``.
+        engine_id: hipDNN engine ID; for a rocKE row, its row name (a stable
+            string); None for PyTorch rows.
         status: One of 'success', 'error', 'skipped'.
         engine_version: Loaded provider plugin version.
         started_at: UTC timestamp immediately before this engine run.
@@ -321,7 +370,7 @@ class ProviderEngineResult:
     _VALID_ROLES = {"engine", "reference"}
 
     runtime: str
-    engine_id: Optional[int]
+    engine_id: Union[int, str, None]
     status: Literal["success", "error", "skipped"]
     engine_version: str = "unavailable"
     started_at: str = field(
@@ -341,6 +390,7 @@ class ProviderEngineResult:
     oracle_error: Optional[str] = None
     clocks_after: Optional[Dict[str, Any]] = None
     engine_name: Optional[str] = None
+    flops_formula_version: Optional[int] = None
 
     def __post_init__(self) -> None:
         """Validate status and role."""
@@ -358,7 +408,7 @@ class ProviderEngineResult:
     def error_row(
         cls,
         runtime: str,
-        engine_id: Optional[int],
+        engine_id: Union[int, str, None],
         message: str,
         *,
         engine_name: Optional[str] = None,
@@ -380,7 +430,7 @@ class ProviderEngineResult:
     def skipped_row(
         cls,
         runtime: str,
-        engine_id: Optional[int],
+        engine_id: Union[int, str, None],
         reason: str,
         *,
         engine_name: Optional[str] = None,
@@ -419,7 +469,7 @@ class ProviderEngineResult:
         return "unchecked"
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 row object (every key always present).
+        """Convert to the v3 row object (every key always present).
 
         ``ootb`` and ``oracle`` are the same plan object; ``ootb`` is null
         when the row did not run (``error`` or ``skipped`` rows carry only
@@ -429,7 +479,11 @@ class ProviderEngineResult:
             "runtime": self.runtime,
             "role": self.role,
             "engine": {
-                "id": engine_id_hex(self.engine_id),
+                "id": (
+                    self.engine_id
+                    if isinstance(self.engine_id, str)
+                    else engine_id_hex(self.engine_id)
+                ),
                 "name": self.engine_name,
                 "version": self.engine_version,
             },
@@ -440,6 +494,7 @@ class ProviderEngineResult:
             "elapsed_s": self.elapsed_time_ms / 1000.0,
             "metrics": {
                 "flops": self.analytical_flops,
+                "flops_formula_version": self.flops_formula_version,
                 "io_bytes": self.analytical_io_bytes,
                 "clocks_after": self.clocks_after,
             },
@@ -452,18 +507,22 @@ class ProviderEngineResult:
 
 
 def timing_modes_differ(row: ProviderEngineResult) -> bool:
-    """True when the OOTB and tuned plans were timed in different modes."""
+    """True when the OOTB and tuned plans were timed in incompatible modes."""
     a = row.ootb.timing
     b = row.oracle.timing if row.oracle is not None else None
-    return a is not None and b is not None and a.mode != b.mode
+    return (
+        a is not None
+        and b is not None
+        and (a.mode != b.mode or a.launch_mode != b.launch_mode)
+    )
 
 
 def oracle_speedup(row: ProviderEngineResult) -> Optional[float]:
     """OOTB kernel median / tuned kernel median, or None when not comparable.
 
     None when the row has no tuned run, either plan failed validation, the
-    two plans were timed in different modes (a stall-fallback OOTB in
-    ``events`` against a ``staged`` tuned child), or a median is missing or
+    two plans were timed in different modes (one plan fell back to
+    ``events``), or a median is missing, non-finite or
     non-positive. Rows with ``tuning_available`` False still get a ratio;
     callers report them as "no-search" and keep them out of averages. The
     speedup is derived, never stored in the result file.
@@ -479,7 +538,11 @@ def oracle_speedup(row: ProviderEngineResult) -> Optional[float]:
     if timing_modes_differ(row):
         return None
     ootb, tuned = row.ootb.gpu_kernel_stats.median_ms, oracle.gpu_kernel_stats.median_ms
-    if ootb <= 0.0 or tuned <= 0.0:
+    if (
+        not (math.isfinite(ootb) and math.isfinite(tuned))
+        or ootb <= 0.0
+        or tuned <= 0.0
+    ):
         return None
     return ootb / tuned
 
@@ -505,6 +568,7 @@ class GraphResult:
     graph_id: Optional[str] = None
     error: Optional[str] = None
     message: Optional[str] = None
+    input_fingerprint: Optional[str] = None
 
     @property
     def status(self) -> Literal["ok", "no_engines", "error"]:
@@ -516,7 +580,7 @@ class GraphResult:
         return "ok"
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 graph object."""
+        """Convert to the v3 graph object."""
         return {
             "graph_id": self.graph_id,
             "graph_name": self.graph_name,
@@ -524,6 +588,7 @@ class GraphResult:
             "status": self.status,
             "error": self.error,
             "message": self.message,
+            "input_fingerprint": self.input_fingerprint,
             "results": [r.to_dict() for r in self.results],
         }
 
@@ -547,7 +612,7 @@ class RunInfo:
     complete: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 ``run`` object."""
+        """Convert to the v3 ``run`` object."""
         config = _with_keys(self.config, RUN_CONFIG_KEYS)
         config["profiling"] = _with_keys(config["profiling"], PROFILING_KEYS)
         return {
@@ -561,7 +626,7 @@ class RunInfo:
 
 @dataclass
 class SuiteResult:
-    """Top-level suite result (result JSON schema v2).
+    """Top-level suite result (result JSON schema v3).
 
     Attributes:
         run: Run info and effective config.
@@ -597,7 +662,7 @@ class SuiteResult:
         }
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to the v2 document (not yet NaN-sanitized; see to_json)."""
+        """Convert to the v3 document (not yet NaN-sanitized; see to_json)."""
         env = _with_keys(self.environment, ENVIRONMENT_KEYS)
         return {
             "schema_version": SUITE_RESULT_SCHEMA_VERSION,
@@ -708,11 +773,11 @@ class SuiteResult:
 
     @staticmethod
     def load(path: Union[str, Path]) -> Dict[str, Any]:
-        """Read a v2 result document.
+        """Read a v2 or v3 result document.
 
         Raises:
             OSError: Unreadable file.
-            ValueError: Not a schema v2 JSON result file.
+            ValueError: Not a schema v2 or v3 JSON result file.
         """
         with open(path) as f:
             try:
@@ -723,11 +788,11 @@ class SuiteResult:
                     "-o *.json output"
                 ) from None
         version = doc.get("schema_version") if isinstance(doc, dict) else None
-        if version != SUITE_RESULT_SCHEMA_VERSION:
+        if version not in LOADABLE_SCHEMA_VERSIONS:
             raise ValueError(
                 f"{path}: unsupported result schema_version {version!r} "
-                f"(expected {SUITE_RESULT_SCHEMA_VERSION}); regenerate it with this "
-                "version of dnn-benchmark"
+                f"(expected one of {', '.join(map(str, LOADABLE_SCHEMA_VERSIONS))}); "
+                "regenerate it with this version of dnn-benchmark"
             )
         if not doc["run"]["complete"]:
             print(

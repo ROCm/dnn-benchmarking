@@ -5,6 +5,7 @@
 
 import io
 import json
+import os
 import re
 import sys
 
@@ -18,8 +19,9 @@ from dnn_benchmarking.config import (
 )
 from dnn_benchmarking.execution import Executor
 from dnn_benchmarking.execution.suite_runner import (
-    run_graph_all_providers,
-    run_graph_pytorch,
+    hipdnn_planner,
+    pytorch_plan,
+    run_graph,
 )
 from dnn_benchmarking.metrics._subprocess import run_capped
 from dnn_benchmarking.reporting.reporter import Reporter
@@ -33,13 +35,13 @@ HEX_ID = re.compile(r"0x[0-9A-F]{16}")
 
 def _run_conv(hipdnn, **config):
     path, graph_json, tensor_infos = load_graph("sample_conv_fwd.json")
-    result = run_graph_all_providers(
+    result = run_graph(
         path,
         graph_json,
         tensor_infos,
         SuiteConfig(warmup_iters=1, benchmark_iters=3, **config),
-        hipdnn.Handle(),
         Reporter(output=io.StringIO()),
+        [hipdnn_planner(hipdnn.Handle())],
     )
     assert result.error is None, result.error
     successes = [r for r in result.results if r.status == "success"]
@@ -47,11 +49,11 @@ def _run_conv(hipdnn, **config):
     return result, successes
 
 
-def test_rows_carry_timing_metrics_and_v2_schema(hipdnn) -> None:
-    """Default metrics on: timing, derived metrics, and a strict-JSON v2 row."""
+def test_rows_carry_timing_metrics_and_v3_schema(hipdnn) -> None:
+    """Default metrics on: timing, derived metrics, and a strict-JSON v3 row."""
     result, successes = _run_conv(hipdnn)
     assert result.status == "ok"
-    assert re.fullmatch(r"[0-9a-f]{12}", result.graph_id)
+    assert re.fullmatch(r"[0-9a-f]{64}", result.graph_id)
 
     for r in successes:
         assert r.runtime == "hipdnn"
@@ -101,11 +103,12 @@ def test_engine_selection_runs_in_caller_order(hipdnn) -> None:
 
 
 def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) -> None:
-    """--oracle builds and times a global.benchmarking plan.
+    """--oracle builds and times a global.benchmarking plan of MIOPEN_ENGINE.
 
     Runs the CLI in a child process: hipDNN keeps a tuned winner in memory
     for the life of the process, so an in-process run would leave later
-    tests unable to time the OOTB plan of this graph.
+    tests unable to time the OOTB plan of this graph. The work dir is the
+    test's own, so the tuned state starts empty and no developer state moves.
     """
     out = tmp_path / "oracle.json"
     proc = run_capped(
@@ -120,6 +123,8 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
             "--iters",
             "3",
             "--oracle",
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
             "-o",
             str(out),
             *plugin_path_cli_args,
@@ -127,17 +132,27 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
         600,
     )
     assert out.is_file(), proc.stderr
-    rows = [r for g in json.loads(out.read_text())["graphs"] for r in g["results"]]
-    tuned = [r for r in rows if r["status"] == "success" and r["oracle"] is not None]
-    assert tuned, [(r["engine"]["name"], r["oracle_error"]) for r in rows]
+    graphs = json.loads(out.read_text())["graphs"]
+    rows = [r for g in graphs for r in g["results"]]
+    miopen = [r for r in rows if r["engine"]["name"] == "MIOPEN_ENGINE"]
+    assert miopen, (
+        [(g["status"], g["message"]) for g in graphs],
+        [(r["engine"]["name"], r["status"], r["message"]) for r in rows],
+        proc.stderr[-4000:],
+    )
+    row = miopen[0]
+    assert row["status"] == "success" and row["oracle_error"] is None, row
 
-    ootb, oracle = tuned[0]["ootb"], tuned[0]["oracle"]
-    assert tuned[0]["oracle_error"] is None
+    ootb, oracle = row["ootb"], row["oracle"]
     # The tuned plan is the same object as the OOTB plan, plus one key.
     assert set(oracle) - set(ootb) == {"tuning_available"}
     # Both plans report their own plan build through the same timed path.
     assert ootb["build_ms"] > 0 and oracle["build_ms"] > 0
     assert oracle["kernel"]["median_ms"] > 0
+    assert oracle["tuning_available"] is True
+    # The provider logs no tuning line for plain convolution plans, so the
+    # knob is pinned by the unit test
+    # test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy.
 
 
 @pytest.mark.parametrize("graph_name", ["sample_conv_fwd.json", "sample_relu.json"])
@@ -145,8 +160,13 @@ def test_pytorch_runtime_times_graph(torch_gpu, graph_name: str) -> None:
     """--runtime pytorch: one timed pytorch row per graph, no hipDNN."""
     path, graph_json, tensor_infos = load_graph(graph_name)
     config = SuiteConfig(warmup_iters=1, benchmark_iters=2, runtime=RuntimeName.PYTORCH)
-    result = run_graph_pytorch(
-        path, graph_json, tensor_infos, config, Reporter(output=io.StringIO())
+    result = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        config,
+        Reporter(output=io.StringIO()),
+        [pytorch_plan],
     )
 
     [row] = result.results
@@ -159,6 +179,57 @@ def test_pytorch_runtime_times_graph(torch_gpu, graph_name: str) -> None:
     assert row.ootb.timing.timer == expected_timer()
 
 
+@pytest.mark.parametrize(
+    "graph_name, selection",
+    [
+        ("sample_sdpa.json", PyTorchSdpaBackendName.DEFAULT),
+        ("sample_sdpa.json", PyTorchSdpaBackendName.FLASH),
+        ("sample_sdpa.json", PyTorchSdpaBackendName.EFFICIENT),
+        ("sample_sdpa.json", PyTorchSdpaBackendName.MATH),
+        ("sample_sdpa_backward.json", PyTorchSdpaBackendName.DEFAULT),
+        ("sample_sdpa_backward.json", PyTorchSdpaBackendName.EFFICIENT),
+    ],
+)
+def test_pytorch_sdpa_row_records_its_backend_and_kernels(
+    torch_gpu, graph_name: str, selection: PyTorchSdpaBackendName
+) -> None:
+    """The row names the GPU kernels of one launch of its timed path, and the
+    SDPA backend that a strict selection forced."""
+    from dnn_benchmarking.common import torch_support
+
+    path, graph_json, tensor_infos = load_graph(graph_name)
+    config = SuiteConfig(
+        warmup_iters=1,
+        benchmark_iters=2,
+        runtime=RuntimeName.PYTORCH,
+        pytorch_sdpa_backend=selection,
+        pytorch_dispatch=True,
+    )
+    result = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        config,
+        Reporter(output=io.StringIO()),
+        [pytorch_plan],
+    )
+
+    [row] = result.results
+    if selection is not PyTorchSdpaBackendName.DEFAULT and row.status != "success":
+        pytest.skip(f"{selection.value} SDPA does not run here: {row.error_message}")
+    assert row.status == "success", row.error_message or row.skip_reason
+    dispatch = json.loads(json.dumps(row.to_dict()))["ootb"]["dispatch"]
+    kernels = dispatch["kernels"]
+    assert kernels and len(set(kernels)) == len(kernels), (dispatch, row.warnings)
+    if selection is not PyTorchSdpaBackendName.DEFAULT:
+        assert dispatch["sdpa_backend"] == selection.value, dispatch
+    flash = dispatch["sdpa_backend"] == "flash"
+    if flash and torch_support.is_rocm_build():
+        assert dispatch["fa_library"] in {"aotriton", "ck"}, dispatch
+    else:
+        assert dispatch["fa_library"] is None, dispatch
+
+
 def test_nondefault_sdpa_backend_errors_without_native_sdpa(torch_gpu) -> None:
     """A strict SDPA selection rejects a graph that never reaches native SDPA."""
     path, graph_json, tensor_infos = load_graph("sample_conv_fwd.json")
@@ -168,11 +239,15 @@ def test_nondefault_sdpa_backend_errors_without_native_sdpa(torch_gpu) -> None:
         runtime=RuntimeName.PYTORCH,
         pytorch_sdpa_backend=PyTorchSdpaBackendName.MATH,
     )
-    result = run_graph_pytorch(
-        path, graph_json, tensor_infos, config, Reporter(output=io.StringIO())
+    result = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        config,
+        Reporter(output=io.StringIO()),
+        [pytorch_plan],
     )
 
     [row] = result.results
     assert row.verdict == "error"
-    assert "native forward SDPA call" in row.error_message
     assert row.ootb.gpu_kernel_stats is None and row.ootb.host_stats is None

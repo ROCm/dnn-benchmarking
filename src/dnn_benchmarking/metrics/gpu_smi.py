@@ -12,18 +12,32 @@ records ``amdsmi_available`` in the environment block.
 
 ``GpuSmiProbe`` targets the GPU the workload runs on: device indices are
 HIP (torch) logical indices, mapped to the amdsmi handle by PCI bus
-address when torch is already imported (this module never imports it, so a
-hipDNN run stays torch-free). Otherwise, or when the address matches no
-amdsmi device, the HIP index is used as the amdsmi index; under
-``HIP_VISIBLE_DEVICES`` / ``ROCR_VISIBLE_DEVICES`` remapping that can be
-another physical GPU.
+address. The address comes from torch when torch is already imported, else
+from ``hipDeviceGetPCIBusId`` in the HIP runtime library that the process
+already loaded (hipDNN loads it). This module never imports torch and never
+loads a second HIP runtime. Without an address, the HIP index is used as the
+amdsmi index, unless a device-visibility variable (``HIP_VISIBLE_DEVICES``
+and similar) can remap it to another physical GPU: then the probe records no
+telemetry and warns once.
 """
 
+import ctypes
 import functools
+import os
 import sys
-from typing import Any, Callable, Dict, Optional, Tuple
-
+import threading
+from contextlib import contextmanager
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from ..common import torch_support
+from ._diagnostic import warn_once
+
+#: Variables with which the HIP runtime hides or reorders physical GPUs.
+_VISIBILITY_ENV = (
+    "HIP_VISIBLE_DEVICES",
+    "ROCR_VISIBLE_DEVICES",
+    "CUDA_VISIBLE_DEVICES",
+    "GPU_DEVICE_ORDINAL",
+)
 
 _UNAVAILABLE_VALUES = {"", "N/A", "NA", "NONE", "NULL", "UNSUPPORTED"}
 
@@ -60,33 +74,76 @@ def _amdsmi() -> Optional[Any]:
 
 
 def is_amdsmi_available() -> bool:
-    """True when amdsmi imports and initialises."""
-    return _amdsmi() is not None
+    """True when amdsmi imports, initialises and exposes at least one handle."""
+    amdsmi = _amdsmi()
+    if amdsmi is None:
+        return False
+    try:
+        return bool(amdsmi.amdsmi_get_processor_handles())
+    except Exception:
+        return False
 
 
 def _hip_device_bdf(device_index: Optional[int]) -> Optional[str]:
-    """``dddd:bb:dd`` PCI address of a HIP device (None = current), via torch.
+    """``dddd:bb:dd`` PCI address of a HIP device (None = current), or None.
 
-    None unless torch is already imported: importing it takes seconds and
-    starts a second HIP runtime context in a hipDNN run.
+    Uses torch only when it is already imported: importing it takes seconds
+    and starts a second HIP runtime context in a hipDNN run.
     """
-    # ponytail: unmapped HIP index under *_VISIBLE_DEVICES without torch; ask
-    # the HIP runtime (hipDeviceGetPCIBusId) if hipdnn_frontend ever binds it.
-    if "torch" not in sys.modules or not torch_support.gpu_available():
+    if "torch" in sys.modules and torch_support.gpu_available():
+        try:
+            torch = sys.modules["torch"]
+            index = (
+                torch.cuda.current_device() if device_index is None else device_index
+            )
+            p = torch.cuda.get_device_properties(index)
+            return f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}"
+        except Exception:
+            pass
+    return _hip_runtime_bdf(device_index)
+
+
+def _loaded_hip_runtime(maps: str = "/proc/self/maps") -> Optional[Any]:
+    """The HIP runtime library this process already mapped, or None.
+
+    Opens the library by the mapped path, so the dynamic loader returns the
+    loaded copy. A library that is not mapped yet is not loaded: a second
+    HIP runtime would see other devices. Linux only.
+    """
+    try:
+        with open(maps) as f:
+            for line in f:
+                fields = line.split(maxsplit=5)
+                if len(fields) == 6 and "/libamdhip64.so" in fields[5]:
+                    return ctypes.CDLL(fields[5].strip())
+    except OSError:
+        return None
+    return None
+
+
+def _hip_runtime_bdf(device_index: Optional[int]) -> Optional[str]:
+    """PCI address from ``hipDeviceGetPCIBusId`` of the loaded HIP runtime."""
+    hip = _loaded_hip_runtime()
+    if hip is None:
         return None
     try:
-        import torch
-
-        index = torch.cuda.current_device() if device_index is None else device_index
-        p = torch.cuda.get_device_properties(index)
-        return f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}"
+        if device_index is None:
+            current = ctypes.c_int()
+            if hip.hipGetDevice(ctypes.byref(current)) != 0:
+                return None
+            device_index = current.value
+        bus_id = ctypes.create_string_buffer(64)
+        if hip.hipDeviceGetPCIBusId(bus_id, len(bus_id), device_index) != 0:
+            return None
+        # "dddd:bb:dd.f"; the torch address has no function number.
+        return bus_id.value.decode().lower().split(".")[0] or None
     except Exception:
         return None
 
 
 @functools.lru_cache(maxsize=None)
-def _handle_for(device_index: Optional[int]) -> Optional[Any]:
-    """amdsmi processor handle for a HIP device index (None = current)."""
+def _handle_for_bdf(device_index: Optional[int], bdf: Optional[str]) -> Optional[Any]:
+    """Cached amdsmi handle lookup keyed by ``(device_index, hip_bdf)``."""
     amdsmi = _amdsmi()
     if amdsmi is None:
         return None
@@ -96,15 +153,42 @@ def _handle_for(device_index: Optional[int]) -> Optional[Any]:
         return None
     if not handles:
         return None
-    bdf = _hip_device_bdf(device_index)
     if bdf is not None:
         for handle in handles:
             # amdsmi reports "dddd:bb:dd.f"; torch exposes no function number.
             smi_bdf = _query(lambda: amdsmi.amdsmi_get_gpu_device_bdf(handle), str)
             if smi_bdf is not None and smi_bdf.lower().split(".")[0] == bdf:
                 return handle
+    remap = [v for v in _VISIBILITY_ENV if os.environ.get(v, "").strip()]
+    if remap:
+        # The HIP index can name another physical GPU than the amdsmi index.
+        warn_once(
+            "amdsmi",
+            f"no GPU telemetry: cannot map the HIP device to an amdsmi device "
+            f"under {', '.join(remap)}",
+        )
+        return None
     index = device_index or 0
     return handles[index] if index < len(handles) else None
+
+
+def _handle_for(device_index: Optional[int]) -> Optional[Any]:
+    """amdsmi processor handle for a HIP device index (None = current).
+
+    Resolves the HIP PCI address dynamically so an early pre-HIP lookup
+    cannot pin a stale fallback once HIP or torch initialises.
+    """
+    if _amdsmi() is None:
+        return None
+    bdf = _hip_device_bdf(device_index)
+    handle = _handle_for_bdf(device_index, bdf)
+    if handle is None and bdf is None:
+        # Do not cache an unresolved pre-init None permanently.
+        _handle_for_bdf.cache_clear()
+    return handle
+
+
+_handle_for.cache_clear = _handle_for_bdf.cache_clear  # type: ignore[attr-defined]
 
 
 class GpuSmiProbe:
@@ -149,6 +233,58 @@ class GpuSmiProbe:
                 lambda: smi.amdsmi_get_gpu_metrics_info(h)["throttle_status"], int
             ),
         }
+
+    @contextmanager
+    def sample_during(self, interval_s: float = 0.1) -> Iterator[Dict[str, Any]]:
+        """Sample clocks, power and throttle status during a timed loop.
+
+        Yields a mutable dict populated on exit with the post-loop reading
+        (same keys as :meth:`clocks`) plus in-run aggregates:
+        ``in_run_samples``, ``throttle_any``, ``power_max_w``,
+        ``sclk_min_mhz``, and ``sclk_max_mhz``. When amdsmi or the device is
+        unavailable the yielded dict stays empty.
+        """
+        result: Dict[str, Any] = {}
+        if self._handle is None:
+            yield result
+            return
+        samples: List[Dict[str, Any]] = []
+        stop = threading.Event()
+
+        def poll() -> None:
+            while not stop.wait(interval_s):
+                reading = self.clocks()
+                if reading is not None:
+                    samples.append(reading)
+
+        thread = threading.Thread(target=poll, daemon=True)
+        thread.start()
+        try:
+            yield result
+        finally:
+            stop.set()
+            thread.join(timeout=1.0)
+            after = self.clocks()
+            if after is not None:
+                samples.append(after)
+                result.update(after)
+            if samples:
+                powers = [s["power_w"] for s in samples if s.get("power_w") is not None]
+                sclks = [
+                    s["sclk_mhz"] for s in samples if s.get("sclk_mhz") is not None
+                ]
+                throttles = [
+                    s["throttle_status"]
+                    for s in samples
+                    if s.get("throttle_status") is not None
+                ]
+                result["in_run_samples"] = len(samples)
+                result["throttle_any"] = (
+                    any(bool(t) for t in throttles) if throttles else None
+                )
+                result["power_max_w"] = max(powers) if powers else None
+                result["sclk_min_mhz"] = min(sclks) if sclks else None
+                result["sclk_max_mhz"] = max(sclks) if sclks else None
 
     def identity(self) -> Tuple[Optional[str], Optional[str]]:
         """``(target_graphics_version, market_name)``; None where unreported.

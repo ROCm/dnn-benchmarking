@@ -20,7 +20,8 @@ override a config file.
 
 | Option | Default | Description |
 |---|---|---|
-| `-g`, `--graph PATH [PATH ...]` | required | Graph JSON files, directories, globs or tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`). Quote globs so the shell does not expand them. |
+| `-g`, `--graph PATH [PATH ...]` | required | Graph JSON files, directories, globs, tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) or graph store prefixes (`s3://BUCKET/PREFIX/`). Quote globs so the shell does not expand them. See [Graph store](#graph-store). |
+| `--tag KEY=VALUE` | none | Run only the graphs whose `metadata` has this tag. Repeat the option for more terms: the terms of different keys must all match (AND), and one term of a key is sufficient (OR). Applies to every `--graph` source. |
 | `--config PATH` | none | TOML recipe. Explicit CLI flags override its values. See [Config files](#config-files). |
 
 Graphs run in command-line order. The files that one argument expands to
@@ -30,6 +31,47 @@ to a temporary directory and deletes the directory at the end of the run.
 All graphs share one execution path: one graph, a glob and a tarball give
 the same output format.
 
+`--tag` reads `metadata.<KEY>` of each graph file. A value can be an array
+of tokens or one scalar; the comparison ignores case. A file that is not
+valid JSON stays in the list, so that the run reports it as a graph error.
+When no graph matches, the run stops with exit code 1.
+
+```bash
+# Every headline MoE or matmul graph of the bench_cases source
+dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
+  --tag workload=headline --tag source=bench_cases \
+  --tag operation=moe --tag operation=matmul
+```
+
+### Graph store
+
+`-g s3://BUCKET/PREFIX/` reads a graph store: one JSON object for each
+graph, with the tags in its `metadata`. [graph-store.md](graph-store.md)
+gives the store rules and the tag vocabulary. The public store is
+`s3://therock-dvc/dnn-benchmarking-graphs/`.
+
+1. The tool lists the prefix with anonymous HTTPS requests. It needs no
+   credentials and no AWS tools, and it never writes to the store.
+2. It downloads only the objects that are new, or whose ETag changed since
+   the last run, into `<work>/graph-store/<bucket>/<prefix>/` (see
+   [Work directory](#work-directory---benchmark-work-dir)). The first run
+   downloads every object, 16 in parallel on kept-alive connections. A later
+   run reads only the listing.
+3. It retries a request that fails with a connection error, a timeout, 429
+   or 5xx, up to 6 attempts with an increasing wait. It does not retry other
+   errors, for example 403 or 404.
+4. It skips, with a warning, each object whose content does not hash to its
+   key, and each name under the prefix that is not an object key.
+5. It removes the cached objects that the store no longer lists.
+6. `--tag` then selects from the objects.
+
+A listing or download error that remains after the retries stops the run
+with exit code 1. The objects that arrived stay in the cache with their
+ETags, so the next run downloads only the rest. A directory of
+store objects (for example the cache folder, or the `--out` folder of
+`tools/sdpa_fwd_to_bwd.py`) is a usual `-g` directory: `--tag` applies to it
+in the same way.
+
 ### Run
 
 | Option | Default | Description |
@@ -37,9 +79,11 @@ the same output format.
 | `-w`, `--warmup N` | 10 | Untimed launches per engine before the timed loop. The first launch is timed separately as `first_call_ms`. The other launches use the timed-iteration path (same mode and cache flush) and are discarded. At least one launch always runs. |
 | `-i`, `--iters N` | 100 | Minimum timed iterations per engine. |
 | `--min-time-ms MS` | 0 | Continue until the summed kernel time is `MS` or more. `0` gives exactly `--iters` samples. A cap of `max(10000, --iters)` samples applies. |
-| `--cache-mode {warm,cold}` | warm | `cold` flushes L2 and MALL with a 512 MiB write before each warmup and timed iteration. |
-| `--timing-block N` | 1 | Launches per timed sample. `1` times each launch on its own. `N > 1` uses rocKE block timing: before each sample, `--warmup` untimed launches and a drain; then `N` back-to-back launches in one event pair, recorded as `elapsed / N`. The first sample is discarded. Requires `--cache-mode warm`. |
-| `-s`, `--seed SEED` | 0 | Random seed for the input data. |
+| `--cache-mode {warm,cold,rotate}` | warm | `cold` runs a calibrated read-only capacity sweep before each warmup and timed iteration. `rotate` cycles independent I/O buffer sets across launches within a 60% free-VRAM budget (works with `--timing-block`). |
+| `--rotate-buffers N` | 0 | Number of rotated I/O buffer sets for `--cache-mode rotate` (`0` = auto-size from active GPU cache capacity and free VRAM, or `>= 2`). |
+| `--timing-block N` | 1 | Launches per timed sample. `1` times each launch on its own. `N > 1` uses rocKE block timing: before each sample, `--warmup` untimed launches and a drain; then `N` back-to-back launches in one event pair, recorded as `elapsed / N`. The first sample is discarded. Requires `--cache-mode warm` or `rotate`. |
+| `-s`, `--seed SEED` | 0 | Random seed for the input data. The lengths (`seq_len`), the cumulative lengths (`cu_seq_len`) and the ragged offset tables of a graph are the same for the same seed. |
+| `--input-recipe {centered,llm,heavy_tail,legacy,zeros}` | centered | Named input distribution recipe. `centered` uses seeded `N(0, 1)` for unconstrained operands (SDPA Q/K in `N(0, d^-0.25)`, SDPA V in `U[0, 1)`, fp16 conv in `U[-1, 1)`, fp32/fp64 conv in `U[0, 1)`, positive `U[0.5, 1.5)` for norm variances/inverse RMS/scales). `llm` uses fitted heavy-tailed model-like distributions. `heavy_tail` uses an outlier mixture. `legacy` uses `U[0, 1)`. `zeros` is a diagnostic zero fill. |
 
 [methodology.md](methodology.md) explains each value.
 
@@ -47,26 +91,42 @@ the same output format.
 
 | Option | Default | Description |
 |---|---|---|
-| `-r`, `--runtime {hipdnn,pytorch}` | hipdnn | `hipdnn` runs the engine plugins. `pytorch` runs the graph through PyTorch (ROCm or CUDA). |
+| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs the engine plugins. `pytorch` runs the graph through PyTorch (ROCm or CUDA). `rocke` launches rocKE kernels directly (SDPA forward today). `aiter` launches AITER SDPA forward kernels directly: `aiter:auto` (AITER's own selection) and one row per backend; `aiter:auto` runs only the `aiter:auto` row. A comma list, for example `hipdnn,rocke`, adds the rows of each runtime to each graph. See [Several runtimes](#several-runtimes). |
 | `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
-| `--plugin-path PATHS` | see below | Plugin directory, or a comma list with one directory for each `--engine` entry. |
-| `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner. Use with `--hipdnn-cache-dir`. |
-| `--hipdnn-cache-dir PATH` | none | Sets `HIPDNN_CACHE_DIR` for this run. |
-| `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. |
+| `--plugin-path PATHS` | see below | Plugin directory or plugin library file, or a comma list with one path for each `--engine` entry. A directory loads every plugin library in it; a file loads only that plugin. `--runtime rocke` needs directories. `--fast` needs one library file. |
+| `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner in the tuned state of the work directory. See [Kernel selection](#kernel-selection---autotune). |
+| `--benchmark-work-dir PATH` | `$DNN_BENCH_WORKSPACE/work`, else `$XDG_CACHE_HOME/dnn-benchmark/work`, else `<system temp dir>/dnn-benchmark-<user>/work` | Work directory for the caches and the kernel-selection state. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.benchmark_work_dir`. |
+| `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
+| `--fast`, `--no-fast` | off | Run every graph through one hipDNN engine in this process, keeping handle and plugin state across graphs. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
+| `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
+| `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
 
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
 the plugin directory of the pip ROCm SDK. The `setup_env.py` activation script
-sets `ROCM_PATH`.
+sets `ROCM_PATH`. The engines that a setup build installs, and the SDPA
+backward engines of each architecture, are in
+[setup.md](setup.md#extra-cmake-defines).
 
 ### Validation
 
 | Option | Default | Description |
 |---|---|---|
-| `--validate {none,pytorch}` | none | Compare each engine output with a PyTorch reference. `pytorch` also adds a timed `reference` row. |
+| `--validate {none,pytorch}` | none | Compare each engine output with a PyTorch reference. `pytorch` also adds a timed `reference` row, except for a Philox forward graph (see [SDPA dropout](#sdpa-dropout)). |
 | `--rtol TOL` | dtype-aware | Relative tolerance. If you give only `--rtol` or only `--atol`, the value sets both. |
 | `--atol TOL` | dtype-aware | Absolute tolerance. |
+| `--reference-precision {float64,native}` | float64 | Arithmetic of the reference for convolution graphs. `float64` computes it in float64 from the same inputs. `native` uses the graph data types, as before. See [Reference precision](#reference-precision). |
+
+The timed PyTorch `reference` row is timed on the backend
+`--pytorch-sdpa-backend` selects. The outputs that grade hipDNN engines come
+from a separate MATH SDPA pass, whatever that option says, so a rerun of the
+same graph grades against the same numbers. The row's timing does not measure
+that MATH pass. MATH can hold a score array for every query and key pair, for
+each batch and head. This can exhaust device memory on large graphs. If the
+output pass fails, the row says `Reference output pass failed` and keeps its
+timings, and the tool tries a CPU reference. An unavailable explicit backend
+does not fall back to the CPU.
 
 The dtype-aware defaults (rtol, atol) follow the output dtype: bf16 (3e-2,
 1e-3), fp16 (1e-3, 1e-3), fp8 e4m3 (2^-3, 2^-9), fp8 e4m3 fnuz (2^-3,
@@ -77,14 +137,217 @@ The dtype-aware defaults (rtol, atol) follow the output dtype: bf16 (3e-2,
 that rounds one ULP the other way still passes. fp8 e8m0 holds only powers of
 two, so it compares log2 values (the code distance) with (0, 1): at most one
 code step either way (2x or 0.5x). `--rtol` and `--atol` also apply to the
-log2 values of e8m0 outputs. The source is `TOLERANCES` in
+log2 values of e8m0 outputs. fp16 outputs of an SDPA backward node use
+(4e-3, 1e-3) and bf16 outputs (3e-2, 2e-3); see
+[SDPA backward inputs](methodology.md#sdpa-backward-inputs).
+The sources are `OP_TOLERANCES` and `TOLERANCES` in
 `src/dnn_benchmarking/execution/correctness.py`.
+
+Except for a Philox forward graph, the reference comes from the timed PyTorch
+`reference` row on the GPU. That row can fail to run, for example with no GPU
+or after a GPU out-of-memory error. Then, without a strict
+`--pytorch-sdpa-backend`, the tool computes the reference on the CPU. Before
+it does, it estimates the host memory of the CPU reference.
+If the estimate is more than 80 % of the available host memory, the tool
+does not validate the graph. It prints a warning, and the engine rows of the
+graph get the verdict `unchecked` with the reason in `correctness.message`.
+These rows do not fail validation (no exit code 3).
+
+A Philox forward graph has no `reference` row: each engine row gets its own
+reference (see [SDPA dropout](#sdpa-dropout)).
+
+#### SDPA dropout
+
+`--validate pytorch` validates two forms of SDPA dropout:
+
+- Explicit mask: the graph gives the mask as the input `dropout_mask`
+  (`dropout_mask_tensor_uid`) and the scale as the input `dropout_scale`
+  (`dropout_scale_tensor_uid`). A backward node can also have the input
+  `dropout_scale_inv` (`dropout_scale_inv_tensor_uid`).
+- Philox: the engine makes the mask from `dropout_probability` and the
+  inputs `seed` and `offset` (`seed_tensor_uid`, `offset_tensor_uid`). The
+  optional forward output `rng_dump` (`rng_dump_tensor_uid`) holds the mask
+  that the engine used.
+
+A `dropout_probability` of `null` counts as absent. A `dropout_probability`
+of 0 without `rng_dump`, `dropout_mask` or `dropout_scale` is no dropout. A
+backward graph with `dropout_probability` 0 and no `dropout_mask`,
+`dropout_scale` or `dropout_scale_inv` is no dropout, with or without
+`seed` and `offset`, as in hipDNN's backward references. The formulas of
+the reference are in [Dropout validation](methodology.md#dropout-validation).
+
+The tool fills the dropout inputs as follows:
+
+- `dropout_mask` gets exact 0 and 1 values. The default keep rate (the
+  fraction of ones) is 0.9.
+- `dropout_scale` is `1 / keep rate`. When the graph JSON gives the value
+  of `dropout_scale`, the keep rate is `1 / dropout_scale`.
+- `dropout_scale_inv` is the keep rate, unless the graph JSON gives its
+  value.
+- `seed` and `offset` get nonzero values.
+- All dropout values follow `--seed`. They come from a separate random
+  generator, so the other inputs keep the values that they have without
+  the dropout inputs.
+
+A graph JSON can give a `dropout_scale` value with `1 / dropout_scale`
+outside (0, 1]. The `hipdnn` and `pytorch` runtimes then give a graph error
+(exit code 1, not 3), with or without `--validate`. The graph gets no rows,
+and its `error` starts with `Input data generation failed: `.
+
+An explicit-mask graph gets one reference, as other graphs do.
+
+The tool validates a Philox forward graph only through its `rng_dump` output.
+For each engine row, after the timed loop:
+
+1. The tool fills the `rng_dump` buffer with NaN, zeroes the other
+   outputs and runs the engine one more time.
+2. It checks the dump: each value must be 0 or 1, and the count of ones
+   must be within 6 standard deviations of `(1 - dropout_probability) * n`,
+   plus one element of rounding allowance (`n` is the dump size). A dump
+   that the engine did not write still holds NaN, so it fails. A dump
+   that fails the check fails the row. hipDNN's own integration harness
+   checks the rate form of this bound, which can reject a dump that this
+   count form accepts at that one-element edge.
+3. It builds a reference from the inputs and this dump, and compares the
+   other outputs (for example `O`) with it. It does not compare the dump.
+
+Each engine row thus has its own reference, and a Philox forward graph has
+no `reference` row. The dump check runs in NumPy, so it needs no PyTorch GPU.
+The reference of a row runs on the GPU when PyTorch has one. Without a
+PyTorch GPU, or after a GPU out-of-memory error, it runs on the CPU. The
+host memory rule above applies: a reference that does not fit gives
+`unchecked`. A dump that fails the check still fails the row, because the
+check comes first.
+
+The NaN fill and the read of the dump use up to three times the size of
+the `rng_dump` buffer in host memory. If that is more than 80 % of the
+available host memory, the tool does not run the validation step. The row
+gets the verdict `unchecked` with the reason (no exit code 3), and
+`--oracle` does not validate its tuned plan.
+
+A Philox engine row with `rng_dump` writes the dump in each timed launch.
+Its timings thus include the dump write: they are not the time of a
+training step.
+
+With `--oracle`, the tuned child also fills its `rng_dump` with NaN before
+it saves its outputs. The tool checks that dump and grades the tuned
+outputs against a reference built from it.
+
+The reference declines these graphs. With `--validate pytorch`, their
+engine rows fail (exit code 3) and keep their timings:
+
+- A Philox forward graph without `rng_dump` (a `dropout_probability` above
+  0 and no `dropout_mask` or `dropout_scale`). The message names `rng_dump`,
+  and the graph has no `reference` row. The rows fail also when a CPU
+  reference would not fit in host memory.
+- A Philox forward graph whose `rng_dump` is not FLOAT. The message names
+  `rng_dump`. The tool declines the graph before the NaN fill. The rows thus
+  fail also when a CPU reference or the dump would not fit in host memory.
+- Dropout with paged, ragged or variable-length K/V: the PyTorch
+  reference does not implement that combination (not a hipDNN rule). The
+  message names the feature.
+- A Philox backward graph: a backward node with a `dropout_probability`
+  above 0, with `seed` or `offset`. hipDNN's backward graph API has no
+  `rng_dump`, so no reference can replay the Philox mask (rocm-libraries
+  #14358). The FlyDSL backward engines (rocm-libraries #15643) serve this
+  graph, but no reference validates it.
+- The other dropout combinations that the hipDNN references also decline
+  (see [Dropout validation](methodology.md#dropout-validation)).
+
+Exception: the rows of the last three kinds get `unchecked` when a CPU
+reference would not fit in host memory. This is the host memory rule above.
+
+Other runtimes and options:
+
+- `--runtime pytorch` runs an explicit-mask graph as separate fp32 ops,
+  without a PyTorch SDPA call. The row gets a reference warning. The
+  PyTorch runtime declines Philox graphs.
+- `--runtime rocke` does not run dropout graphs (see
+  [rocKE runtime](#rocke-runtime)).
+- A strict `--pytorch-sdpa-backend` fails the engine rows of an
+  explicit-mask graph, as for attention sinks. The timed `reference` row
+  makes no native SDPA call, so the selected backend is unavailable, and a
+  strict selection has no CPU fallback.
+- The tool validates a Philox forward graph with `rng_dump` whatever
+  `--pytorch-sdpa-backend` says. Its per-row reference makes no native SDPA
+  call.
+
+Variable-length and ragged SDPA graphs (graphs with `seq_len`, `cu_seq_len` or
+ragged tensors) follow these rules:
+
+- A ragged output compares valid positions only. A position at or past the
+  length of its batch is not compared, so engines can write any value there.
+- A padded (non-ragged) output, including a non-ragged paged output,
+  compares every element. hipDNN defines the padding: rows at or past
+  `seq_len_q` hold O = 0 and `stats = -inf`, and gradients past a length are
+  0. A ragged Q/O over a paged K/V cache (RFC 0014 limitation 9) is ragged,
+  not paged, for this rule: it compares valid positions only.
+- `correctness.n_total` counts the compared elements. For a ragged output
+  this is not the tensor size.
+- If the tool cannot serve the layout of a graph, it refuses the graph. The
+  graph reports the status `no_engines` and the message names the tensor.
+  The exit code stays 0. Examples:
+  - an offset table that does not have `B + 1` entries;
+  - a ragged tensor that is not an operand of any SDPA node;
+  - a ragged K or V operand of a paged node: the page pool itself must stay
+    non-ragged, even when Q, O or `stats` is ragged over it;
+  - an offset or length tensor that a node computes.
+- `cu_seq_len_q_tensor_uid` / `cu_seq_len_kv_tensor_uid` need
+  `padding_mask = true` (hipDNN rocm-libraries#14560 Rule 6c); without it the
+  graph is refused the same way. A paged graph does not take `cu_seq_len` at
+  all: it is refused in the same way, naming the tensor.
+
+In the `stats` output of every SDPA forward node, an infinity in both tensors
+with the same sign is equal. This holds for dense graphs too, for example a
+bottom-right mask with `Sq > Skv`. A row with no visible key has
+`stats = -inf`, or the sink logit when the graph has sink tokens.
+
+#### Reference precision
+
+PyTorch on ROCm runs fp16, bf16 and fp32 convolutions with MIOpen, the same
+library that the MIOpen engines use. A native reference can thus have the
+same error as the engine under test. With `--reference-precision float64`
+(the default), the tool computes a second reference for convolution graphs:
+
+1. It rounds each input to its graph dtype, as the engine sees it.
+2. It widens the inputs to float64 without loss and runs the graph in
+   float64. PyTorch does not use MIOpen for float64 convolutions.
+3. It keeps the float64 result. It does not round it to the output dtype:
+   PyTorch converts float64 to fp16, bf16 and fp8 through float32, so that
+   cast can round twice.
+
+The tolerances do not change. An output that is correctly rounded to its
+dtype is at most 0.5 ULP from the float64 result, and every default tolerance
+is wider than 0.5 ULP. `max_abs_diff` and `max_rel_diff` then give the
+distance from the exact result.
+
+Scope: graphs with at least one convolution node (forward, backward data or
+backward weights) and otherwise only pointwise nodes. Other graphs keep the
+native reference. The timed `reference` row does not change: it still times
+PyTorch in the graph data types, with MIOpen on ROCm. The float64 pass is not
+timed, so speedups against PyTorch (`vs_best`) do not change.
+
+The float64 reference runs on the GPU after the timed `reference` row. If the
+timed row cannot run, it runs on the CPU when its host memory estimate fits.
+If it fails, for example with a GPU out-of-memory error, the native reference
+serves. The `reference` row then gets the note `float64 reference not used
+(<reason>); using the graph data types`. Each comparison records its reference
+in `correctness.reference_precision`.
+
+Cost: the float64 pass holds float64 copies of the inputs and outputs (8
+bytes for each element: 4 times an fp16 tensor, 2 times an fp32 tensor) and
+the PyTorch workspace. On a gfx950 GPU, it took 0.09 s to 0.32 s for each of
+seven fp16, bf16 and fp32 convolution graphs. On the largest one (fp32 wgrad,
+16x3x800x800 input, 7x7 filter), the peak PyTorch allocation of the reference
+step went from 1.45 GiB to 1.83 GiB. The float64 copies are on the GPU. The
+maximum host RSS of the process grew by 0.06 GiB to 0.2 GiB.
 
 ### Comparison
 
 | Option | Default | Description |
 |---|---|---|
 | `--oracle`, `--no-oracle` | off | Also build and time a tuned (`global.benchmarking=1`) plan of each engine, and a tuned PyTorch run. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
+| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned child process (one per row, hipDNN or PyTorch). A child that times out gives `oracle_error` for its row only. `0` disables the limit. |
 
 ### Output
 
@@ -109,7 +372,7 @@ profiler, after the timed row completes. The timed numbers do not change.
 | `--perf`, `--no-perf` | off | Collect CPU cycles, instructions and IPC with `perf stat`. |
 | `--roofline`, `--no-roofline` | off | Collect HBM and compute ceilings with `rocprof-compute --roof-only` (about 3 extra runs). |
 | `--profiling-output-dir DIR` | `./profiling-output/<utc-timestamp>/` | Root directory for profiler artefacts. With a profiling flag, the tool checks at startup that it can create files there. Without one, the option has no effect and the tool shows a warning. |
-| `--profiling-timeout SECONDS` | 600 | Wall-clock limit for each profiler process and for the tuned-PyTorch child of `--oracle`. `0` disables the limit. |
+| `--profiling-timeout SECONDS` | 600 | Wall-clock limit for each profiler process. `0` disables the limit. |
 
 See [Profiling](#profiling) below.
 
@@ -139,11 +402,48 @@ dnn-benchmark -g graphs/sample_conv_fwd.json \
 
 If no loaded plugin provides an engine in `--engine`, the run stops with exit
 code 2 and names the engine. With a comma list in `--plugin-path`, the tool
-checks each engine against its own plugin directory before the first graph.
+checks each engine against its own plugin path before the first graph.
 To list the engine names and IDs of a plugin directory, run
 `hipdnn_list_engines --plugin-dir <dir>`.
 
+A `--plugin-path` entry can also name one plugin library file, for example
+`.../hipdnn_plugins/engines/libmiopen_plugin.so`. hipDNN then loads only that
+plugin, and its handle sets up no other plugin. A path that is neither a
+directory nor a file stops the run with exit code 2. `--runtime rocke` reads
+the kernel descriptors under the plugin directories, so it rejects a file
+(exit code 2), before any runtime starts.
+
 The tables show the engine name. `-v` shows `NAME (0xHEX)`.
+
+## Several runtimes
+
+`--runtime` takes one runtime or a comma list. With a list, each runtime adds
+its rows to the same graph, in one process and one result file:
+
+```bash
+dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
+  --tag source=rocke --tag operation=sdpa --runtime hipdnn,rocke \
+  --validate pytorch --timing-block 50 -o results.json
+```
+
+- The runtimes run in the order `hipdnn`, `pytorch`, `rocke`, `aiter`,
+  whatever the typed order. hipDNN loads its HIP runtime before torch does,
+  and its rows exist before a later runtime can stop the process.
+- All runtimes use the same inputs. `--validate pytorch` gives one reference
+  row per graph, and every engine row is checked against it. A Philox
+  forward graph is different: see [SDPA dropout](#sdpa-dropout).
+- A runtime that cannot run a graph adds no rows and does not change the
+  graph status. A graph is `no engines applicable` only when no runtime runs
+  it. The message then gives the reason of each runtime.
+- When the selection of one runtime fails, the graph is an error, and the
+  rows of the other runtimes are kept.
+- An option is accepted when one selected runtime supports it. It applies to
+  the rows of that runtime only. For example, `-e` and `--oracle` with
+  `hipdnn,rocke` select and tune hipDNN engines; the rocKE rows do not
+  change. `--validate pytorch` is not accepted when the list has `pytorch`:
+  the reference row would time the same PyTorch graph again.
+- `run.config.runtime` is the first runtime, and `run.config.runtimes` lists
+  all of them (see [results-schema.md](results-schema.md)).
 
 ## PyTorch runtime
 
@@ -151,9 +451,11 @@ The tables show the engine name. `-v` shows `NAME (0xHEX)`.
 `runtime = "pytorch"` row per graph. It uses the same timed loop, output
 format and result schema as the hipDNN backend. It runs on ROCm and on CUDA.
 
-These options are hipDNN-only. With `--runtime pytorch` they stop the run
-with exit code 2: `--engine`, `--plugin-path`, `--validate pytorch`, `--pmc`,
-`--trace`, `--perf`, `--roofline`, `--autotune` and `--hipdnn-cache-dir`.
+These options are hipDNN-only. With `--runtime pytorch` alone they stop the
+run with exit code 2: `--engine`, `--plugin-path`, `--validate pytorch`,
+`--pmc`, `--trace`, `--perf`, `--roofline` and `--autotune`. In a runtime
+list they apply to the hipDNN rows (see
+[Several runtimes](#several-runtimes)).
 `--oracle` is accepted: the PyTorch row gets a tuned run (see
 [PyTorch kernel selection](#pytorch-kernel-selection)).
 
@@ -171,12 +473,38 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 can use a different Flash implementation when the preferred one does not
 support an input.
 
+### PyTorch dispatch record
+
+`--pytorch-dispatch` records what each PyTorch row ran: the SDPA backend, the
+ROCm Flash Attention library and the GPU kernel names. The tool runs one more
+launch of the graph under `torch.profiler`, after the timed loop. The launch
+gives no sample. See
+[PyTorch dispatch record](methodology.md#pytorch-dispatch-record).
+
+```bash
+dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch --pytorch-dispatch -v
+```
+
+The option is off by default. `torch.profiler` runs one session for each
+process, and a second session cancels the first. The tool does not start a
+capture when it finds an active session. PyTorch has no public check that
+finds a session of another thread. Thus, do not use `--pytorch-dispatch` when
+the process runs its own `torch.profiler` session, for example when you call
+the tool from Python under a profiler. Without the option, `dispatch` is
+`null` on all rows.
+
+The option has an effect only with `--runtime pytorch` or
+`--validate pytorch`. Otherwise the tool shows a warning. With `--oracle`,
+the tuned child process records `oracle.dispatch` too.
+
 ### PyTorch kernel selection
 
 When PyTorch runs (`--runtime pytorch` or `--validate pytorch`), the CLI sets
 these PyTorch controls so the PyTorch baseline is not handicapped. The CLI
 overwrites any value already in the environment, so the command line is the
-only control. The tool prints the settings.
+only control. The tool prints the settings. When it replaces a different
+value from the environment, it shows a warning with the variable, the old
+value and the new value. `--quiet` does not hide this warning.
 
 | Setting | Why |
 |---|---|
@@ -192,8 +520,9 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
   (`python -m dnn_benchmarking.cli.pytorch_tuned_child`). PyTorch keeps conv algorithm
   choices in a process-wide cache whose key ignores `cudnn.benchmark`, so a
   tuned run in the benchmark process would reuse or leak the OOTB choice.
-- The child keeps its TunableOp results file and `MIOPEN_USER_DB_PATH` in a
-  temporary directory. The tool deletes the directory after the run.
+- The child keeps its TunableOp results file in a temporary directory, which
+  the tool deletes after the run. Its MIOpen conv search uses the kept tuned
+  state of the work directory (`<work>/tuned`), as the hipDNN tuned runs do.
 - The child starts after the OOTB buffers are released. It uses the same
   warmup and sampling settings. Its search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
@@ -201,14 +530,253 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 - `tuning_available` is `true` only when the graph has a convolution or
   matmul node. The child searches no other op, so for example SDPA and
   pointwise graphs report `no-search`.
-- `--profiling-timeout` also bounds the child. A child that times out gives
+- `--oracle-timeout` bounds each child. A child that times out gives
   `oracle_error` and no tuned result.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
 The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. The hipDNN
 MIOpen plugin reads them too, so they would also change the hipDNN rows.
 
-## Kernel selection (`--autotune`, `--hipdnn-cache-dir`)
+## rocKE runtime
+
+`--runtime rocke` launches rocKE SDPA forward kernels directly, without
+hipDNN. Use it to compare rocKE with hipDNN on the same graphs. The rows use
+the same inputs, timed loop, FLOP count and result schema as the hipDNN rows.
+
+Each graph gets these `runtime = "rocke"` rows. The row name is also the
+row's `engine.id`:
+
+| Row | Kernel |
+|---|---|
+| `rocke:<variant>` | One row for each variant that hipDNN ships for `hipkernel:Gfx950AttentionDense` and that runs the graph. `<variant>` is the hipDNN kernel descriptor name, for example `attention_dense.fp16_d128_c1_bm256_bn64.gfx950`. |
+| `rocke:auto:<kernel>` | The kernel that rocKE's production dispatcher (`dispatch_attention`) selects. At the pinned rocm-libraries commit this is unified 2D or 3D attention. |
+
+How the variant rows get the hipDNN kernel:
+
+1. The tool reads the installed descriptor files of the
+   `hipkernel:Gfx950AttentionDense` engine (`*.ued.json` and `*.kdp.json` at
+   any depth under `<plugin path>/arch_content/hip-kernel-provider/<arch>/rocKE/`).
+   Each variant records its problem fields and tile (`block_m`, `block_n`),
+   and where its code object is: the kpack archive, the archive key, the
+   symbol, the SHA-256 and the argument list.
+2. The tool makes a rocKE spec from the variant's fields and the graph's
+   batch and sequence lengths. Variants with a sliding window or a ragged
+   layout do not apply. rocKE's own checks decide whether the variant runs
+   the graph, and rocKE computes the launch grid and block. The spec sets
+   the `qb_minor` block order, because hipDNN launches every variant on that
+   grid and the descriptor does not record the order. The row is an error
+   when rocKE's grid differs from hipDNN's (query blocks, query heads,
+   batch).
+3. The tool reads the code object from the kpack archive with ROCm's kpack
+   reader (`librocm_kpack`, the reader that the plugin uses) and launches it
+   through rocKE's runtime. It does not compile the variant. It passes each
+   argument in the variant's recorded argument list with the value that
+   hipDNN passes: the Q, K, V and O pointers, the scale, the batch, the
+   sequence lengths and, for kernels that read them at runtime, the query
+   and KV head counts. The row is an error when the code object does not
+   have the recorded SHA-256, when rocKE's argument list is not the recorded
+   one, or when the recorded list has an argument that hipDNN does not bind.
+   Each code object loads once per run; later rows that use it reuse the
+   module. When several `--plugin-path` directories ship a variant, the
+   first one gives its row.
+
+Read the rows as follows:
+
+- The variant row with the tile that hipDNN selects is the parity check. It
+  runs the same code object with the same grid as the
+  `hipkernel:Gfx950AttentionDense` hipDNN row, so their medians must agree
+  within noise. A difference is the cost of the hipDNN launch path.
+- The fastest variant row minus the hipDNN row is the loss from hipDNN's tile
+  selection.
+- The auto row minus the fastest variant row is the loss from the kernels
+  that hipDNN does not ship.
+
+Requirements and limits:
+
+- A ROCm build of PyTorch and the rocKE Python packages (`rocke`, `kernels`,
+  `builders`, `dispatch`). `setup_env.py` installs them on Linux from the `rocm-libraries`
+  checkout that it builds the plugins from.
+- Graphs with one `SdpaAttributes` forward node, fp16 or bf16, packed BSHD
+  Q/K/V/O, no mask tensor, dropout, statistics output, paging or sliding
+  window. A causal mask (top-left or bottom-right) needs
+  `seqlen_q == seqlen_kv`, where the two alignments give the same mask. As in
+  hipDNN, the deprecated `causal_mask` flag acts as `right_bound = 0` and
+  keeps `left_bound` and `diagonal_alignment`. `left_bound = 0` is not
+  supported, as in hipDNN.
+  An absent `attn_scale_value` is 1.0, as in hipDNN.
+- Variant rows need gfx950. The auto row needs gfx942, gfx950 or gfx1250 and
+  a causal graph. The auto row is verified on gfx942 and gfx950. It is not
+  verified on gfx1250. With `--runtime rocke` alone, a graph that no rocKE
+  kernel runs reports `no engines applicable` with the reasons. In a runtime
+  list it gets no rocKE rows.
+- `build_ms` is the time to get and load the kernel. For a variant row this
+  is the kpack read and the module load; a row that reuses a loaded module
+  reports the time of the first load. For the auto row it also includes the
+  compile and the first launch, because rocKE compiles the unified kernel
+  inside its launch call.
+- Graphs with `seq_len`, `cu_seq_len` or ragged tensors do not apply. A
+  graph is a ragged graph when a tensor sets `ragged_offset_tensor_uid`.
+  `seq_len` means the `seq_len_q_tensor_uid` and `seq_len_kv_tensor_uid`
+  inputs; `cu_seq_len` means the `cu_seq_len_q_tensor_uid` and
+  `cu_seq_len_kv_tensor_uid` inputs.
+- `--plugin-path` selects the descriptor directory. With `--runtime rocke`
+  alone, these options stop the run with exit code 2: `--engine`, `--oracle`,
+  `--pmc`, `--trace`, `--perf`, `--roofline` and `--autotune`.
+
+To compare rocKE with hipDNN, run both runtimes in one run:
+
+```bash
+dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
+  --tag source=rocke --tag operation=sdpa --runtime hipdnn,rocke \
+  -e hipkernel:Gfx950AttentionDense --timing-block 50 -o both.json
+```
+
+`-e` selects the hipDNN engine only; every applicable rocKE row still runs.
+Each graph's table lists the hipDNN row and the rocKE rows, and `vs_best`
+compares them. Two result files, one for each runtime, also work:
+`compare --by best` pairs the fastest rocKE row with the hipDNN row.
+`--by engine` does not pair them, because the row key includes the runtime.
+
+## AITER runtime
+
+`--runtime aiter` launches AITER SDPA forward kernels directly, without
+hipDNN and without PyTorch's SDPA dispatch. Use it to compare AITER with
+hipDNN on the same graphs. The rows use the same inputs, timed loop, FLOP
+count and result schema as the hipDNN rows. AITER comes from the `aiter`
+submodule of this repository, at the commit that it pins.
+
+Each graph gets these `runtime = "aiter"` rows. The row name is also the
+row's `engine.id`:
+
+| Row | AITER entry point | Runs on |
+|---|---|---|
+| `aiter:auto` | `aiter.flash_attn_func`: AITER selects the backend | gfx90a, gfx942, gfx950; head sizes up to 256 after AITER pads them to a multiple of 8 |
+| `aiter:ck` | `aiter.mha_fwd` (CK tile) | head sizes divisible by 8, up to 256 |
+| `aiter:asm_v3` | `aiter.fmha_v3_fwd` (assembly) | gfx942 and gfx950, bf16, head sizes 128/128 or 192/128 |
+| `aiter:opus` | `aiter.fmha_fwd_bf16_opus_fwd` | gfx950, bf16, head sizes 128/128 or 192/128 |
+| `aiter:native_splitkv` | `aiter.mha_fwd_native_splitkv` | gfx942, bf16, head size 64, when AITER's split-KV heuristic splits the KV |
+| `aiter:triton` | `aiter.ops.triton.attention.mha.flash_attn_func` | gfx942 and gfx950 |
+| `aiter:gluon` | the same function with `backend="gluon"` | gfx950 with Triton 3.6 or later |
+
+AITER selects between its compiled backends with checks inside
+`_flash_attn_forward` that a caller cannot reach. The tool repeats those
+checks for the graphs that this runtime accepts
+(`execution/aiter_sdpa.py`). They follow the pinned AITER commit; a
+submodule bump must check them again. `aiter:auto` is AITER's own choice.
+On this graph form it takes the first of: native split-KV, OPUS (192/128
+only), the assembly kernel when `seqlen_q > 128`, and CK. It pads head
+sizes that are not a multiple of 8 inside the timed call. The `aiter:opus`
+row also runs the 128/128 OPUS kernel, which `aiter:auto` uses only with
+`AITER_ENABLE_FMHA_OPUS=1`.
+
+Read the rows as follows:
+
+- `aiter:auto` is what an AITER user gets from the public API.
+- In the default staged timing, the fastest backend row minus `aiter:auto`
+  is the loss from AITER's own backend selection. In block or events
+  timing, a short kernel's row measures the host launch cost of its entry
+  point instead, and the row gets a `host-bound` warning. Compare such rows
+  in staged timing.
+- `aiter:auto`, `aiter:triton` and `aiter:gluon` allocate their output inside
+  the timed call, as their entry points do. The Triton forward also
+  zero-fills both the output and the LSE buffer on every call, so
+  `aiter:triton` includes two fill kernels. The Gluon forward allocates the
+  output without a fill and skips the LSE buffer, so `aiter:gluon` includes
+  no fill. The other rows write the graph's output tensor.
+- Every row is reported on its own, in the table and as one JSON row with
+  `runtime = "aiter"` and `engine.name = "aiter:<backend>"`. The tool does
+  not pick a best AITER row; take the fastest one from the JSON, or compare
+  an AITER result file with `compare --by best`.
+
+`--runtime aiter:auto` runs only `aiter:auto`, AITER's own selection, for
+each graph; it combines with other runtimes like `aiter` does (for example
+`--runtime hipdnn,aiter:auto`). `run.config.aiter_rows` records `auto`, or
+`all` for `--runtime aiter`; the rows keep `runtime = "aiter"`.
+
+Requirements and limits:
+
+- A ROCm build of PyTorch and the `aiter` package. On Linux with ROCm
+  torch, `setup_env.py` fetches the pinned `aiter` submodule and installs it
+  (see [setup.md](setup.md)).
+- AITER compiles a backend's host module (JIT) the first time the backend
+  runs in an install. It takes its ROCm root from `ROCM_HOME`, else
+  `ROCM_PATH`, and its compiler from the first `hipcc` on `PATH`. The
+  `setup_env.py` environment sets `ROCM_PATH` to the hipDNN prefix, which
+  has no HIP runtime to link. So, with the pip ROCm SDK installed, the tool
+  sets `ROCM_HOME` to the SDK's devel package (unless `ROCM_HOME` is set)
+  and puts the venv's `bin` directory, which holds the SDK's `hipcc`, first
+  on `PATH`. The compiled modules stay in the `aiter-jit` directory of the
+  venv (`AITER_JIT_DIR`, unless it is set). So `--clean` removes them, and
+  each venv compiles against its own torch.
+  `build_ms` is the first launch of the row: the compile on a cold JIT
+  cache (minutes for a CK module), the module load otherwise. Triton
+  compiles each kernel once per process.
+- The same graph form as the rocKE runtime: one `SdpaAttributes` forward
+  node, fp16 or bf16, packed BSHD Q/K/V/O, no mask tensor, dropout,
+  statistics output, paging or sliding window. V and O can have a head size
+  other than Q and K (for example 192/128). AITER aligns a causal mask to
+  the bottom right, so a top-left causal mask needs `seqlen_q ==
+  seqlen_kv`; a bottom-right causal mask runs on any shape. The deprecated
+  causal flags follow the rocKE rule above. An absent `attn_scale_value` is
+  1.0, as in hipDNN.
+- Other arches report `no engines applicable`. With `--runtime aiter` alone,
+  these options stop the run with exit code 2: `--engine`, `--plugin-path`,
+  `--oracle`, `--pmc`, `--trace`, `--perf`, `--roofline`, `--autotune` and
+  `--fast`.
+- The gfx1250 assembly and FlyDSL forward kernels, FP8 and the varlen entry
+  points have no row.
+
+To compare AITER with hipDNN, run both runtimes in one run:
+
+```bash
+dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
+  --tag workload=microbench --tag source=aiter --runtime hipdnn,aiter \
+  --validate pytorch -o both.json
+```
+
+## Work directory (`--benchmark-work-dir`)
+
+The work directory holds the caches and the kernel-selection state:
+
+```text
+<work>/
+  cache/                 compile caches, kept: xdg/, miopen-kernels/, comgr/
+  ootb/                  OOTB selection state, kept across commands
+    hipdnn-cache/        HIPDNN_CACHE_DIR
+    miopen-user-db/      MIOPEN_USER_DB_PATH
+  tuned/                 tuned selection state, kept across commands
+    hipdnn-cache/
+    miopen-user-db/
+  graph-store/           local copy of each graph store prefix, kept
+    <bucket>/<prefix>/   (see Graph store)
+```
+
+- `--autotune` runs, runs with `HIPDNN_FORCE_BENCHMARKING` set to a true
+  value in the environment, and the tuned runs of `--oracle` use `tuned/`. A
+  later command with the same work directory reuses the hipDNN rankings and
+  the MIOpen find results that earlier tuned runs saved.
+- Every other run, `--fast` included, and the OOTB plans of `--oracle` use
+  `ootb/`. No tuned run writes to it, so no tuned ranking can change its
+  kernel selection. A later command reuses the MIOpen find results that
+  earlier OOTB runs saved there.
+- `--fresh-state` replaces `ootb/` and `tuned/` for one command: the command
+  gets a new, empty state in the system temporary directory (prefix
+  `dnn-bench-state-`), and the tool removes it when the command ends. All
+  graphs and rows of the command share it. The tuned runs of `--oracle`
+  still use `tuned/`. Use it for cold first-run numbers (`first_call_ms`,
+  wall time).
+- A profiling child (see [Profiling](#profiling)) runs on the selection
+  state of its parent, unchanged. It makes no new state.
+- The selection state replaces inherited `HIPDNN_CACHE_DIR` and
+  `MIOPEN_USER_DB_PATH` values. The compile caches only save time. They fill
+  unset variables, and replace inherited values when you give
+  `--benchmark-work-dir`.
+- A work directory that cannot be created stops the run with exit code 2.
+
+The tool states the selection state on stderr, for example
+`selection state: hipDNN cache <work>/ootb/hipdnn-cache, ...`.
+
+## Kernel selection (`--autotune`)
 
 A hipDNN engine selects a kernel in one of two ways:
 
@@ -219,21 +787,83 @@ A hipDNN engine selects a kernel in one of two ways:
   the kernel set.
 
 With the hipDNN backend the tool states the path on stderr, for example
-`kernel selection: heuristic; cache: shared per-user (~/.cache/hipdnn)`.
+`kernel selection: heuristic; cache: <work>/ootb/hipdnn-cache`.
 This is an info line, so `-q` hides it.
 
-The winner cache is on disk. Its key is the graph content and the device, not
-the checkout or the session. Thus a run can report a ranking that an earlier
-or a concurrent run tuned. Give each phase its own empty `--hipdnn-cache-dir`:
+`--autotune` runs on the tuned state of the work directory, which outlives
+the command. A ranking that an earlier command saved there serves this run
+without a new search, and the tool says so on stderr. To search every
+problem again, use `--fresh-state`:
 
 ```bash
-dnn-benchmark -g 'graphs/*.json' --hipdnn-cache-dir /tmp/cache-heuristic
-dnn-benchmark -g 'graphs/*.json' --autotune --hipdnn-cache-dir /tmp/cache-tuned
+dnn-benchmark -g 'graphs/*.json' --autotune --fresh-state
 ```
 
 The tool shows a warning when `HIPDNN_FORCE_BENCHMARKING` is set to a true
-value in the environment without `--autotune`, and when `--autotune` has no
-`--hipdnn-cache-dir`.
+value in the environment without `--autotune`.
+
+## Fast mode (`--fast`)
+
+`--fast` runs every graph through one engine in the `dnn-benchmark` process
+and keeps the engine state between graphs. Use it to time a large set of
+graphs on one engine quickly.
+
+```bash
+dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
+  --plugin-path "$ROCM_PATH/lib/hipdnn_plugins/engines/libmiopen_plugin.so"
+```
+
+What the tool does:
+
+1. It loads only the plugin library that `--plugin-path` names: the plugin
+   that provides the selected engine. hipDNN loads no other plugin. A plugin
+   that provides several engines (for example `libhip_kernel_provider.so`)
+   still sets up its provider for all of them.
+2. It creates one hipDNN handle for the whole run and does not destroy it
+   between graphs. The plugin, its provider handle (for example the MIOpen
+   handle) and their in-memory caches stay loaded.
+3. It primes the engine before the first graph only. Every graph still builds
+   its own plan, and `build_ms` is that build.
+4. It runs on the OOTB state of the work directory (see
+   [Work directory](#work-directory---benchmark-work-dir)): the hipDNN cache
+   and the MIOpen user database that every graph shares and that later
+   commands reuse. With `--autotune`, it runs on the tuned state. Find
+   results thus carry over from graph to graph and from earlier commands.
+   MIOpen's find dominates the first call of a convolution: on one gfx1151
+   host, 7 convolution graphs took 475 s with an empty database and 46 s
+   with the database of an earlier run. In such a warm run, `first_call_ms`
+   and the wall time are not comparable with a cold run; `kernel_med` is,
+   when the find selects the same kernel. Use `--fresh-state` for a cold
+   `--fast` run.
+5. With `--autotune`, rankings that an earlier `--autotune` command saved can
+   serve this run (see [Kernel selection](#kernel-selection---autotune)).
+6. After each graph it frees the plan, the workspace and the input and
+   output buffers. The tool builds and allocates these for each graph and
+   never reuses them for a later row, so keeping them would only hold VRAM.
+   The state that makes later graphs faster (the handle, the plugin, the
+   MIOpen caches) stays.
+
+Requirements and limits:
+
+- Exactly one `--engine`, and a `--plugin-path` that names one plugin
+  library file. A directory, two engines or no engine stop the run with exit
+  code 2.
+- The hipDNN runtime only. These options stop the run with exit code 2:
+  `--validate`, `--oracle`, `--pmc`, `--trace`, `--perf`, `--roofline` and a
+  `--runtime` other than `hipdnn`. `--autotune`, `--fresh-state` and
+  `--benchmark-work-dir` work. With `--autotune`, each problem is searched at
+  most once per work directory: not at all when the tuned state already holds
+  its winner.
+- The timing settings (`--warmup`, `--iters`, the stall gate) and the GPU
+  clock samples stay as configured.
+- A crash in one graph ends the run. Only the last periodic result write
+  survives (at most every 10 s, after a graph ends), with
+  `run.complete = false`. Graphs that finished after that write, or every
+  graph of a run that crashes within its first 10 s, are not in the file.
+- `run.config.fast` records `--fast`. A graph's numbers can depend on
+  the graphs that ran before it in the same run (see
+  [methodology.md](methodology.md#fast-mode)). Do not compare a `--fast`
+  run with a run without it.
 
 ## Oracle
 
@@ -241,9 +871,9 @@ value in the environment without `--autotune`, and when `--autotune` has no
 with a tuned plan of the same engine. Without it, the tool times the OOTB plan
 only.
 
-The tool builds both plans through one timed path:
+The tool builds the OOTB plan through one timed path:
 `create_execution_plan_ext(engine_id, knobs)`, then `check_support()`, then
-`build_plans()`.
+`build_plans()`. The tuned plan uses the same path in a child process.
 
 | Plan | Knobs | Build time in JSON |
 |---|---|---|
@@ -259,11 +889,27 @@ operation graph build and the workspace allocation are not timed.
    setup and, on a cold page cache, the read of the plugin and kernel files.
    Without this build, those costs would go into the OOTB build time only.
    The untimed plan is never executed, so no provider tuning runs.
-2. The tool builds the tuned plan right after the OOTB plan, before either
-   plan executes. Work between the two builds (the OOTB timed loop,
-   validation) makes a later build slower.
-3. The tool times and validates the OOTB plan, then times and validates the
-   tuned plan.
+2. The tool times and validates the OOTB plan in the `dnn-benchmark`
+   process, on the OOTB state of the command.
+3. Then a child process primes the engine, builds the tuned plan, times it
+   with the same timing settings and saves its outputs. Each row gets its
+   own child: two MIOpen tuning searches in one process can deadlock. The
+   child runs on the tuned state of the work directory (see
+   [Work directory](#work-directory---benchmark-work-dir)), so the tuned
+   search never reaches an OOTB plan. The tool validates the tuned outputs
+   against the same reference. For a Philox forward graph, it validates them
+   against a reference built from the child's own `rng_dump` (see
+   [SDPA dropout](#sdpa-dropout)). A failed child sets `oracle_error` and keeps
+   the row. With `--cache-mode cold`, the benchmark process frees its
+   per-architecture flush buffer before each child starts.
+4. `--oracle-timeout` (default 1800 s) bounds each child. A hung search thus
+   costs the tuned result of one row. After Ctrl-C, the partial result file
+   keeps every graph that finished, with its tuned results; the graph that
+   was running is not in it.
+5. When a tuned run fails the stall gate, in the hipDNN or the PyTorch
+   child, the tool measures every row of that graph again without the stall
+   gate, the tuned runs included. Both children then time without the stall
+   gate, as the OOTB rows do.
 
 A tuned build prepares every candidate that the provider can sample, so it is
 usually slower than the OOTB build. Providers that support the knob (today the
@@ -280,7 +926,7 @@ no speedup applies:
 | Label | Meaning |
 |---|---|
 | `no-search` | The engine exposes no `global.benchmarking` knob, or the PyTorch graph has no conv or matmul node, so the tuned run re-measured the OOTB plan. |
-| `mixed-timing` | The two plans were timed in different modes (`timing.mode`), so their medians do not compare. This happens when a stall-gate fallback times the OOTB plan in `events` mode and the tuned PyTorch child times in `staged` mode. |
+| `mixed-timing` | The two plans were timed in different modes (`timing.mode`), so their medians do not compare. Both tuned children use the stall-gate state of the run, so a stall-gate fallback does not cause this label. |
 | `invalid` | The OOTB or the tuned plan failed validation. |
 | `failed` | The tuned run did not produce a result (`oracle_error`). |
 | `n/a` | No comparison is available. |
@@ -292,27 +938,19 @@ failed `correctness` on either side, rows with `tuning_available: false` and
 `reference` rows from averages. See
 [results-schema.md](results-schema.md#oracle).
 
-The tuned pass sets `HIPDNN_DISABLE_CACHE=1`, so hipDNN writes no winner to
-disk. hipDNN still keeps the winner in memory until the process exits, and
-any later build of the same graph and engine uses it, with or without the
-knob. Therefore an engine that ran a tuned search on a graph cannot give a
-second OOTB measurement of that graph in the same run. The tool reports such
-a row as an `error`. This occurs when a stall-gate fallback remeasures the
-graph, or when the same graph is listed twice. Graphs that differ only in
-names or tensor UIDs are not detected. MIOpen FindDb and performance database
-entries can also supply tuned selections, and the hipDNN tuned search writes
-to `MIOPEN_USER_DB_PATH`. For a cold OOTB baseline, set
-`HIPDNN_DISABLE_EXACT_ENGINE_CACHE=1` and `HIPDNN_DISABLE_CACHE=1`. The tool
-shows a warning when `HIPDNN_DISABLE_EXACT_ENGINE_CACHE` is not set, and,
-once that is set, when `HIPDNN_DISABLE_CACHE` is not set. It also shows a
+The tuned runs use the kept tuned state, and the OOTB plans use the OOTB
+state of the command. hipDNN keeps a tuned winner in memory only in the
+child, so a stall-gate fallback or a graph listed twice measures the OOTB
+plan again without the tuned kernel. Tuned runs of later commands reuse the
+rankings and find results of earlier ones; use a new `--benchmark-work-dir`
+for a tuned search from nothing. The tool shows a
 warning when `HIPDNN_FORCE_BENCHMARKING` is set in the environment: the
 providers apply that variable before the knob, so it reaches both plans.
 `--autotune` sets that variable, so the tool rejects `--oracle --autotune`.
 `environment.selection_env` records the relevant variables.
 
 ```bash
-HIPDNN_DISABLE_EXACT_ENGINE_CACHE=1 HIPDNN_DISABLE_CACHE=1 dnn-benchmark \
-  -g graphs/sample_conv_fwd.json --oracle -v -o oracle.json
+dnn-benchmark -g graphs/sample_conv_fwd.json --oracle -v -o oracle.json
 ```
 
 ## Config files
@@ -332,7 +970,8 @@ differences:
 | Config key | CLI option |
 |---|---|
 | `version` | none. Must be `1` when present. |
-| `graphs` (list of paths) | `--graph` |
+| `graphs` (list of paths) | `--graph`. A `s3://` entry stays as written. |
+| `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
 | `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
 
 `sample_configs/config.toml.example` lists every key. An unknown key, a wrong
@@ -382,32 +1021,35 @@ Table columns:
 Example (MI210, `-g graphs/sample_conv_fwd.json graphs/sample_layernorm.json`):
 
 ```text
-sample_conv_fwd (sample_conv_fwd_16x16x16x16_k16_3x3)  [e50543fd1d83]
+sample_conv_fwd (sample_conv_fwd_16x16x16x16_k16_3x3)  [c6ab89a41cb4]
   engine                       verdict    kernel_med  iqr%    submit  tflops  gbps  vs_best
   MIOPEN_ENGINE                unchecked   25.44 µs    1.9  11.55 µs    0.74  21.0    1.00x
   MIOPEN_ENGINE_DETERMINISTIC  unchecked   25.60 µs    1.3  11.47 µs    0.74  20.8    0.99x
   kernel_med = median device time per launch (staged stall-gate; cache warm); submit = host enqueue time; vs_best = best
   median / row median; * = noisy
 
-sample_layernorm (sample_layernorm_2x3x4)  [ad562fbb5a14]
+sample_layernorm (sample_layernorm_2x3x4)  [a48a45922921]
   no engines applicable: Failed to get ranked engine ids: No engine configurations available for the graph.
 
 Summary: 2 graph(s), 2 row(s): 0 passed, 2 unchecked, 0 failed, 0 skipped, 0 error(s); 1 graph(s) without engines
 ```
 
 The graph title is the file stem, then the `name` of the graph JSON in
-parentheses when it is different. The value in brackets is the `graph_id`.
+parentheses when it is different. When the file stem is the `graph_id`, the
+title is only the `name`. The value in brackets is the first 12 characters
+of the `graph_id`.
 A graph with no applicable engine shows the reason from hipDNN.
 `unchecked` means that the row ran without validation. It is not a pass.
 
 `-v` adds a block for each row with the plugin path, costs (build, first
 call, row total), timing mode, a statistics table for kernel and submit time,
-clocks before and after the loop, FLOPs, I/O and VRAM, correctness, oracle and
-profiling results, and all warnings.
+clocks before and after the loop, FLOPs, I/O and VRAM, correctness, the
+PyTorch SDPA backend and GPU kernels (`dispatch` lines, with
+`--pytorch-dispatch`), oracle and profiling results, and all warnings.
 
 ### Result files
 
-`-o results.json` writes the full result (schema version 2). `-o results.csv`
+`-o results.json` writes the full result (schema version 3). `-o results.csv`
 writes one line per row with the main columns. See
 [results-schema.md](results-schema.md).
 
@@ -423,8 +1065,8 @@ with code 143 without it. The file then holds the last periodic write.
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. A run where every row is skipped also exits 0. |
-| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, a tarball that cannot be read, or a runtime that is not available at startup (hipDNN, PyTorch or the reference provider). |
-| 2 | Usage error: a bad flag, a bad config file, an option that the runtime does not support, an unknown `--engine`, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. |
+| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, a tarball that cannot be read, a graph store that cannot be listed or read, or a runtime that is not available at startup (hipDNN, PyTorch, rocKE or the reference provider). |
+| 2 | Usage error: a bad flag (a `--tag` without `KEY=VALUE`, a store URL without a bucket), a bad config file, an option that the runtime does not support, an unknown `--engine`, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. |
 | 3 | At least one engine row failed validation. |
 | 130 | Interrupted by SIGINT (Ctrl-C). |
 | 143 | Interrupted by SIGTERM. On Linux the run ends within 30 seconds, also when it is blocked in GPU code. |
@@ -432,6 +1074,22 @@ with code 143 without it. The file then holds the last periodic write.
 When more than one condition applies, 3 wins over 1, and 1 wins over 0.
 Only `engine` rows count: the `reference` row that `--validate pytorch` adds
 never changes the exit code.
+
+The tool checks flag values and their combinations before it looks for graph
+files. A bad option combination thus exits 2 also when no graph file exists.
+The output path, `--profiling-output-dir` and the profiler tools are checked
+after the graph files are found, so a missing graph file exits 1 first.
+
+These flags were renamed or removed. The usage error names the
+replacement:
+
+| Old flag | Use |
+|---|---|
+| `--backend`, `-b` | `--runtime`, `-r` |
+| `--emit-trace` | `--trace` |
+| `--metrics-tier` | `--metrics` or `--no-metrics` |
+| `--cache-dir`, `--hipdnn-cache-dir` | `--benchmark-work-dir` |
+| `--oracle-mode` | `--oracle`. The `plan` and `exhaustive` modes are removed. |
 
 ## compare
 
@@ -443,48 +1101,69 @@ reads JSON only, not CSV.
 | `--by {best,ref,engine}` | best | `best`: the fastest usable engine row of each graph. `ref`: the reference rows. `engine`: the same engine in both files. |
 | `--metric {kernel,host}` | kernel | Compare kernel medians or submit medians. |
 | `--threshold PCT` | 5 | Regression threshold in percent. |
-| `--allow-mismatch` | off | Compare also when `run.config.cache_mode` or `run.config.timing_block` is different. |
+| `--allow-mismatch` | off | Compare also when `run.config` (`cache_mode`, `timing_block`, `input_recipe`), row timing/launch mode, or validation state differs. |
+| `--strict-coverage` | off | Exit 1 if validation failures, incompatible modes, unknown spread, or missing graphs/rows reduce comparison coverage. |
 | `--csv` | off | Write CSV to stdout. Not with `--json`. |
 | `--json` | off | Write JSON to stdout. Not with `--csv`. |
 
 Rules:
 
 - `speedup = A_median / B_median`. A value more than 1 means B is faster.
-- Graphs join on `graph_id` only. A graph that did not load has no
-  `graph_id`, so it shows as `graph only in A` or `graph only in B`.
+- Graphs join on `graph_id` when both files have the same `schema_version`.
+  A graph that did not load has no `graph_id`, so it shows as
+  `graph only in A` or `graph only in B`.
+- A schema 2 file and a schema 3 file have different `graph_id` values for
+  the same graph. Compare then joins graphs on `graph_name` and prints the
+  warning `schema 2 and 3 ids differ; joined by graph name` on stderr. A
+  renamed graph shows as `graph only in A` and `graph only in B`.
+- In a schema 2 and schema 3 comparison, a `graph_name` that occurs more
+  than once in either file can name different graphs. Compare does not pair
+  these graphs. It lists each name in the `ambiguous` key of the `--json`
+  output, with the count in each file (`count_a`, `count_b`). The table
+  shows `ambiguous graph name: NAME (A: n, B: m)`. Stderr gets the warning
+  `N graph names appear more than once; mixed-schema results cannot be
+  paired by name, so they are not compared`. These graphs are not in
+  `only_in_a` or `only_in_b` and cannot change the exit code.
 - When a file has more than one graph with the same `graph_id`, the graphs
   pair in order of appearance. A graph with no partner shows as
-  `graph only in A` or `graph only in B`.
+  `graph only in A` or `graph only in B`. In a same-schema comparison,
+  `ambiguous` is always empty.
 - In `--by engine` mode, only engine rows are compared; compare reference
   rows with `--by ref`. Rows join on runtime, engine ID and engine name.
   When a file has more than one row with the same key, the rows pair in
   order of appearance.
-- `best` and `ref` select only rows with the verdict `passed`, `unchecked`
-  or `reference`. In `engine` mode, a `failed` row gets a speedup with the
-  label `A failed`, `B failed` or `A+B failed`, but it is not in the
-  geometric mean. Rows with `error` or `skipped` get no speedup.
-- A row with a `null` median (the writer stores NaN and infinity as `null`)
-  gets no speedup and is not in the geometric mean. In `engine` mode the
-  pair label is `A no time` or `B no time`. `best` and `ref` skip the row;
-  when no row is left, the label is `no A row` or `no B row`.
+- When validation ran on a graph (any engine row has verdict `passed` or
+  `failed`), `best` selects only `passed` rows and excludes `unchecked` rows.
+  When no passing row exists but a `failed` row exists, `best` reports
+  `A failed` / `B failed` rather than `no A/B row`. A nonpositive median never
+  preempts a positive-median sibling.
+- Pairs whose kernel `timing.mode` (`staged` vs `events` vs `block`) or
+  `timing.launch_mode` (`raw` vs `graph_replay`) differ are excluded from the
+  geometric mean with label `mixed timing (...)` / `mixed launch (...)` unless
+  `--allow-mismatch` is given.
+- Pairs where one side is `passed` and the other is `unchecked` are excluded
+  from the geometric mean with label `mixed validation (...)` unless
+  `--allow-mismatch` is given.
+- A row with a `null` or nonpositive median, or missing quartile spread
+  (`p25_ms`/`p75_ms`), does not enter the geometric mean (`A/B no time` or
+  `unknown spread`).
 - A pair is `within noise` when the relative change is not more than
-  `max(threshold / 100, 2 * sqrt(r_A^2 + r_B^2))`, where `threshold` is the
-  `--threshold` percent and `r` is `(p75_ms - p25_ms) / median_ms` of the compared
-  metric in each file (`a_rel_iqr`, `b_rel_iqr` in the
-  `--json` and `--csv` output). A slower B beyond that limit is a
-  `REGRESSION`. A faster B is `faster`.
+  `max(threshold / 100, 2 * sqrt(r_A^2 + r_B^2))` (within floating-point
+  tolerance), where `threshold` is the `--threshold` percent and `r` is
+  `(p75_ms - p25_ms) / median_ms` of the compared metric in each file
+  (`a_rel_iqr`, `b_rel_iqr` in the `--json` and `--csv` output). A slower B
+  beyond that limit is a `REGRESSION`. A faster B is `faster`.
 - A different `run.config` value gives a warning on stderr. A different
-  `cache_mode` or `timing_block` stops the comparison, unless you give
-  `--allow-mismatch`. The error names the keys that differ.
-- When no pair gets a speedup (for example, the files share no graph), the
-  tool writes `warning: no timings were compared` on stderr. The exit code
-  stays 0.
+  `cache_mode`, `timing_block`, or `input_recipe` stops the comparison, unless
+  you give `--allow-mismatch`. The error names the keys that differ.
+- When no pair enters the geometric mean, the tool writes
+  `warning: no timings were compared` on stderr.
 
-Exit codes: 0 no regression, 1 one or more regressions, 2 usage error, a
-file that cannot be read, has a different schema version or has malformed
-rows (missing keys, wrong types), or a different `cache_mode` or
-`timing_block` without `--allow-mismatch`.
-
+Exit codes: 0 no regression (and full coverage if `--strict-coverage` is off),
+1 one or more regressions (or lost coverage with `--strict-coverage`), 2 usage
+error, a file that cannot be read, has a different schema version or has
+malformed rows (missing keys, wrong types), or a gated `run.config` mismatch
+without `--allow-mismatch`.
 ```bash
 dnn-benchmark -g 'graphs/*.json' -o base.json
 dnn-benchmark -g 'graphs/*.json' -o new.json
@@ -494,13 +1173,15 @@ dnn-benchmark compare base.json new.json
 To compare a ROCm host with a CUDA host, run `--runtime pytorch -o` on each
 host, then compare the two files on one host.
 
+To compare rocKE with hipDNN, see [rocKE runtime](#rocke-runtime).
+
 ## Profiling
 
 Each requested pass runs this child process under its profiler:
 
 ```text
 python -m dnn_benchmarking --internal-profiling-run --graph G --engine E \
-    --warmup W --iters 5 --seed S [--plugin-path P]
+    --warmup W --iters 5 --seed S [--plugin-path P] [--input-recipe R] [--cache-mode rotate --rotate-buffers N]
 ```
 
 The child does not recurse and does not print on success.

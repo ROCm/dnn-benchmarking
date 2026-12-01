@@ -18,8 +18,8 @@ from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.execution.buffer_manager import (
     BufferManager,
     _decode,
-    _decode_storage_bytes,
-    _encode_to_storage_bytes,
+    _decode_storage,
+    _encode_to_storage,
     _f32_to_bf16,
     generate_input_data,
 )
@@ -155,7 +155,7 @@ class TestStridedStorage:
             dtype=np.float32,
         )
 
-        raw = _encode_to_storage_bytes(data, tensor)
+        raw = _encode_to_storage(data, tensor).tobytes()
 
         storage = np.frombuffer(raw, dtype=np.uint16)
         words = _f32_to_bf16(data)
@@ -164,7 +164,7 @@ class TestStridedStorage:
         assert storage[3] == 0
         np.testing.assert_array_equal(storage[4:7], words[1])
         np.testing.assert_array_equal(
-            _decode_storage_bytes(raw, tensor), _decode(words, BF16)
+            _decode_storage(raw, tensor), _decode(words, BF16)
         )
 
     def test_bfloat16_get_output_data_decodes_device_bytes(self) -> None:
@@ -198,9 +198,7 @@ class TestLoadInputData:
 
         for t in tensors:
             raw = buffers[t.uid].copy_from_host.call_args[0][0]
-            np.testing.assert_array_equal(
-                _decode_storage_bytes(raw, t), input_data[t.uid]
-            )
+            np.testing.assert_array_equal(_decode_storage(raw, t), input_data[t.uid])
 
     def test_pass_by_value_scalar_has_no_device_buffer(self) -> None:
         scalar = _tensor(23, "double", dims=(1,), strides=(1,), value=1e-5)
@@ -225,6 +223,30 @@ class TestLoadInputData:
             buffer_manager.load_input_data({})
 
 
+class TestBlockedConversion:
+    """Conversions run in blocks; block boundaries must not change any value."""
+
+    @pytest.mark.parametrize("data_type", ["bfloat16", "fp8_e4m3", "half", "float"])
+    def test_small_blocks_match_one_block(self, monkeypatch, data_type) -> None:
+        from dnn_benchmarking.common import blocks
+
+        # Padded strides: rows of 5 in 6 slots, so blocks cross the gaps.
+        tensor = _tensor(1, data_type, dims=(3, 4, 5), strides=(24, 6, 1))
+
+        def run():
+            data = generate_input_data([tensor], seed=7)[tensor.uid]
+            storage = _encode_to_storage(data, tensor)
+            return data, storage, _decode_storage(storage.tobytes(), tensor)
+
+        whole = run()
+        monkeypatch.setattr(blocks, "BLOCK_ELEMENTS", 12)  # two rows per block
+        blocked = run()
+
+        for expected, actual in zip(whole, blocked):
+            np.testing.assert_array_equal(actual, expected)
+        np.testing.assert_array_equal(blocked[2], blocked[0])
+
+
 class TestGenerateInputData:
     def test_same_seed_same_data_and_different_seed_differs(self) -> None:
         tensor = _tensor(21, "bfloat16", dims=(8, 8))
@@ -239,16 +261,21 @@ class TestGenerateInputData:
     @pytest.mark.parametrize(
         "data_type", ["float", "half", "bfloat16", "double", "fp8_e4m3", "fp8_e5m2"]
     )
-    def test_float_inputs_are_unit_interval_in_logical_dtype(self, data_type) -> None:
+    def test_float_inputs_centered_default_and_legacy_unit_interval(
+        self, data_type
+    ) -> None:
         tensor = _tensor(1, data_type, dims=(64, 64))
 
-        data = generate_input_data([tensor], seed=0)[tensor.uid]
+        centered = generate_input_data([tensor], seed=0)[tensor.uid]
+        assert centered.dtype == tensor.dtype.numpy
+        assert centered.shape == (64, 64)
+        assert centered.min() < 0.0 and centered.max() > 0.0
+        assert np.all(np.isfinite(centered))
 
-        assert data.dtype == tensor.dtype.numpy
-        assert data.shape == (64, 64)
-        # Non-negative (batch-norm variances stay valid), rounded values <= 1.
-        assert data.min() >= 0.0 and data.max() <= 1.0
-        assert len(np.unique(data)) > 1
+        legacy = generate_input_data([tensor], seed=0, recipe="legacy")[tensor.uid]
+        assert legacy.dtype == tensor.dtype.numpy
+        assert legacy.min() >= 0.0 and legacy.max() <= 1.0
+        assert len(np.unique(legacy)) > 1
 
     @pytest.mark.parametrize(
         "data_type", ["int8", "uint8", "int32", "int64", "boolean"]
@@ -283,6 +310,66 @@ class TestPyTorchHostNumpy:
         np.testing.assert_array_equal(
             output, np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=np.float32)
         )
+
+    def test_bfloat16_tensor_of_several_blocks_is_copied_whole(
+        self, monkeypatch
+    ) -> None:
+        torch = pytest.importorskip("torch")
+        from dnn_benchmarking.common import blocks
+        from dnn_benchmarking.execution.pytorch_buffer_manager import host_numpy
+
+        monkeypatch.setattr(blocks, "BLOCK_ELEMENTS", 8)  # two rows per block
+        values = np.arange(1.0, 41.0, dtype=np.float32).reshape(10, 4)
+
+        output = host_numpy(torch.from_numpy(values).to(torch.bfloat16))
+
+        assert output.dtype == np.float32
+        np.testing.assert_array_equal(output, values)
+
+
+class TestPyTorchLoadInputData:
+    """PyTorchCudaBufferManager on a CPU device: inputs reach the tensors."""
+
+    @staticmethod
+    def _load(monkeypatch, tensors, input_data):
+        pytest.importorskip("torch")
+        from dnn_benchmarking.common import blocks
+        from dnn_benchmarking.execution.pytorch_buffer_manager import (
+            PyTorchCudaBufferManager,
+        )
+
+        monkeypatch.setattr(blocks, "BLOCK_ELEMENTS", 8)  # two rows per block
+        manager = PyTorchCudaBufferManager(tensors, device="cpu")
+        manager.allocate_all()
+        for tensor in manager.get_tensors().values():
+            tensor.fill_(-1)
+        manager.load_input_data(input_data)
+        return manager.get_tensors()
+
+    @pytest.mark.parametrize("data_type", ["float", "bfloat16"])
+    def test_every_block_of_a_multi_block_input_is_uploaded(
+        self, monkeypatch, data_type
+    ) -> None:
+        tensor = _tensor(1, data_type, dims=(10, 4))
+        values = np.arange(1.0, 41.0, dtype=np.float32).reshape(10, 4)
+
+        loaded = self._load(monkeypatch, [tensor], {1: values})
+
+        np.testing.assert_array_equal(loaded[1].float().numpy(), values)
+
+    def test_input_of_another_shape_is_broadcast_into_the_tensor(
+        self, monkeypatch
+    ) -> None:
+        row = _tensor(1, dims=(10, 4))
+        scalar = _tensor(2, dims=(1,), strides=(1,), value=2.0)
+        values = np.arange(1.0, 5.0, dtype=np.float32)
+
+        loaded = self._load(
+            monkeypatch, [row, scalar], {1: values, 2: np.asarray(5.0, np.float32)}
+        )
+
+        np.testing.assert_array_equal(loaded[1].numpy(), np.tile(values, (10, 1)))
+        assert loaded[2].tolist() == [5.0]
 
 
 class TestPagedInputGeneration:
@@ -333,10 +420,49 @@ class TestPagedInputGeneration:
         assert data.max() < self.NUM_PAGES, "page id addresses beyond the cache"
 
     def test_lengths_are_positive_and_fit_the_page_allocation(self) -> None:
+        graph = self._graph()
+        graph["tensors"].append(
+            {"uid": 5, "name": "PAGE_TABLE_K", "dims": [self.NUM_SEQS, 4]}
+        )
+        table = self._int_tensor(5, [self.NUM_SEQS, 4])
         lengths = self._int_tensor(8, [self.NUM_SEQS])
-        data = generate_input_data([lengths], seed=0, graph_json=self._graph())[8]
+        data = generate_input_data([table, lengths], seed=0, graph_json=graph)[8]
         assert data.min() > 0, "a zero length is an empty sequence"
-        assert data.max() <= self.BLOCKS_PER_SEQ * self.PAGE_SIZE
+        assert data.max() <= 4 * self.PAGE_SIZE, "length exceeds the page table"
+
+    def test_page_tables_under_attributes_are_found_like_the_resolver_does(
+        self,
+    ) -> None:
+        """The table and length lookups share the resolver's operand lookup,
+        so a page table key in another node section still gets page ids."""
+        graph = self._graph()
+        node = graph["nodes"][0]
+        for key in ("page_table_k_tensor_uid", "page_table_v_tensor_uid"):
+            node["attributes"][key] = node["inputs"].pop(key)
+        graph["tensors"].append(
+            {"uid": 5, "name": "PAGE_TABLE_K", "dims": [self.NUM_SEQS, 4]}
+        )
+        table = self._int_tensor(5, [self.NUM_SEQS, 4])
+        lengths = self._int_tensor(8, [self.NUM_SEQS])
+        data = generate_input_data([table, lengths], seed=0, graph_json=graph)
+        assert data[5].max() > 0, "every sequence would read page 0"
+        assert data[5].max() < self.NUM_PAGES
+        assert data[8].max() <= 4 * self.PAGE_SIZE, "length exceeds the page table"
+
+    def test_a_v_page_table_alone_marks_the_node_paged(self) -> None:
+        """Paged detection matches the resolver: either page table makes the
+        node paged, so lengths fit that table's allocation."""
+        graph = self._graph()
+        node = graph["nodes"][0]
+        node["inputs"]["page_table_k_tensor_uid"] = None
+        graph["tensors"].append(
+            {"uid": 6, "name": "PAGE_TABLE_V", "dims": [self.NUM_SEQS, 4]}
+        )
+        table = self._int_tensor(6, [self.NUM_SEQS, 4])
+        lengths = self._int_tensor(8, [self.NUM_SEQS])
+        data = generate_input_data([table, lengths], seed=0, graph_json=graph)
+        assert data[6].max() > 0, "every sequence would read page 0"
+        assert 0 < data[8].min() and data[8].max() <= 4 * self.PAGE_SIZE
 
     def test_dense_graph_inputs_are_untouched(self) -> None:
         """A graph with no page table generates exactly what it would without

@@ -26,6 +26,7 @@ Per-op formulas (FMA = 2 FLOPs throughout):
   ``2 * B * H_q * unmasked_pairs * (3 * D_qk + 2 * D_vo)`` (2.5x fwd for
   equal head dims, FlashAttention's convention) — see :mod:`.sdpa`.
   Exact causal / sliding-window pair counts using hipDNN's mask semantics.
+  A variable-length or paged node sums the pair count over the batches.
 * GEMM: ``2 * batch * M * N * K`` — see :mod:`.matmul`. Standard
   textbook formula (e.g. NVIDIA's perf model docs). MoE grouped matmul
   fwd: ``2 * routed_rows * K * N``; bwd (weight gradient only):
@@ -61,11 +62,17 @@ rather than a partial count, and a one-shot warning names the unknown type
 via :mod:`.._diagnostic.warn_once`.
 """
 
+from functools import partial
+import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ...graph.tensor_info import TensorInfo
+from ...graph.varlen import read_input_ints
 from .._diagnostic import warn_once
 from ._common import tensor_lookup
+
+#: Version of the analytical graph-rate formulas emitted into result files.
+ANALYTICAL_FORMULA_VERSION = 2
 from .conv import conv_dgrad_flops, conv_fwd_flops, conv_wgrad_flops
 from .elementwise import (
     block_scale_dequantize_flops,
@@ -127,11 +134,21 @@ _FLOP_HANDLERS = {
 }
 
 
-def compute_flops(graph_json: Dict[str, Any]) -> Optional[int]:
+# Handlers that also take ``read_ints``, the reader of the live lengths of a
+# variable-length node; compute_flops binds it when it has input data.
+_LENGTH_READERS = ("SdpaAttributes", "SdpaBackwardAttributes")
+
+
+def compute_flops(
+    graph_json: Dict[str, Any], input_data: Optional[Dict[int, Any]] = None
+) -> Optional[int]:
     """Sum analytical FLOPs across a graph's nodes.
 
     Args:
         graph_json: Parsed hipDNN graph dictionary.
+        input_data: Generated input arrays by UID. A variable-length SDPA node
+            reads its live lengths from them. Without it, every node counts
+            from the tensor dims.
 
     Returns:
         Total FLOPs, or ``None`` ("unknown") when the graph has no nodes
@@ -143,10 +160,18 @@ def compute_flops(graph_json: Dict[str, Any]) -> Optional[int]:
         return None
 
     tensors_by_uid = tensor_lookup(graph_json)
+    handlers = _FLOP_HANDLERS
+    if input_data is not None:
+        read_ints = partial(read_input_ints, input_data)
+        handlers = {
+            **handlers,
+            **{t: partial(handlers[t], read_ints=read_ints) for t in _LENGTH_READERS},
+        }
+
     total = 0
     for node in nodes:
         node_type = node.get("type", "")
-        handler = _FLOP_HANDLERS.get(node_type)
+        handler = handlers.get(node_type)
         if handler is None:
             warn_once(
                 "analytical",
@@ -161,18 +186,22 @@ def compute_flops(graph_json: Dict[str, Any]) -> Optional[int]:
 
 
 def compute_io_bytes(tensor_infos: Iterable[TensorInfo]) -> int:
-    """Sum bytes of all non-virtual tensors (inputs + outputs + weights).
+    """Sum graph-footprint bytes of all non-virtual tensors (inputs + outputs + weights).
 
-    Virtual tensors are intermediate buffers that hipDNN may allocate
-    inside a fused kernel and never materialise to global memory, so
-    they are excluded. Uses :attr:`TensorInfo.size_bytes` which already
-    accounts for non-contiguous strides.
+    This is a graph-level footprint metric, not a lower bound on hardware HBM
+    traffic: strided spans may include unreferenced holes, paged KV caches
+    count full pool storage, and non-ragged padded outputs may still be written
+    to memory. Virtual tensors are excluded. A tensor with a variable-length
+    layout counts its valid elements (:attr:`TensorInfo.valid_elements`).
     """
     total = 0
     for ti in tensor_infos:
         if ti.is_virtual:
             continue
-        total += ti.size_bytes
+        if ti.varlen is not None:
+            total += ti.valid_elements * ti.element_size
+        else:
+            total += ti.size_bytes
     return total
 
 
@@ -181,27 +210,28 @@ def derive_throughputs(
     io_bytes: Optional[int],
     kernel_median_ms: Optional[float],
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Derive TFLOPs/s and GB/s from totals + median kernel time.
+    """Derive graph-normalized TFLOP/s and GB/s from totals + median event span.
 
-    The median is the denominator the rocKE benchmark pipeline
-    (Solera -> Strata) uses for its TFLOP/s, so the two sources are
-    comparable for the same shape. It is also robust to a single noisy
-    iteration, unlike the mean.
-
-    Args:
-        flops: Total analytical FLOPs (or ``None``).
-        io_bytes: Total non-virtual tensor bytes (or ``None``).
-        kernel_median_ms: Median GPU kernel time in ms (or ``None``).
+    Units use decimal SI prefixes:
+    ``tflops = flops / (kernel_median_ms / 1000) / 1e12 = flops / (kernel_median_ms * 1e9)``
+    ``gbps   = io_bytes / (kernel_median_ms / 1000) / 1e9 = io_bytes / (kernel_median_ms * 1e6)``
 
     Returns:
-        ``(tflops_per_s, gbytes_per_s)`` — either component is ``None``
-        when its inputs are missing or zero.
+        ``(tflops_per_s, gbytes_per_s)`` — either component is ``None`` when
+        ``kernel_median_ms`` is missing/non-finite/non-positive or its
+        numerator is ``None``; a known-zero numerator yields ``0.0``.
     """
-    if not kernel_median_ms or kernel_median_ms <= 0:
+    if (
+        kernel_median_ms is None
+        or not math.isfinite(kernel_median_ms)
+        or kernel_median_ms <= 0
+    ):
         return None, None
     seconds = kernel_median_ms / 1000.0
-    tflops = (flops / seconds / 1e12) if flops else None
-    gbytes = (io_bytes / seconds / 1e9) if io_bytes else None
+    tflops = (flops / seconds / 1e12) if flops is not None and flops >= 0 else None
+    gbytes = (
+        (io_bytes / seconds / 1e9) if io_bytes is not None and io_bytes >= 0 else None
+    )
     return tflops, gbytes
 
 

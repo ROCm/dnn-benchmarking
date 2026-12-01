@@ -1,11 +1,12 @@
-# Result file schema (version 2)
+# Result file schema (version 3)
 
 `dnn-benchmark -o PATH` writes one result file. The file is JSON, or CSV when
 `PATH` ends in `.csv`. This page describes both formats.
 
 The source of truth is `src/dnn_benchmarking/reporting/suite_results.py`. The
 key tuples in that module (`RUN_CONFIG_KEYS`, `PROFILING_KEYS`,
-`ENVIRONMENT_KEYS`, `END_OF_RUN_KEYS`, `ROW_COLUMNS`) list the keys below.
+`DISPATCH_KEYS`, `ENVIRONMENT_KEYS`, `END_OF_RUN_KEYS`, `ROW_COLUMNS`) list
+the keys below.
 
 ## General rules
 
@@ -23,14 +24,15 @@ key tuples in that module (`RUN_CONFIG_KEYS`, `PROFILING_KEYS`,
 - The writer replaces the file atomically. A reader never sees a
   half-written file. The file mode follows the umask, as for a file that
   `open()` creates.
-- `SuiteResult.load(path)` reads a file. It rejects any `schema_version`
-  other than 2. It prints a warning on stderr when `run.complete` is `false`.
+- `SuiteResult.load(path)` reads a file. It accepts `schema_version` 2 and
+  3, and rejects all other values. It prints a warning on stderr when
+  `run.complete` is `false`.
 
 ## Top level
 
 | Key | Type | Meaning |
 |---|---|---|
-| `schema_version` | int | Always `2`. |
+| `schema_version` | int | Always `3`. See [Version history](#version-history). |
 | `tool` | object | `name` (`"dnn-benchmarking"`) and `version` (package version). |
 | `run` | object | How and when the suite ran. See [run](#run). |
 | `environment` | object | Machine and software snapshot. See [environment](#environment). |
@@ -51,23 +53,32 @@ key tuples in that module (`RUN_CONFIG_KEYS`, `PROFILING_KEYS`,
 
 | Key | Type | Meaning |
 |---|---|---|
-| `runtime` | string | `hipdnn` or `pytorch`. |
+| `runtime` | string | The first selected runtime: `hipdnn`, `pytorch`, `rocke` or `aiter`. |
+| `runtimes` | array of string or null | Every selected runtime in run order, for example `["hipdnn", "rocke"]` for `--runtime hipdnn,rocke`. `null` in files written before this key. |
 | `engine_filter` | array of string or null | `--engine` selections as hex engine IDs (same format as `engine.id`). `null` means all discovered engines. |
-| `plugin_paths` | array of string or null | Plugin directories. `null` for `--runtime pytorch`. |
+| `plugin_paths` | array of string or null | Plugin directories. `null` for `--runtime pytorch`, `--runtime aiter` and `--runtime pytorch,aiter`. With `--runtime rocke`, the directories whose rocKE descriptors give the variant rows. |
 | `warmup_iters` | int | `--warmup`. |
 | `iters` | int | `--iters` (minimum timed iterations). |
 | `min_time_ms` | float | `--min-time-ms`. `0` means exactly `iters` samples. |
-| `cache_mode` | string | `warm` or `cold`. |
+| `cache_mode` | string | `warm`, `cold` (read-only capacity sweep), or `rotate` (rotating I/O buffer sets). |
+| `rotate_buffers` | int | `--rotate-buffers`. `0` = auto-sized when `cache_mode` is `rotate`, else `>= 2`. |
 | `timing_block` | int | `--timing-block`. `1` = one launch per sample; `N > 1` = rocKE block timing. |
 | `seed` | int | Input data seed. |
+| `input_recipe` | string | `--input-recipe` (`centered`, `llm`, `heavy_tail`, `legacy`, or `zeros`). |
+| `input_recipe_version` | int | Version of the input-generation recipe implementation. |
 | `validate` | string or null | Reference runtime (`pytorch`), or `null` when validation is off. |
 | `rtol` | float or null | `--rtol` as given. When both `rtol` and `atol` are `null`, validation uses dtype-aware defaults. When only one is given, it also sets the other, which stays `null` here; each row's `correctness.rtol` and `correctness.atol` hold the values a comparison applied (see [correctness](#correctness) for rows where none ran). |
 | `atol` | float or null | `--atol` as given. `null` follows the same rule as `rtol`. |
+| `reference_precision` | string or null | `--reference-precision` (`float64` or `native`). `null` when validation is off. Each row's `correctness.reference_precision` gives the reference that the row met. |
 | `oracle` | bool | `--oracle`. |
 | `autotune` | bool | `--autotune`. |
-| `hipdnn_cache_dir` | string or null | `--hipdnn-cache-dir`. |
+| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. Without `--fresh-state`, runs use its kept selection state (`ootb/`, or `tuned/` for `--autotune` and for a true `HIPDNN_FORCE_BENCHMARKING` in the environment), so they can be warm. `--oracle` tuned runs use `tuned/`, or a fresh temporary state when `--fresh-state` is set. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
+| `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
+| `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
+| `pytorch_dispatch` | bool or null | `--pytorch-dispatch`: PyTorch plans record [dispatch](#dispatch). `null` unless PyTorch is selected. Files written before this key do not have it; read it as `null`. |
+| `aiter_rows` | string or null | `all` for `--runtime aiter`, `auto` for `--runtime aiter:auto`. `null` unless AITER is selected. |
 | `metrics` | bool | `--metrics`: the always-on probes ran. |
 | `profiling` | object | Requested profiling passes: `pmc` (set name or null), `trace` (bool), `perf` (bool), `roofline` (bool). |
 
@@ -96,10 +107,14 @@ The CLI collects these values one time, at suite start.
 | `cuda_version` | string | The `cuda` value of `torch/version.py` for a CUDA PyTorch. `null` for a ROCm PyTorch. |
 | `cudnn_version` | string | cuDNN version. Set only for a CUDA PyTorch that the process has already imported. |
 | `hipdnn_version` | string | `hipdnn_frontend.__version__`. |
+| `rocm_build_version` | string | The ROCm wheel version that `setup_env.py` installed in `--torch-mode rocm`, for example `10.3.0a20261123`. The tool reads it from `dnn-bench-rocm-build.json` in the venv of the running Python (`sys.prefix`). `null` when the venv has no such record: ROCm came from somewhere else, or setup did not install ROCm PyTorch. See [setup.md](setup.md#rocm-nightly-selection). |
+| `rocm_build_date` | string | `YYYYMMDD` build date of that ROCm build, from `rocm-pin.json` or its Quartz `status.json`. `null` without a record, or when Quartz has no `status.json` for the version. |
+| `therock_commit` | string | The full TheRock commit of that ROCm build, from `rocm-pin.json` or its Quartz `status.json`. `null` in the same cases as `rocm_build_date`. |
+| `rocm_build_untested` | array of strings | The Quartz test suites (`rocm`, `pytorch`) that report no result for the GPU architecture of that ROCm build. `[]` when both suites tested it. `null` when setup read no Quartz `status.json` (for example `rocm-pin.json` or an unknown `--rocm-version`). See [setup.md](setup.md#rocm-nightly-selection). |
 | `python_version` | string | Python version. |
 | `torch_version` | string | `__version__` of `torch/version.py`. |
-| `amdsmi_available` | bool | `true` when amdsmi loads. Without amdsmi, `gpu_hbm_gb`, `gpu_pcie_link`, `amdgpu_driver_version`, `gpu_power_cap_w`, `gpu_max_sclk_mhz`, `gpu_compute_partition` and all clock values are `null`. |
-| `selection_env` | object or null | Kernel-selection environment variables at start: `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `HIPDNN_CACHE_DIR`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_FORCE_BENCHMARKING`, `MIOPEN_USER_DB_PATH`, `MIOPEN_CUSTOM_CACHE_DIR`. `null` unless `--oracle` or `--autotune` is set. |
+| `amdsmi_available` | bool | `true` when amdsmi loads, initializes and exposes at least one processor handle. Without amdsmi or a mapped handle, `gpu_hbm_gb`, `gpu_pcie_link`, `amdgpu_driver_version`, `gpu_power_cap_w`, `gpu_max_sclk_mhz`, `gpu_compute_partition` and all clock values are `null`. |
+| `selection_env` | object or null | Effective kernel-selection environment variables (`HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`), each string or `null`. `null` unless `--oracle` or `--autotune`. |
 
 ## summary
 
@@ -127,26 +142,54 @@ The writer recalculates the summary from `graphs`. The row counts include
 | `graph_path` | string | Path of the graph file. |
 | `status` | string | `ok`, `no_engines` (no engine applies to the graph) or `error` (graph-level failure). |
 | `error` | string or null | Graph-level failure, as `ExceptionType: message`. A failure before any row runs has the prefix `Engine discovery failed: ` or `Input data generation failed: `. |
-| `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, or the unsupported tensor data type. The console shows `no engines applicable: <message>`. |
-| `results` | array | One [row](#row) per engine or reference. Empty when `status` is `error`. When `status` is `no_engines` it has no engine rows, but it holds the `reference` row when `--validate pytorch` ran and PyTorch supports the graph. |
+| `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, the unsupported tensor data type, or why the tool cannot serve the layout of a variable-length or ragged SDPA graph (the message names the tensor). The console shows `no engines applicable: <message>`. |
+| `input_fingerprint` | string or null | First 12 hex characters of the SHA-256 over the input recipe, version, seed, and generated input tensors (hashes full tensors up to 64 KiB and samples head, strided, and tail slices for larger tensors). `null` when no inputs were generated. |
+| `results` | array | One [row](#row) per engine or reference. Empty when `status` is `error`. When `status` is `no_engines` it has no engine rows, but it holds the `reference` row when `--validate pytorch` ran and PyTorch supports the graph. An SDPA forward graph with Philox dropout has no `reference` row, so with `no_engines` its `results` is empty (see [SDPA dropout](usage.md#sdpa-dropout)). |
 
 ### graph_id
 
-`graph_id` is the first 12 hex characters of the SHA-256 of the canonical
-graph JSON:
+`graph_id` is the geometry hash of the graph: the SHA-256 of the canonical
+graph JSON without the top-level `name` and `metadata` keys, as 64 lowercase
+hex characters:
 
 ```python
-json.dumps(graph, sort_keys=True, separators=(",", ":"))
+geometry = {k: v for k, v in graph.items() if k not in ("name", "metadata")}
+canonical = json.dumps(
+    geometry,
+    sort_keys=True,
+    separators=(",", ":"),
+    ensure_ascii=True,
+    allow_nan=False,
+)
+graph_id = hashlib.sha256(canonical.encode()).hexdigest()
 ```
 
-The graph content decides the ID. The file name and the file path do not. Use
-`graph_id` to join the same graph across result files.
+The graph geometry decides the ID. The file name, the file path, the graph
+`name` and the tags in `metadata` do not. Only the top-level `name` and
+`metadata` are removed; a node `name` is part of the geometry. Use
+`graph_id` to join the same graph across result files. A graph that holds
+NaN or infinity has no `graph_id`, and its `status` is `error`.
+
+### Version history
+
+|Version|Change|
+|---|---|
+|3|`graph_id` is the 64-character geometry hash. A rename or a `metadata` change keeps it. Also adds `run.config` (`rotate_buffers`, `input_recipe`, `input_recipe_version`), `graph.input_fingerprint`, `metrics.flops_formula_version`, `timing` (`launch_mode`, `requested_warmup_iters`, `flush_method`, `flush_bytes`, `rotated_buffers`, `timed_work_notes`), and in-run `metrics.clocks_after` telemetry (`in_run_samples`, `throttle_any`, `power_max_w`, `sclk_min_mhz`, `sclk_max_mhz`).|
+|2|`graph_id` is the first 12 hex characters of the SHA-256 of the whole canonical graph JSON, `name` and `metadata` included.|
+
+All other keys are the same in versions 2 and 3. One exception: files
+written before `run.config.pytorch_dispatch` and the plan key `dispatch` were
+added do not have them. Read them as `null`. `dnn-benchmark compare` joins a
+version 2 file and a version 3 file on `graph_name`. It treats a missing
+`input_recipe` in older files as `"legacy"`. It does not pair a `graph_name`
+that occurs more than once in either file, and reports that name as ambiguous.
+See [usage.md](usage.md#compare).
 
 ## row
 
 | Key | Type | Meaning |
 |---|---|---|
-| `runtime` | string | Runtime that produced the row: `hipdnn` or `pytorch`. |
+| `runtime` | string | Runtime that produced the row: `hipdnn`, `pytorch`, `rocke` or `aiter`. A `rocke` row has `engine.id` and `engine.name` `rocke:<hipDNN variant>` or `rocke:auto:<kernel>`, and `engine.version` the `rocke` package version. An `aiter` row has `engine.id` and `engine.name` `aiter:<backend>` (`aiter:auto`, `aiter:ck`, ...), and `engine.version` the `amd-aiter` package version. |
 | `role` | string | `engine` for a benchmarked engine. `reference` for the timed reference row that `--validate pytorch` adds. |
 | `engine` | object | See [engine](#engine). |
 | `status` | string | `success`, `error` or `skipped`. |
@@ -165,7 +208,7 @@ The graph content decides the ID. The file name and the file path do not. Use
 
 | Key | Type | Meaning |
 |---|---|---|
-| `id` | string or null | Engine ID as `0x` plus 16 upper-case hex digits. `null` for PyTorch rows. |
+| `id` | string or null | hipDNN rows: engine ID as `0x` plus 16 upper-case hex digits. rocKE and AITER rows: the row name, which is stable across runs. `null` for PyTorch rows. |
 | `name` | string or null | Engine name, for example `MIOPEN_ENGINE`. `pytorch` on PyTorch rows. |
 | `version` | string | Plugin version, or `"unavailable"`. On PyTorch rows, the torch version. |
 
@@ -181,31 +224,37 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 
 | Key | Type | Meaning |
 |---|---|---|
-| `build_ms` | float or null | CPU time of the plan build only: `create_execution_plan_ext`, `check_support` and `build_plans`. Every run first builds the OOTB plan once, untimed, so `build_ms` excludes one-time provider setup and cold file reads. `null` for PyTorch, which has no plan build. |
-| `timing` | object | How the samples were measured. See [timing](#timing). |
-| `kernel` | object or null | Device time per launch. See [stats](#stats). |
-| `host` | object or null | Host submit time per launch (enqueue call only). See [stats](#stats). |
+| `build_ms` | float or null | CPU time of the runtime's prepare/build phase: for hipDNN, `create_execution_plan_ext`, `check_support` and `build_plans` after priming; for rocKE variants, code-object load; for rocKE auto and AITER, initial prepare launch; `null` for PyTorch. Because phases differ across runtimes, do not compare `build_ms` across runtimes as one phase. |
+| `timing` | object or null | How the samples were measured (`null` only on an untimed plan object). See [timing](#timing). |
+| `kernel` | object or null | Device event span per launch (milliseconds). See [stats](#stats). |
+| `host` | object or null | Host submit time per launch (Python callback wall time around enqueue, milliseconds). See [stats](#stats). |
 | `workspace_bytes` | int or null | Workspace that hipDNN reserved for the plan. `null` for PyTorch. |
-| `tflops` | float or null | `metrics.flops / kernel.median_ms`, in 10^12 FLOP/s. |
-| `gbps` | float or null | `metrics.io_bytes / kernel.median_ms`, in 10^9 bytes/s. |
+| `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
+| `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
+| `dispatch` | object or null | PyTorch rows with `--pytorch-dispatch`: the SDPA backend and the GPU kernels that the plan ran. See [dispatch](#dispatch). `null` without `--pytorch-dispatch`, on hipDNN, rocKE and AITER rows, and when the capture failed (the row then has a warning). Files written before this key do not have it; read it as `null`. |
 
 ### timing
 
 | Key | Type | Meaning |
 |---|---|---|
-| `mode` | string | `staged` (stall-gated device span), `events` (event pair around each launch), or `block` (event pair around `timing_block` back-to-back launches; samples are `elapsed / timing_block`). |
+| `mode` | string | `staged` (stall-gated device event span), `events` (event pair around each launch), or `block` (event pair around `timing_block` back-to-back launches; samples are `elapsed / timing_block`). |
 | `timer` | string | Event timer: `hip` (HIP events) or `torch` (`torch.cuda.Event`). |
-| `warmup_iters` | int | Untimed launches that actually ran: priming (and, for PyTorch, the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
+| `warmup_iters` | int | Untimed launches that actually ran inside `measure()`: priming (and, for torch-driven runtimes — PyTorch, rocKE and AITER — the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
+| `requested_warmup_iters` | int or null | The requested `--warmup` value before adding priming/probe launches. |
 | `samples` | int | Number of timed samples behind `kernel` and `host` (`n` below). Equal to `--iters` unless `--min-time-ms` extends the loop. |
-| `first_call_ms` | float | Wall time of the first launch plus a device sync. It includes one-time costs such as kernel compile and MIOpen find. |
+| `first_call_ms` | float | Wall time of the first launch inside `measure()` plus a device sync. Includes one-time costs not already paid in `prepare()`. |
 | `capped` | bool | `true` when the `max_iters` cap (`max(10000, --iters)`) stopped the loop before `--min-time-ms` was reached. |
-| `fallback_reason` | string or null | Why `staged` mode was not used. In `block` mode, set when the PyTorch `enqueue()` syncs with the host. |
+| `fallback_reason` | string or null | Why `staged` mode was not used. In `block` mode, set when the enqueue syncs with the host. |
+| `launch_mode` | string | `raw` (direct kernel launches) or `graph_replay` (internal HIP graph replay). |
+| `flush_method` | string or null | Cache de-warming method applied: `read_sweep`, `zero_fill` (fallback), `rotate`, or `null` in `warm` mode. |
+| `flush_bytes` | int or null | Bytes swept per iteration (`cold`) or total bytes across the rotated buffer ring (`rotate`); `null` in `warm` mode. |
+| `rotated_buffers` | int | Number of independent I/O buffer sets rotated during timing (`1` when not rotating). |
+| `timed_work_notes` | array of string or null | Non-core work included in the timed callback when known (for example `output_allocated`, `head_padding`, `triton_buffer_fills`, `split_kv_scratch`, `varlen_per_batch_copy`). |
 
 The cache mode and the launches per sample apply to the whole run, so they
-are only in `run.config` (`cache_mode`, `timing_block`). See
+are in `run.config` (`cache_mode`, `rotate_buffers`, `timing_block`). See
 [methodology.md](methodology.md) for the meaning of each mode.
-
 ### stats
 
 `kernel` and `host` use the same object. All values are milliseconds. The
@@ -227,54 +276,84 @@ file does not store them.
 
 | Key | Type | Meaning |
 |---|---|---|
-| `flops` | int or null | Analytical FLOPs for one launch of the graph. `null` when any node has no FLOP formula (or lacks the tensor data its formula needs), so a partial count is never reported. `tflops` is then `null` too. |
-| `io_bytes` | int or null | Sum of the sizes of all non-virtual tensors, bytes. |
-| `clocks_after` | object or null | GPU clocks right after the default plan's timed loop. See [clocks](#clocks). |
+| `flops` | int or null | Analytical graph FLOPs for one launch. For an SDPA node with variable lengths, it sums the counts over batches from valid lengths. A paged graph uses the real KV lengths; a packed paged graph with a diagonal mask and no length data returns `null`. `null` when any node has no FLOP formula or lacks tensor dims. A partial count is never reported. |
+| `flops_formula_version` | int or null | Version of the analytical FLOP/IO formula set (`2`), or `null` when `flops` is `null`. |
+| `io_bytes` | int or null | Graph-footprint bytes across all non-virtual tensors (not a hardware traffic lower bound). A tensor with valid lengths counts only its valid elements. Non-ragged paged K, V, Q and O containers count their full size. |
+| `clocks_after` | object or null | GPU telemetry sampled during and right after the default plan's timed loop. See [clocks](#clocks). |
 
 `--no-metrics` sets these values and the plan `workspace_bytes`, `tflops` and
 `gbps` to `null`.
 
 #### clocks
 
-amdsmi supplies these values. The object is `null` without amdsmi. A value is
-`null` when the platform does not report it.
+amdsmi supplies these values. The object is `null` without amdsmi or a mapped
+device handle. A value is `null` when the platform does not report it. The
+tool finds the amdsmi device of the run by its PCI address, from PyTorch or
+from the loaded HIP runtime. If that fails while `HIP_VISIBLE_DEVICES`,
+`ROCR_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES` or `GPU_DEVICE_ORDINAL` is set,
+the object and the amdsmi values of `environment` are `null`, and a warning
+gives the reason.
 
 | Key | Unit |
 |---|---|
-| `sclk_mhz` | Shader clock, MHz. |
-| `mclk_mhz` | Memory clock, MHz. |
-| `power_w` | Socket power, W. |
-| `temp_hotspot_c` | Hotspot temperature, degrees C. |
-| `throttle_status` | Throttle status bit field. `0` means no throttle. |
+| `sclk_mhz` | Post-loop shader clock, MHz. |
+| `mclk_mhz` | Post-loop memory clock, MHz. |
+| `power_w` | Post-loop socket power, W. |
+| `temp_hotspot_c` | Post-loop hotspot temperature, degrees C. |
+| `throttle_status` | Post-loop throttle status bit field. `0` means no throttle. |
+| `in_run_samples` | Total telemetry samples collected during and after the timed loop. |
+| `throttle_any` | `true` if any in-run or post-loop sample reported nonzero throttle status. |
+| `power_max_w` | Peak socket power observed across in-run and post-loop samples, W. |
+| `sclk_min_mhz` | Minimum shader clock observed across in-run and post-loop samples, MHz. |
+| `sclk_max_mhz` | Maximum shader clock observed across in-run and post-loop samples, MHz. |
 
+### dispatch
+
+With `--pytorch-dispatch`, a PyTorch plan records what one untimed launch of
+its timed path ran. The launch runs after the timed loop and outside it. See
+[methodology.md](methodology.md#pytorch-dispatch-record). In `oracle`, the
+tuned child process recorded the object with the tuned state, so tuning
+(MIOpen find, TunableOp) can show other kernels there.
+
+| Key | Type | Meaning |
+|---|---|---|
+| `sdpa_backend` | string or null | The PyTorch SDPA backend that the launch called: `flash`, `efficient`, `math`, `cudnn` or `overrideable`. With `--pytorch-sdpa-backend default`, this is the choice of the PyTorch dispatcher. `null` when the launch called no PyTorch SDPA op: the graph has no SDPA node, or the tool computes the attention with its own formula (for example the backward formula of an ALiBi graph). When SDPA calls used different backends, the names are joined with `,` in the order of the first call. |
+| `fa_library` | string or null | The preferred ROCm Flash Attention library, `aotriton` or `ck`, when `sdpa_backend` includes `flash` on a ROCm build. `--pytorch-rocm-fa-library` sets it; else `torch.backends.cuda.preferred_rocm_fa_library()` gives it, and its `default` value is `aotriton`. PyTorch can use another library for an operation that the preferred library does not implement: `kernels` shows what ran. `null` otherwise. |
+| `kernels` | array of string or null | The distinct GPU kernel names of the launch, in the order of the first launch of each. Input fills, warmup launches, cache flushes, copies and the setup of the first call are not included. `null` when the profiler recorded no kernel (the row then has a warning). |
 ### correctness
 
 | Key | Type | Meaning |
 |---|---|---|
-| `match` | bool or null | `true` when every output is within tolerance. `false` on a mismatch, or when validation was requested but no usable reference exists (`message` gives the reason). `null` when no comparison ran. |
+| `match` | bool or null | `true` when every output is within tolerance. `false` on a mismatch, or when validation was requested but no usable reference exists (`message` gives the reason). `null` when no comparison ran, also when the tool skipped validation because the CPU reference would not fit in host memory (`message` gives the estimate). |
 | `rtol` | float | Relative tolerance applied, the largest over outputs. For `fp8_e8m0` outputs it applies to log2 values. When no comparison ran (`match` is `false`, `message` is set and `n_total` is `null`), this is `--rtol` when given, else the fp32 default 1e-5, not the tolerance of the output dtype. |
 | `atol` | float | Absolute tolerance applied, with the same rules as `rtol`. When no comparison ran, this is `--atol` when given, else 1e-6. |
 | `max_abs_diff` | float or null | Largest absolute difference over all outputs. |
 | `max_rel_diff` | float or null | Largest `\|actual - expected\| / \|expected\|` over all outputs, taken only over elements with `\|expected\| > atol`. `0.0` when no element qualifies, so a mismatch against a near-zero reference can show `0.0` with `n_mismatch > 0`. Use `match` and `n_mismatch` for pass or fail. |
 | `n_mismatch` | int or null | Elements outside tolerance, summed over outputs. |
-| `n_total` | int or null | Elements compared, summed over outputs. |
+| `n_total` | int or null | Elements compared, summed over outputs. For a ragged output (SDPA with `ragged_offset_tensor_uid`), only the positions inside the length of each batch count. |
 | `worst_output_uid` | int or null | Tensor UID of the output with the largest difference. |
+| `reference_precision` | string or null | Arithmetic of the reference that the outputs were compared with: `float64` (a float64 computation from the same inputs, not rounded to the output dtype) or `native` (the graph data types). `native` for graphs outside the float64 scope, for `--reference-precision native`, and when the float64 reference failed. `null` when no comparison ran. See [Reference precision](usage.md#reference-precision). |
 | `message` | string or null | Why `match` is `false` or `null`. |
 
 ### Row warnings
-
-`warnings` holds short notes. The console table shows the first note in the
-`note` column. The runner adds these notes after the default plan's timed
-loop. Paths are relative to the row:
+`warnings` holds short notes. The console table shows the first non-noise note
+in the `note` column (`noisy:` warnings are indicated by `*` on `kernel_med`
+and printed in full under `-v`). The runner adds these notes after the default
+plan's timed loop. Paths are relative to the row:
 
 | Note | Condition |
 |---|---|
 | `noisy: IQR x% of median` | `(ootb.kernel.p75_ms - ootb.kernel.p25_ms) / ootb.kernel.median_ms` is more than 0.05 and `ootb.timing.samples` is 10 or more. |
 | `outlier: max Nx median` | The slowest sample is more than 2 x `ootb.kernel.median_ms`. |
+| `timer resolution: zero or nonpositive sample(s)` | One or more timed samples were `<= 0` ms. |
 | `capped at max_iters` | `ootb.timing.capped` is `true`. |
+| `host-bound: submit is x% of kernel_med in <mode> timing; ...` | `ootb.timing.mode` is `block` or `events`, and `ootb.host.median_ms` is 0.9 x `ootb.kernel.median_ms` or more. |
 | `<mode> timing: <reason>` | `ootb.timing.fallback_reason` is set. `<mode>` is `events` or `block` (`ootb.timing.mode`). stderr also shows the same text one time per process. |
-| `throttled` | `metrics.clocks_after.throttle_status` is not 0. |
+| `throttled` | `metrics.clocks_after.throttle_status` is nonzero or `metrics.clocks_after.throttle_any` is `true`. |
 | `profiling failed: <error>` | A profiling pass raised an exception. The timed values stay in the row. |
+| `dispatch not recorded: <reason>` | PyTorch rows only. The [dispatch](#dispatch) capture failed (`ootb.dispatch` is `null`), or the profiler recorded no GPU kernel (`ootb.dispatch.kernels` is `null`). stderr also shows it one time per process. The timed values stay in the row. |
+| `tuned run: dispatch not recorded: <reason>` | PyTorch rows with `--oracle` only. The same failure in the tuned child process, for `oracle.dispatch`. |
+| `float64 reference not used (<reason>); using the graph data types` | `reference` row only. The float64 reference failed or did not fit in memory, so the engine rows of the graph met the native reference. |
 
 The tool never removes samples because of a warning.
 
@@ -295,6 +374,7 @@ the reason and `oracle` is `null`.
   the candidates, so `oracle.timing.first_call_ms` holds the search cost.
 - PyTorch rows: the tuned run comes from a child process (MIOpen exhaustive
   conv search and TunableOp). `build_ms` and `correctness` are `null`.
+  `dispatch` is the record of the child process.
 
 The file does not store a speedup. Use `ootb.kernel.median_ms /
 oracle.kernel.median_ms`. Do not report a speedup when either `correctness`
@@ -346,7 +426,7 @@ it.
 | `reference` | `role` is `reference` and the row ran. |
 | `failed` | Validation found a mismatch, or validation was requested but no usable reference exists. |
 | `passed` | Validation ran and every output is within tolerance. |
-| `unchecked` | The row ran, but no validation result exists. This is not a pass. |
+| `unchecked` | The row ran, but no validation result exists. This is not a pass. Validation that the tool skipped because of the host memory estimate also gives `unchecked`. |
 
 The checks apply in the order of the table. The CLI exit code follows from the
 verdicts of the `engine` rows; `reference` rows do not count. See
