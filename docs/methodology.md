@@ -603,6 +603,9 @@ device once. It does not use the timed loop, for two reasons:
 - A profiler scopes its counters to a process. A new process gives a clean
   process tree and address space.
 
+The profiling child uses the timed row's selection state. For an isolated
+MIOpen row, that state stays alive until profiling ends.
+
 Before each child starts, the parent frees the engine buffers. The child thus
 has the same free VRAM as the timed run. Counter values come from this child,
 not from the timed loop. The child also launches input-fill kernels, and a
@@ -651,9 +654,15 @@ The work directory keeps two selection states (see
 [usage.md](usage.md#work-directory---benchmark-work-dir)).
 `--autotune` runs, runs with a true `HIPDNN_FORCE_BENCHMARKING` in the
 environment, and the tuned runs of `--oracle` read and extend
-`<work>/tuned`. Every other run, `--fast` included, reads and extends
-`<work>/ootb`. No tuned run writes to `<work>/ootb`. The find results and
-rankings of earlier commands remove that setup work. In such a warm run:
+`<work>/tuned`. PyTorch, deterministic MIOpen, and `--fast` still use
+`<work>/ootb` when untuned. Outside `--fast` and tuning modes, each
+`MIOPEN_ENGINE` row starts from an empty user Find database and hipDNN
+cache in its own process. When MIOpen needs measured Find, it runs it
+independently of other rows. Installed Find records and Find mode settings
+still apply. Row wall time includes child startup and data transfer.
+
+When a mode reuses state, the Find results and rankings of earlier commands
+can skip setup work. In such a warm run:
 
 - `first_call_ms` and the run's wall time are smaller; do not compare them
   with a run on an empty state.

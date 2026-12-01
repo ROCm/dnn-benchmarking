@@ -5,8 +5,8 @@
 
 Every tuned run is a child process, so it can use the tuned selection state
 of the work dir (``common.work_dir``: hipDNN cache and MIOpen user database,
-kept across commands) while the row's OOTB run, in this process, uses the
-OOTB state: MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. A
+kept across commands) without exposing it to the row's OOTB run. MIOpen
+reads ``MIOPEN_USER_DB_PATH`` once per process. A
 hipDNN row's tuned run builds the same engine with the
 ``global.benchmarking`` knob in ``cli/hipdnn_tuned_child.py``
 (:func:`run_hipdnn_tuned`); a PyTorch row's tuned run is the normal CLI in
@@ -65,13 +65,13 @@ _PYTORCH_TUNABLE_OPS = frozenset(
 
 
 def output_file(out_dir: Path, uid: int) -> Path:
-    """Path of the tuned child's saved output tensor ``uid``."""
+    """Path of a child's saved output tensor ``uid``."""
     return out_dir / f"output_{uid}.npy"
 
 
 @dataclass(frozen=True)
 class _SavedOutputs:
-    """The tuned child's saved outputs, as a ``validate`` callable reads them."""
+    """A child's saved outputs, exposed through the validation interface."""
 
     out_dir: Path
 

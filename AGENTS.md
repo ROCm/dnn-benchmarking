@@ -191,13 +191,11 @@ Rules that keep the design intact:
   `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
   a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
   child use the kept `<work>/tuned` state; every other
-  run, `--fast` included, uses the kept `<work>/ootb` state. `--fresh-state`
-  replaces both with a new, empty state in the system temp dir, removed at
-  exit. A `--internal-profiling-run` child makes no state: it keeps the
-  inherited values and stops with exit code 2 when one is missing. The only
-  other setters build a tuned child's environment before it starts:
-  `execution/oracle._hipdnn_tuned_env` and
-  `common/pytorch_tuning.tuned_subprocess_env`. Do not add more.
+  run, `--fast` included, starts with the kept `<work>/ootb` state.
+  `--fresh-state` replaces the kept state for the command. Outside `--fast`
+  and tuning modes, each `MIOPEN_ENGINE` row runs in a child with its own
+  empty selection state. A profiling child uses the state of the row it
+  profiles and stops with exit code 2 when either variable is missing.
 
 ## Tests
 

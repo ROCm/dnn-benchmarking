@@ -411,7 +411,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=Path,
         metavar="PATH",
         help="work dir: cache/ (compile caches), ootb/ (hipDNN cache and MIOpen "
-        "user DB of runs that do not tune, --fast included) and tuned/ (the "
+        "user DB for untuned rows that reuse selection state) and tuned/ (the "
         "same for --autotune and --oracle tuned runs), all kept (default: "
         "$DNN_BENCH_WORKSPACE/work, else $XDG_CACHE_HOME/dnn-benchmark/work, "
         "else <tmp>/dnn-benchmark-<user>/work)",
@@ -426,7 +426,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "fresh_state",
         "start this command on a new, empty hipDNN cache and MIOpen user DB in "
         "the system temp dir, removed at exit (cold first-run numbers); "
-        "--oracle tuned runs still use the tuned state",
+        "--oracle tuned runs also get fresh state",
     ),
     _bool_option(
         ("--fast",),
@@ -771,6 +771,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
         default=False,
         help=argparse.SUPPRESS,
     )
+    parser.add_argument("--internal-selection-root", type=Path, help=argparse.SUPPRESS)
     # Hidden: the --oracle tuned-PyTorch child of a graph that the parent
     # remeasured after a stall-gate failure times unstalled too.
     parser.add_argument(

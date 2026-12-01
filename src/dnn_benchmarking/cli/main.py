@@ -39,8 +39,8 @@ def _configure_cache_env(
       it is ``<work>/tuned`` with ``tuned``, else ``<work>/ootb``; both are
       kept across commands. The state replaces inherited values.
 
-    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process, so every graph of
-    the run shares the state. Must run before any GPU runtime initialises.
+    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. Set the suite's
+    shared state before GPU startup; isolated MIOpen rows use child processes.
     Keep the returned objects alive for the run, past the hipDNN handle;
     their finalizers remove the fresh state.
 
@@ -69,11 +69,10 @@ def _configure_cache_env(
 
 
 def _check_inherited_selection_state() -> None:
-    """A profiling child runs on its parent's selection state, unchanged.
+    """A child runs on the selection state its parent chose, unchanged.
 
-    A new state would make MIOpen search again inside the profiled process,
-    so the profilers would record the search kernels. The parent keeps its
-    state alive while it waits for the child.
+    Profilers reuse the timed row's selection state so they do not record
+    search kernels. The parent keeps that state alive for the child.
 
     Raises:
         ValueError: The parent did not set a variable of the state.
@@ -84,9 +83,7 @@ def _check_inherited_selection_state() -> None:
         if not os.environ.get(name)
     ]
     if missing:
-        raise ValueError(
-            f"--internal-profiling-run needs the parent's {', '.join(missing)}"
-        )
+        raise ValueError(f"child process needs the parent's {', '.join(missing)}")
 
 
 def _configure_work_dir(
@@ -205,6 +202,10 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
     # come from the config file), before any GPU runtime initialises.
     try:
         if args.internal_profiling_run:
+            if args.internal_selection_root is not None:
+                os.environ.update(
+                    SelectionState.under(args.internal_selection_root).env()
+                )
             _check_inherited_selection_state()
         else:
             _cache_lifetimes = _configure_work_dir(  # noqa: F841 - keeps dirs alive

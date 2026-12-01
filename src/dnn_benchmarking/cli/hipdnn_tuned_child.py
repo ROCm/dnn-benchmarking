@@ -8,11 +8,10 @@
 
 The parent (``execution.oracle.run_hipdnn_tuned``) starts this script after
 the row's OOTB run. The tuned run needs its own process: MIOpen reads
-``MIOPEN_USER_DB_PATH`` once per process, and the OOTB run uses the OOTB
-selection state while the tuned run uses the tuned one that every tuned run
-shares (``common.work_dir``). The parent sets ``HIPDNN_CACHE_DIR``,
-``MIOPEN_USER_DB_PATH`` and ``execution.oracle.TUNED_CHILD_ENV``; this
-script checks all of them before hipDNN loads.
+``MIOPEN_USER_DB_PATH`` once per process. The parent sets the tuned state
+(``HIPDNN_CACHE_DIR`` and ``MIOPEN_USER_DB_PATH``) and the controls in
+``execution.oracle.TUNED_CHILD_ENV``. This script checks them before hipDNN
+loads.
 
 The script primes the engine, builds its plan with ``global.benchmarking=1``,
 fills the inputs from the seed, and times the plan with the parent's timing

@@ -1637,6 +1637,169 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
     assert "discover" not in fake.events
 
 
+def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
+    fake, tmp_path, monkeypatch
+):
+    """Model MIOpen's process-local DB path at the child process boundary."""
+    from dnn_benchmarking.cli.main import _configure_cache_env
+    from dnn_benchmarking.execution import miopen_ootb
+    from dnn_benchmarking.metrics import profiling_orchestrator
+
+    engine = 0x15B46865C717A122
+    work = tmp_path / "work"
+    db_var = "MIOPEN_USER_DB_PATH"
+    monkeypatch.setenv(db_var, str(tmp_path / "inherited"))
+    monkeypatch.setenv("HIPDNN_CACHE_DIR", str(tmp_path / "inherited-cache"))
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
+    monkeypatch.setenv("HIPDNN_DISABLE_CACHE", "1")
+    monkeypatch.setenv("MIOPEN_FIND_MODE", "DYNAMIC_HYBRID")
+    for name in ("XDG_CACHE_HOME", "MIOPEN_CUSTOM_CACHE_DIR", "AMD_COMGR_CACHE_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / "compile-cache"))
+    _configure_cache_env(work, tuned=False, fresh=False, replace_compile_caches=False)
+    parent_db = work / "ootb" / "miopen-user-db"
+    record = "gpu.ufdb.txt"
+    writes = []
+
+    def pytorch_find(ctx, role):
+        db = Path(os.environ[db_var])
+        with (db / record).open("a") as f:
+            f.write("pytorch\n")
+        writes.append((db, role))
+        return (
+            suite_runner.ProviderEngineResult("pytorch", None, "success", role=role),
+            {2: suite_runner.ReferenceOutput(data=REF.copy(), tensor_uid=2)},
+        )
+
+    monkeypatch.setattr(
+        suite_runner, "_reference_provider", lambda *a: (object(), None)
+    )
+    monkeypatch.setattr(suite_runner, "_run_pytorch_row", pytorch_find)
+
+    launch = miopen_ootb.run_capped
+    snapshots = []
+    profiles = []
+
+    def run_find(argv, timeout, *, env, capture_output):
+        # Replace native execution with a CPU Find model in a real process.
+        # The outcome depends only on what that process can see in its DB.
+        child = """
+import os, pathlib, sys, types
+import numpy as np
+from dnn_benchmarking.cli import miopen_ootb_child as child
+from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
+
+class Handle:
+    def __init__(self):
+        self.db = pathlib.Path(os.environ["MIOPEN_USER_DB_PATH"])
+
+def time_row(ctx, handle, primer, engine, name, version, plugin, *, save_outputs, buffer_device):
+    assert set(ctx.input_data) == {1}
+    found = list(handle.db.iterdir())
+    if not found:
+        (handle.db / "gpu.ufdb.txt").write_text("independent find")
+    outputs = types.SimpleNamespace(
+        zero_outputs=lambda: None,
+        get_output_tensors=lambda: [types.SimpleNamespace(uid=2)],
+        get_output_data=lambda uid: np.arange(4, dtype=np.float32),
+    )
+    save_outputs(outputs, lambda: None)
+    row = ProviderEngineResult("hipdnn", engine, "success", engine_name=name)
+    row.ootb.workspace_bytes = 70 if found else 42
+    return row
+
+sys.modules["hipdnn_frontend"] = types.SimpleNamespace(Handle=Handle, destroy_handle=lambda h: None)
+child.initialize_pip_rocm_runtime = child.is_amdsmi_available = lambda: None
+child._time_hipdnn_row = time_row
+sys.exit(child.main(pathlib.Path(sys.argv[1])))
+"""
+        db = Path(env[db_var])
+        snapshots.append(db)
+        assert (parent_db / record).read_text() == "pytorch\n"
+        assert env["HIPDNN_DISABLE_CACHE"] == "1"
+        assert env["MIOPEN_FIND_MODE"] == "DYNAMIC_HYBRID"
+        assert env["MIOPEN_CUSTOM_CACHE_DIR"] == os.environ["MIOPEN_CUSTOM_CACHE_DIR"]
+        return launch([sys.executable, "-c", child, argv[-1]], 30, env=env)
+
+    def profile(**kw):
+        db = kw["selection_root"] / "miopen-user-db"
+        profiles.append((db, (db / record).read_text()))
+        return {}
+
+    monkeypatch.setattr(miopen_ootb, "run_capped", run_find)
+    monkeypatch.setattr(profiling_orchestrator, "run_profiling_passes", profile)
+    graph = suite_runner.run_graph(
+        PATH,
+        GRAPH,
+        TENSORS,
+        SuiteConfig(
+            engine_filter=[engine, engine],
+            validation=ValidationConfig(provider="pytorch", precision=NATIVE),
+            metrics=MetricsConfig(perf=True),
+        ),
+        Reporter(io.StringIO()),
+        [
+            suite_runner.hipdnn_planner(_Handle({engine: "MIOPEN_ENGINE"})),
+            # Exercise a timed PyTorch row after the two hipDNN rows too.
+            lambda *a: suite_runner.RuntimePlan(
+                "pytorch", rows=lambda ctx: [pytorch_find(ctx, "engine")[0]]
+            ),
+        ],
+    )
+
+    assert [r.verdict for r in graph.results] == [
+        "reference",
+        "passed",
+        "passed",
+        "unchecked",
+    ]
+    assert [r.ootb.workspace_bytes for r in graph.results[1:3]] == [42, 42]
+    assert len(set(snapshots)) == 2 and parent_db not in snapshots
+    assert profiles == [(db, "independent find") for db in snapshots]
+    assert all(not db.exists() for db in snapshots)
+    assert writes == [(parent_db, "reference"), (parent_db, "engine")]
+    assert (parent_db / record).read_text() == "pytorch\npytorch\n"
+
+
+@pytest.mark.parametrize(
+    "engine_name, fast, autotune, force",
+    [
+        ("MIOPEN_ENGINE_DETERMINISTIC", False, False, "0"),
+        ("MIOPEN_ENGINE", True, False, "0"),
+        ("MIOPEN_ENGINE", False, True, "0"),
+        ("MIOPEN_ENGINE", False, False, "1"),
+    ],
+)
+def test_miopen_reuse_modes_keep_parent_find_db(
+    fake, tmp_path, monkeypatch, engine_name, fast, autotune, force
+):
+    from dnn_benchmarking.cli.parser import parse_engine_id
+
+    engine = parse_engine_id(engine_name)
+    db = tmp_path / "gpu.ufdb.txt"
+    db.write_text("saved find")
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path))
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", force)
+    build = suite_runner.Executor.prepare
+    seen = []
+
+    def prepare(self, *args, **kwargs):
+        seen.append((Path(os.environ["MIOPEN_USER_DB_PATH"]) / db.name).read_text())
+        return build(self, *args, **kwargs)
+
+    monkeypatch.setattr(suite_runner.Executor, "prepare", prepare)
+    plugin = tmp_path / "plugin.so"
+    plugin.touch()
+    graph, _ = _run(
+        handle=_Handle({engine: engine_name}),
+        engine_filter=[engine],
+        fast=fast,
+        autotune=autotune,
+        plugin_paths=[plugin],
+    )
+    assert [r.status for r in graph.results] == ["success"]
+    assert seen == ["saved find"]
+
+
 def test_stall_failure_remeasures_every_engine_of_the_graph_unstalled(fake):
     """One engine's watchdog release must not leave a graph with staged and
     events rows side by side: every row is remeasured without stalling."""

@@ -755,18 +755,20 @@ The work directory holds the caches and the kernel-selection state:
   value in the environment, and the tuned runs of `--oracle` use `tuned/`. A
   later command with the same work directory reuses the hipDNN rankings and
   the MIOpen find results that earlier tuned runs saved.
-- Every other run, `--fast` included, and the OOTB plans of `--oracle` use
-  `ootb/`. No tuned run writes to it, so no tuned ranking can change its
-  kernel selection. A later command reuses the MIOpen find results that
-  earlier OOTB runs saved there.
-- `--fresh-state` replaces `ootb/` and `tuned/` for one command: the command
-  gets a new, empty state in the system temporary directory (prefix
-  `dnn-bench-state-`), and the tool removes it when the command ends. All
-  graphs and rows of the command share it. The tuned runs of `--oracle`
-  still use `tuned/`. Use it for cold first-run numbers (`first_call_ms`,
-  wall time).
-- A profiling child (see [Profiling](#profiling)) runs on the selection
-  state of its parent, unchanged. It makes no new state.
+- Untuned rows normally use `ootb/`, which preserves Find records across
+  commands. This includes PyTorch, `MIOPEN_ENGINE_DETERMINISTIC`, and `--fast`.
+  Tuned rows do not write to `ootb/`.
+- Outside `--fast` and tuning modes, each `MIOPEN_ENGINE` row starts in a
+  child process with an empty user Find database and hipDNN cache. When
+  MIOpen needs measured Find, the row runs it independently. It never
+  reuses another row's selection. MIOpen still honors the installed Find
+  database and the caller's Find mode. Compile caches remain shared.
+- `--fresh-state` replaces the kept selection state with temporary state
+  for one command. Non-isolated rows share that state. Each tuned `--oracle`
+  child also gets fresh state. Use this option for cold first-run numbers
+  (`first_call_ms`, wall time) when a mode would otherwise reuse state.
+- A profiling child (see [Profiling](#profiling)) uses the timed row's
+  selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
   `MIOPEN_USER_DB_PATH` values. The compile caches only save time. They fill
   unset variables, and replace inherited values when you give
@@ -804,9 +806,9 @@ value in the environment without `--autotune`.
 
 ## Fast mode (`--fast`)
 
-`--fast` runs every graph through one engine in the `dnn-benchmark` process
-and keeps the engine state between graphs. Use it to time a large set of
-graphs on one engine quickly.
+`--fast` runs every graph through one engine in the `dnn-benchmark` process.
+It keeps the engine state between graphs and opts out of per-row MIOpen
+isolation. Use it to time a large set of graphs on one engine.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
@@ -889,8 +891,8 @@ operation graph build and the workspace allocation are not timed.
    setup and, on a cold page cache, the read of the plugin and kernel files.
    Without this build, those costs would go into the OOTB build time only.
    The untimed plan is never executed, so no provider tuning runs.
-2. The tool times and validates the OOTB plan in the `dnn-benchmark`
-   process, on the OOTB state of the command.
+2. The tool times and validates the OOTB plan. A default `MIOPEN_ENGINE`
+   row gets its own selection state (see [Work directory](#work-directory---benchmark-work-dir)).
 3. Then a child process primes the engine, builds the tuned plan, times it
    with the same timing settings and saves its outputs. Each row gets its
    own child: two MIOpen tuning searches in one process can deadlock. The
@@ -938,12 +940,10 @@ failed `correctness` on either side, rows with `tuning_available: false` and
 `reference` rows from averages. See
 [results-schema.md](results-schema.md#oracle).
 
-The tuned runs use the kept tuned state, and the OOTB plans use the OOTB
-state of the command. hipDNN keeps a tuned winner in memory only in the
-child, so a stall-gate fallback or a graph listed twice measures the OOTB
-plan again without the tuned kernel. Tuned runs of later commands reuse the
-rankings and find results of earlier ones; use a new `--benchmark-work-dir`
-for a tuned search from nothing. The tool shows a
+The tuned runs use the kept tuned state unless `--fresh-state` is set.
+The OOTB plans do not reuse the tuned children's in-memory winners.
+Later commands can reuse saved tuned results. Use `--fresh-state` for a
+fresh tuned search. The tool shows a
 warning when `HIPDNN_FORCE_BENCHMARKING` is set in the environment: the
 providers apply that variable before the knob, so it reaches both plans.
 `--autotune` sets that variable, so the tool rejects `--oracle --autotune`.

@@ -223,6 +223,7 @@ def run_profiling_passes(
     *,
     input_recipe: str = "centered",
     rotate_buffers: int = 1,
+    selection_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run every requested profiling source. Returns a merged dict.
 
@@ -240,6 +241,7 @@ def run_profiling_passes(
         plugin_path: Optional plugin path forwarded to the child.
         iters: Child timed iteration count.
         out_dir: Override the resolved profiling-output root (test hook).
+        selection_root: The isolated timed row's state, if it ran in a child.
 
     Never raises. Source-specific failures end up in their slice's
     ``skipped`` / ``error_tail`` / ``warnings`` keys.
@@ -259,6 +261,8 @@ def run_profiling_passes(
         input_recipe=input_recipe,
         rotate_buffers=rotate_buffers,
     )
+    if selection_root is not None:
+        inner_argv.extend(["--internal-selection-root", str(selection_root)])
     context = f"{graph_path.stem}/{engine_name}"
     sources = (
         # (requested, slice key, module, subdir, extra kwargs)

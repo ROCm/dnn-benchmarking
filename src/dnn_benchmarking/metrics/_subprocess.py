@@ -80,6 +80,8 @@ def run_capped(
     argv: List[str],
     timeout_s: Optional[int],
     env: Optional[Dict[str, str]] = None,
+    *,
+    capture_output: bool = True,
 ) -> "subprocess.CompletedProcess[str]":
     """Run ``argv``, capturing text output, under a real wall-clock cap.
 
@@ -93,6 +95,7 @@ def run_capped(
         argv: Command to run.
         timeout_s: Wall-clock budget in seconds; ``None`` disables it.
         env: Child environment; ``None`` passes a copy of ``os.environ``.
+        capture_output: False streams both child streams to the parent's stderr.
 
     Returns:
         The completed process with ``stdout``/``stderr`` as text.
@@ -104,8 +107,8 @@ def run_capped(
     """
     with subprocess.Popen(
         argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.PIPE if capture_output else 2,
+        stderr=subprocess.PIPE if capture_output else None,
         text=True,
         start_new_session=True,
         # Explicit env, deliberately not inherited: ``os.environ`` is the

@@ -17,15 +17,13 @@ Layout of ``--benchmark-work-dir`` (default :func:`work_dir`)::
       graph-store/           local copy of each graph store prefix (-g s3://...),
         <bucket>/<prefix>/   kept: a sync downloads only new or changed objects
 
-OOTB state serves every run that does not tune, ``--fast`` included, and the
-OOTB plans of ``--oracle``. Only such runs write it, so a stored find result
-is the one the heuristic path selects. Tuned state serves ``--autotune`` runs,
-runs with a true ``HIPDNN_FORCE_BENCHMARKING`` in the environment
-(:func:`benchmarks_kernels`), and the tuned runs of ``--oracle`` (child
-processes, ``execution.oracle``).
-With ``--fresh-state``, the process instead gets a new, empty state in the
-system temporary directory (:data:`FRESH_STATE_PREFIX`), removed when the
-command ends. ``cli.main`` sets the variables.
+The command uses OOTB state when it does not tune, ``--fast`` included.
+Outside ``--fast``, each untuned ``MIOPEN_ENGINE`` row instead starts a child
+with empty selection state. Tuned state serves ``--autotune``, a true
+``HIPDNN_FORCE_BENCHMARKING`` in the environment (:func:`benchmarks_kernels`),
+and the tuned runs of ``--oracle`` (``execution.oracle``).
+With ``--fresh-state``, the command uses temporary state instead of the kept
+state (:data:`FRESH_STATE_PREFIX`). ``cli.main`` sets the variables.
 """
 
 import getpass
@@ -44,6 +42,9 @@ COMPILE_CACHE_SUBDIRS: Dict[str, str] = {
 
 #: Prefix of the ``--fresh-state`` directory in the system temporary directory.
 FRESH_STATE_PREFIX = "dnn-bench-state-"
+
+#: Prefix of each isolated MIOPEN_ENGINE row's temporary directory.
+OOTB_ROW_STATE_PREFIX = "dnn-bench-miopen-ootb-"
 
 # hipDNN's documented truthy values. Notably, "0" leaves a switch off.
 _TRUTHY_ENV = {"1", "true", "on", "yes", "enable", "enabled"}
@@ -87,6 +88,14 @@ class SelectionState:
             "HIPDNN_CACHE_DIR": str(self.hipdnn_cache),
             "MIOPEN_USER_DB_PATH": str(self.miopen_user_db),
         }
+
+
+def isolates_miopen_row(engine_id: int, *, fast: bool, autotune: bool) -> bool:
+    """Use independent selection for the default MIOpen engine, not DET."""
+    # hipDNN's FNV-1a-64 ID of "MIOPEN_ENGINE", including for discovered rows.
+    return engine_id == 0x15B46865C717A122 and not (
+        fast or benchmarks_kernels(autotune)
+    )
 
 
 def work_dir(benchmark_work_dir: Optional[str]) -> Path:

@@ -462,9 +462,7 @@ def _apply_pytorch_environment(
 
 
 def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
-    """State where this run's hipDNN cache and MIOpen user database are (set by
-    ``cli.main``), and the tuned state that ``--oracle`` tuned runs use. The
-    label follows the paths in effect, so a tuned child reports them right."""
+    """Report the suite process's selection state and the oracle state."""
     work = work_dir(config.benchmark_work_dir)
     tuned = tuned_state(work)
     cache = os.environ.get("HIPDNN_CACHE_DIR")
@@ -476,11 +474,13 @@ def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
     in_effect = kept.get(
         cache or "", "created empty for this command, removed after it"
     )
-    oracle = (
-        f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
-        if config.oracle
-        else ""
-    )
+    oracle = ""
+    if config.oracle:
+        oracle = (
+            "; --oracle tuned runs use fresh state"
+            if config.fresh_state
+            else f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
+        )
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
         f"({in_effect}){oracle}"

@@ -32,6 +32,7 @@ from typing import (
 
 from ..common import torch_support
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
+from ..common.work_dir import isolates_miopen_row
 from ..config.benchmark_config import (
     AiterRows,
     PyTorchSdpaBackendName,
@@ -115,6 +116,8 @@ class _GraphContext:
     # against a reference built from its own dump.
     philox: Optional[RngDump] = None
     graph_json_str: str = ""  # hipDNN runs only
+    resources: ExitStack = field(default_factory=ExitStack)
+    profiling_states: Dict[int, Path] = field(default_factory=dict)
 
 
 #: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
@@ -725,7 +728,7 @@ class EnginePrimer:
         self._primed.add(engine_id)
 
 
-def run_single_provider_engine(
+def _time_hipdnn_row(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
@@ -733,8 +736,11 @@ def run_single_provider_engine(
     engine_name: str,
     engine_version: str,
     plugin_path: Optional[Path],
+    *,
+    save_outputs: Optional[Callable[[Any, Callable[[], None]], None]] = None,
+    buffer_device: Optional[str] = None,
 ) -> ProviderEngineResult:
-    """Build, time and validate one hipDNN engine; then its tuned run in a child."""
+    """Build and time one engine plan, then validate or save its outputs."""
     config = ctx.config
     plugin = str(plugin_path) if plugin_path is not None else None
     row = ProviderEngineResult(
@@ -756,7 +762,11 @@ def run_single_provider_engine(
         if config.metrics.basic:
             row.ootb.workspace_bytes = executor.workspace_size
 
-        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs)
+        buf_dev = (
+            _hipdnn_buffer_device(ctx.reference_outputs)
+            if save_outputs is None
+            else buffer_device
+        )
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
         if rot_warnings:
@@ -788,9 +798,13 @@ def run_single_provider_engine(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
-            _validate_row(
-                row, ctx, bm, lambda: executor.execute_once(handle, variant_pack)
-            )
+            def execute() -> None:
+                executor.execute_once(handle, variant_pack)
+
+            if save_outputs is None:
+                _validate_row(row, ctx, bm, execute)
+            else:
+                save_outputs(bm, execute)
         # Release the workspace before a child (tuned run, profiling) allocates
         # its own VRAM.
         del executor
@@ -805,21 +819,26 @@ def run_single_provider_engine(
             _failure_message(e, memory_at_start),
         )
 
-    # The tuned run and profiling run after the OOTB pass, each in its own
-    # process: the tuned run uses the kept tuned selection state while this
-    # process uses the OOTB one, and profiler overhead cannot pollute
-    # the headline numbers.
-    if config.oracle:
+    return row
+
+
+def _add_hipdnn_oracle(
+    row: ProviderEngineResult,
+    ctx: _GraphContext,
+    engine_id: int,
+    plugin_path: Optional[Path],
+) -> ProviderEngineResult:
+    if ctx.config.oracle and row.status == "success":
         oracle_kwargs: Dict[str, Any] = {}
-        if n_rot > 1:
-            oracle_kwargs["rotate_count"] = n_rot
+        if row.ootb.timing is not None and row.ootb.timing.rotated_buffers > 1:
+            oracle_kwargs["rotate_count"] = row.ootb.timing.rotated_buffers
         run_hipdnn_tuned(
             row=row,
             graph_path=ctx.graph_path,
             graph_name=ctx.graph_name,
             engine_id=engine_id,
             plugin_path=plugin_path,
-            config=config,
+            config=ctx.config,
             validate=_tuned_validator(ctx),
             **oracle_kwargs,
         )
@@ -830,7 +849,7 @@ def _validate_row(
     row: ProviderEngineResult,
     ctx: _GraphContext,
     bm: Any,
-    execute_once: Callable[[], None],
+    execute_once: Optional[Callable[[], None]] = None,
 ) -> None:
     """Set ``row.ootb.correctness`` for one engine row.
 
@@ -845,6 +864,8 @@ def _validate_row(
     graded against its own dump (:func:`_check_philox_outputs`). When the
     host copies of the dump do not fit in host memory, the engine does not
     run again and the row is unchecked.
+
+    Omit ``execute_once`` when the child already saved the outputs.
     """
     config = ctx.config
     if (
@@ -856,12 +877,14 @@ def _validate_row(
         if skip_reason is not None:
             row.ootb.correctness = unchecked(config, skip_reason)
             return
-        bm.zero_outputs(nan_uids={ctx.philox.uid})
-        execute_once()
+        if execute_once is not None:
+            bm.zero_outputs(nan_uids={ctx.philox.uid})
+            execute_once()
         row.ootb.correctness = _check_philox_outputs(ctx, bm)
     elif ctx.reference_outputs is not None:
-        bm.zero_outputs()
-        execute_once()
+        if execute_once is not None:
+            bm.zero_outputs()
+            execute_once()
         row.ootb.correctness = check_correctness(
             bm,
             ctx.tensor_infos,
@@ -1050,6 +1073,8 @@ def _run_profiling(
                 and row.ootb.timing.rotated_buffers > 1
             ):
                 prof_extra["rotate_buffers"] = row.ootb.timing.rotated_buffers
+            if id(row) in ctx.profiling_states:
+                prof_extra["selection_root"] = ctx.profiling_states[id(row)]
             extra = run_profiling_passes(
                 graph_path=ctx.graph_path,
                 engine_id=engine_id,
@@ -1371,10 +1396,15 @@ def run_graph(
     stall-gate failure reruns the whole graph without stalling
     (``_with_stall_fallback``), so all rows share one timing mode.
     """
+
+    def attempt(cfg: SuiteConfig) -> GraphResult:
+        with ExitStack() as resources:
+            return _run_graph(
+                graph_path, graph_json, tensor_infos, cfg, reporter, planners, resources
+            )
+
     return _with_stall_fallback(
-        lambda cfg: _run_graph(
-            graph_path, graph_json, tensor_infos, cfg, reporter, planners
-        ),
+        attempt,
         config,
         reporter,
     )
@@ -1387,6 +1417,7 @@ def _run_graph(
     config: SuiteConfig,
     reporter: Reporter,
     planners: Sequence[GraphPlanner],
+    resources: ExitStack,
 ) -> GraphResult:
     """One attempt of :func:`run_graph` with ``config``'s policy."""
     graph = GraphResult(
@@ -1423,6 +1454,7 @@ def _run_graph(
             graph.error = "; ".join(errors)
             return graph
         ctx.graph_json_str = json.dumps(graph_json)
+        ctx.resources = resources
         graph.input_fingerprint = ctx.input_fingerprint
         if config.validation.enabled:
             reference_row = _prepare_references(ctx)
@@ -1545,13 +1577,20 @@ def _run_engine_selection(
                 ),
             )
     name, version = _engine_identity(handle, engine_id)
-    return _report_row(
-        ctx.reporter,
-        name,
-        lambda: run_single_provider_engine(
-            ctx, handle, primer, engine_id, name, version, plugin_path
-        ),
-    )
+
+    def run() -> ProviderEngineResult:
+        config = ctx.config
+        if isolates_miopen_row(engine_id, fast=config.fast, autotune=config.autotune):
+            from .miopen_ootb import run_isolated_row
+
+            row = run_isolated_row(ctx, engine_id, name, version, plugin_path)
+        else:
+            row = _time_hipdnn_row(
+                ctx, handle, primer, engine_id, name, version, plugin_path
+            )
+        return _add_hipdnn_oracle(row, ctx, engine_id, plugin_path)
+
+    return _report_row(ctx.reporter, name, run)
 
 
 def pytorch_plan(

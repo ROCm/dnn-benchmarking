@@ -846,6 +846,21 @@ def test_profiling_child_runs_on_the_inherited_selection_state(monkeypatch) -> N
     assert seen == [("/parent/hipdnn-cache", "/parent/miopen-user-db")]
 
 
+def test_profiling_child_uses_isolated_rows_selection_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIPDNN_CACHE_DIR", "/suite/hipdnn-cache")
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", "/suite/miopen-user-db")
+    seen = _profiling_child(monkeypatch)
+    cache, db = (tmp_path / name for name in ("hipdnn-cache", "miopen-user-db"))
+    cache.mkdir()
+    db.mkdir()
+
+    assert (
+        cli_main([*_PROFILING_CHILD_ARGV, "--internal-selection-root", str(tmp_path)])
+        == 0
+    )
+    assert seen == [(str(cache), str(db))]
+
+
 @pytest.mark.parametrize("missing", ["HIPDNN_CACHE_DIR", "MIOPEN_USER_DB_PATH"])
 def test_profiling_child_without_the_parent_state_is_a_usage_error(
     monkeypatch, capsys, missing
