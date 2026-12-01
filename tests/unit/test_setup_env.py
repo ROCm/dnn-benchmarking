@@ -2589,3 +2589,47 @@ def test_rocke_install_honours_no_editable(
 
     package_dirs = {name: str(rocke / name) for name in ("platform", "library")}
     assert calls == [tuple(package_dirs.get(a, a) for a in call) for call in expected]
+
+
+def test_pull_provider_artifacts_includes_sibling_test_descriptors(
+    setup_env, tmp_path, monkeypatch
+) -> None:
+    """REQUIRE_DVC_DESCRIPTORS=ON validates test_descriptors/ even when tests are OFF."""
+    rl = tmp_path / "rl"
+    ingestor = (
+        rl
+        / "dnn-providers"
+        / "hip-kernel-provider"
+        / "src"
+        / "engines"
+        / "kernel_ingestor_engine"
+    )
+    prod = ingestor / "descriptors" / "FlyDSL" / "sdpa_bwd_prep" / "gfx950.dvc"
+    test_desc = (
+        ingestor
+        / "test_descriptors"
+        / "integration"
+        / "rocKE"
+        / "gfx950_conv_fwd_aot_seed"
+        / "artifacts.dvc"
+    )
+    for pointer in (prod, test_desc):
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text("outs:\n- path: dummy\n", encoding="utf-8")
+
+    monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", rl)
+    monkeypatch.setattr(setup_env, "PROVIDER_DESCRIPTOR_ROOT", ingestor / "descriptors")
+    setup = _setup(setup_env, tmp_path)
+    captured = {}
+    monkeypatch.setattr(
+        setup_env, "run", lambda cmd, **kw: captured.update(cmd=cmd, **kw)
+    )
+
+    setup.pull_provider_artifacts()
+
+    assert captured["cwd"] == rl
+    assert captured["cmd"][:4] == [setup.py, "-m", "dvc", "pull"]
+    assert set(captured["cmd"][4:]) == {
+        prod.relative_to(rl).as_posix(),
+        test_desc.relative_to(rl).as_posix(),
+    }
