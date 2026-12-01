@@ -10,13 +10,11 @@ import torch
 from ...common.exceptions import UnsupportedGraphError
 
 
-# Type aliases for operation planners.
 # CompiledOp replays a planned op against a live tensor map.
 CompiledOp = Callable[[Dict[int, torch.Tensor]], None]
 # OpHandler plans an op once from its node + graph JSON, returning a CompiledOp.
 OpHandler = Callable[[Dict[str, Any], Dict[str, Any]], CompiledOp]
 
-# Registry of operation handlers
 _OP_HANDLERS: Dict[str, OpHandler] = {}
 
 

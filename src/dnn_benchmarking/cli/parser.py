@@ -258,7 +258,6 @@ def _choice_option(
 
 
 CLI_OPTIONS: tuple[CliOption, ...] = (
-    # Input
     CliOption(
         flags=("--graph", "-g"),
         dest="graph",
@@ -291,7 +290,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         metavar="PATH",
         help="TOML recipe; explicit CLI flags override its values",
     ),
-    # Run
     CliOption(
         flags=("--warmup", "-w"),
         dest="warmup",
@@ -385,7 +383,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "positive norm scales/variances), llm (fitted heavy-tail model-like), "
         "heavy_tail (outlier mixture), legacy (U[0,1)), zeros (diagnostic)",
     ),
-    # Runtime/Selection
     CliOption(
         flags=("--runtime", "-r"),
         dest="runtime",
@@ -531,7 +528,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "untimed torch.profiler launch after the timed loop; do not use while "
         "another torch.profiler session runs in the process",
     ),
-    # Validation
     _choice_option(
         ("--validate",),
         "validate",
@@ -576,7 +572,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "float64 computes convolution references in float64; native uses the "
         "graph data types (the same library kernels as the engines)",
     ),
-    # Comparison
     _bool_option(
         ("--oracle",),
         "oracle",
@@ -598,7 +593,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_kind=ConfigKind.SCALAR,
         config_type=int,
     ),
-    # Output
     CliOption(
         flags=("--output", "-o"),
         dest="output",
@@ -642,7 +636,6 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "FLOPs/IO, workspace, host and GPU snapshots at no timing cost "
         "(default: on)",
     ),
-    # Profiling
     _choice_option(
         ("--pmc",),
         "pmc",

@@ -99,9 +99,6 @@ class _Stdin:
         return self.tty
 
 
-# --- --cmake-arg -------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "argv, expected",
     [
@@ -199,9 +196,6 @@ def test_superbuild_reuses_its_build_dir_only_for_the_same_configure_line(
     assert record == {"configure_args": configure[1:]}
 
 
-# --- cmake version -----------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "version, ok",
     [
@@ -256,9 +250,6 @@ def test_cmake_is_checked_once_per_setup(setup_env, tmp_path, monkeypatch) -> No
 
     assert (setup.cmake, setup.cmake) == ("cmake", "cmake")
     assert checks == [1]
-
-
-# --- confirmation ------------------------------------------------------------
 
 
 @pytest.mark.parametrize("answer", ["", "y", "Y", "yes", " YES "])
@@ -422,8 +413,6 @@ def test_windows_setup_with_closed_fd0_requires_yes(tmp_path) -> None:
     assert not (tmp_path / "ws" / ".venv").exists()
 
 
-# --- GPU arch detection ------------------------------------------------------
-
 _ROCMINFO_MI300 = """\
 Agent 1
   Name:                    AMD EPYC 9654 96-Core Processor
@@ -490,9 +479,6 @@ def test_detect_gpu_arch_refuses_to_pick_among_several(setup_env, monkeypatch) -
     assert exc.value.code == 1
 
 
-# --- rocprofiler library unification -----------------------------------------
-
-
 def _lib_dirs(tmp_path):
     core = tmp_path / "core" / "lib"
     devel = tmp_path / "devel" / "lib"
@@ -545,9 +531,6 @@ def test_unify_keeps_the_library_when_symlinking_fails(
     ]
 
 
-# --- activate.local ----------------------------------------------------------
-
-
 @pytest.mark.skipif(
     sys.platform == "win32" or shutil.which("bash") is None,
     reason="activate.local is a bash script written on Linux only",
@@ -579,9 +562,6 @@ def test_activate_local_is_idempotent(setup_env, tmp_path) -> None:
         check=True,
     ).stdout
     assert ld_path == f"{lib}:/usr/lib"
-
-
-# --- rocm-libraries checkout -------------------------------------------------
 
 
 def _git(*args, cwd=None):
@@ -790,8 +770,6 @@ def test_a_full_checkout_is_not_made_sparse(
     assert (rocm_libraries / "projects/other/big.bin").is_file()
     assert not setup._rocm_libraries_is_sparse()
 
-
-# --- AITER -------------------------------------------------------------------
 
 _AITER_TAG = "v0.1.28.post1"
 
@@ -1039,9 +1017,6 @@ def test_install_aiter_reads_the_hip_version_from_the_toolchain(
         assert env["ROCM_PATH"] == str(libraries)
 
 
-# --- venv reuse ----------------------------------------------------------------
-
-
 def _fake_venv(setup_env, venv_dir: Path) -> None:
     python = setup_env.venv_python(venv_dir)
     python.parent.mkdir(parents=True, exist_ok=True)
@@ -1187,9 +1162,6 @@ def test_fresh_torch_install_records_its_source(
     other.installed_torch_mode = "rocm"
     with pytest.raises(SystemExit):
         other.install_torch()
-
-
-# --- ROCm nightly selection (Quartz) ----------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -1580,9 +1552,6 @@ def test_missing_toolchain_is_installed_at_the_recorded_rocm_version(
             "https://index.invalid/",
         )
     ]
-
-
-# --- Checked-in rocm-pin.json & Quartz -> TheRock -> rocm-libraries ---------
 
 
 def test_rocm_install_defaults_to_rocm_pin_without_network(
@@ -2105,9 +2074,6 @@ def test_rejected_rerun_keeps_the_venv_activate_local(
     assert activate_local.read_text() == "export ROCM_PATH=/wheel/prefix\n"
 
 
-# --- --reuse-artifacts bindings check ----------------------------------------
-
-
 def _reuse_setup(setup_env, tmp_path):
     """A --reuse-artifacts Setup over a real venv and a prefix holding hipDNN."""
     prefix = tmp_path / "install"
@@ -2317,9 +2283,6 @@ def test_rocm_reuse_does_not_install_missing_toolchain(
 
     with pytest.raises(SystemExit):
         _ = setup.toolchain_prefix
-
-
-# --- --reuse-artifacts preflight and main() failure reporting ----------------
 
 
 def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path) -> None:

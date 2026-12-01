@@ -235,11 +235,6 @@ def derive_throughputs(
     return tflops, gbytes
 
 
-# ---------------------------------------------------------------------------
-# Convenience wrappers used by tests that want a single-call surface.
-# ---------------------------------------------------------------------------
-
-
 def list_unsupported_node_types(graph_json: Dict[str, Any]) -> List[str]:
     """Return node type strings present in the graph that have no handler.
 

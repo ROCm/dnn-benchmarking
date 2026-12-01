@@ -101,7 +101,7 @@ class TestResolveRocmTool:
     ):
         """If $ROCM_PATH/bin/<tool> doesn't exist, fall back to PATH so the
         tool is still usable on hosts where the layout differs."""
-        monkeypatch.setenv("ROCM_PATH", str(tmp_path))  # tmp_path/bin doesn't exist
+        monkeypatch.setenv("ROCM_PATH", str(tmp_path))
         monkeypatch.setattr(
             _tool_resolver.shutil,
             "which",
@@ -131,7 +131,7 @@ class TestResolveRocmTool:
         """A non-executable file at $ROCM_PATH/bin/<tool> shouldn't be picked.
         Otherwise a stray data file would mask a working PATH binary."""
         rocm_tool = fake_rocm_root / "rocprofv3"
-        rocm_tool.write_text("not executable")  # no +x bit
+        rocm_tool.write_text("not executable")
         os.chmod(rocm_tool, 0o600)
         monkeypatch.setattr(
             _tool_resolver.shutil,
@@ -155,7 +155,7 @@ class TestResolveRocmTool:
         from dnn_benchmarking.metrics._diagnostic import reset as reset_warn_once
 
         reset_warn_once()
-        monkeypatch.setenv("ROCM_PATH", str(tmp_path))  # tmp_path/bin missing
+        monkeypatch.setenv("ROCM_PATH", str(tmp_path))
         monkeypatch.setattr(
             _tool_resolver.shutil,
             "which",

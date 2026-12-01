@@ -78,7 +78,7 @@ class TestReadTotalRam:
         assert machine_info._read_total_ram_gb() == 48.0
 
     def test_meminfo_fallback_kib_to_gib(self, monkeypatch):
-        monkeypatch.setitem(sys.modules, "psutil", None)  # import fails
+        monkeypatch.setitem(sys.modules, "psutil", None)
         meminfo = "MemTotal:       50331648 kB\nMemFree:        1024 kB\n"
         with patch("builtins.open", mock_open(read_data=meminfo)):
             assert machine_info._read_total_ram_gb() == 48.0

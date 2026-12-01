@@ -1481,11 +1481,6 @@ def _philox_scale(probability: float) -> float:
     return float(one / (one - torch.tensor(probability, dtype=torch.float32)))
 
 
-# -----------------------------------------------------------------------------
-# Operation Handlers
-# -----------------------------------------------------------------------------
-
-
 @register_handler("SdpaAttributes")
 def compile_sdpa(
     node: Dict[str, Any],
