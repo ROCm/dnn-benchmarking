@@ -434,8 +434,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "run every graph through one engine in this process: one handle, only "
-        "the plugin under test loaded, warm caches (requires one -e and "
+        "benchmark one hipDNN engine with a warm handle when possible; untuned "
+        "MIOPEN_ENGINE rows still use fresh processes (requires one -e and "
         "--plugin-path naming the plugin library file)",
     ),
     _choice_option(

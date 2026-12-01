@@ -618,11 +618,10 @@ name to find the engine kernel.
 
 ## Fast mode
 
-With `--fast`, every graph of the run uses the same hipDNN handle, the same
-loaded plugin and the kept OOTB selection state of the work directory (the
-tuned state with `--autotune`; see
-[usage.md](usage.md#fast-mode---fast)). This changes what some numbers of a
-graph include:
+Untuned `MIOPEN_ENGINE` rows use a fresh process and selection state even
+with `--fast`. For other rows, `--fast` keeps the hipDNN handle, plugin, and
+selection state across graphs (see [usage.md](usage.md#fast-mode---fast)).
+For those rows, this changes what some numbers include:
 
 - `build_ms` is not the same build in the two modes. The prime builds the
   plan of the graph itself, untimed. A normal run primes before every graph,
@@ -654,12 +653,12 @@ The work directory keeps two selection states (see
 [usage.md](usage.md#work-directory---benchmark-work-dir)).
 `--autotune` runs, runs with a true `HIPDNN_FORCE_BENCHMARKING` in the
 environment, and the tuned runs of `--oracle` read and extend
-`<work>/tuned`. PyTorch, deterministic MIOpen, and `--fast` still use
-`<work>/ootb` when untuned. Outside `--fast` and tuning modes, each
-`MIOPEN_ENGINE` row starts from an empty user Find database and hipDNN
-cache in its own process. When MIOpen needs measured Find, it runs it
-independently of other rows. Installed Find records and Find mode settings
-still apply. Row wall time includes child startup and data transfer.
+`<work>/tuned`. Untuned PyTorch and deterministic MIOpen use `<work>/ootb`.
+Each untuned `MIOPEN_ENGINE` row starts from an empty user Find database
+and hipDNN cache in its own process, even with `--fast`. If MIOpen needs
+measured Find, it runs independently of other rows. Installed Find records
+and Find mode settings still apply. Row wall time includes child startup
+and data transfer.
 
 When a mode reuses state, the Find results and rankings of earlier commands
 can skip setup work. In such a warm run:

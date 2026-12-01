@@ -17,9 +17,9 @@ Layout of ``--benchmark-work-dir`` (default :func:`work_dir`)::
       graph-store/           local copy of each graph store prefix (-g s3://...),
         <bucket>/<prefix>/   kept: a sync downloads only new or changed objects
 
-The command uses OOTB state when it does not tune, ``--fast`` included.
-Outside ``--fast``, each untuned ``MIOPEN_ENGINE`` row instead starts a child
-with empty selection state. Tuned state serves ``--autotune``, a true
+Untuned rows normally use the command's OOTB state. Each untuned
+``MIOPEN_ENGINE`` row instead starts a child with empty selection state,
+including with ``--fast``. Tuned state serves ``--autotune``, a true
 ``HIPDNN_FORCE_BENCHMARKING`` in the environment (:func:`benchmarks_kernels`),
 and the tuned runs of ``--oracle`` (``execution.oracle``).
 With ``--fresh-state``, the command uses temporary state instead of the kept
@@ -90,12 +90,10 @@ class SelectionState:
         }
 
 
-def isolates_miopen_row(engine_id: int, *, fast: bool, autotune: bool) -> bool:
+def isolates_miopen_row(engine_id: int, *, autotune: bool) -> bool:
     """Use independent selection for the default MIOpen engine, not DET."""
     # hipDNN's FNV-1a-64 ID of "MIOPEN_ENGINE", including for discovered rows.
-    return engine_id == 0x15B46865C717A122 and not (
-        fast or benchmarks_kernels(autotune)
-    )
+    return engine_id == 0x15B46865C717A122 and not benchmarks_kernels(autotune)
 
 
 def work_dir(benchmark_work_dir: Optional[str]) -> Path:

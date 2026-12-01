@@ -1637,8 +1637,9 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
     assert "discover" not in fake.events
 
 
+@pytest.mark.parametrize("fast", [False, True], ids=["default", "fast"])
 def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
-    fake, tmp_path, monkeypatch
+    fake, tmp_path, monkeypatch, fast
 ):
     """Model MIOpen's process-local DB path at the child process boundary."""
     from dnn_benchmarking.cli.main import _configure_cache_env
@@ -1659,6 +1660,9 @@ def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
     parent_db = work / "ootb" / "miopen-user-db"
     record = "gpu.ufdb.txt"
     writes = []
+    if fast:
+        # Fast mode does not run a reference; seed a record from a prior run.
+        (parent_db / record).write_text("pytorch\n")
 
     def pytorch_find(ctx, role):
         db = Path(os.environ[db_var])
@@ -1707,7 +1711,11 @@ def time_row(ctx, handle, primer, engine, name, version, plugin, *, save_outputs
     row.ootb.workspace_bytes = 70 if found else 42
     return row
 
-sys.modules["hipdnn_frontend"] = types.SimpleNamespace(Handle=Handle, destroy_handle=lambda h: None)
+sys.modules["hipdnn_frontend"] = types.SimpleNamespace(
+    Handle=Handle, destroy_handle=lambda h: None,
+    set_engine_plugin_paths=lambda paths, mode: None,
+    PluginLoadingMode=types.SimpleNamespace(ABSOLUTE=0),
+)
 child.initialize_pip_rocm_runtime = child.is_amdsmi_available = lambda: None
 child._time_hipdnn_row = time_row
 sys.exit(child.main(pathlib.Path(sys.argv[1])))
@@ -1727,45 +1735,65 @@ sys.exit(child.main(pathlib.Path(sys.argv[1])))
 
     monkeypatch.setattr(miopen_ootb, "run_capped", run_find)
     monkeypatch.setattr(profiling_orchestrator, "run_profiling_passes", profile)
-    graph = suite_runner.run_graph(
-        PATH,
-        GRAPH,
-        TENSORS,
-        SuiteConfig(
-            engine_filter=[engine, engine],
-            validation=ValidationConfig(provider="pytorch", precision=NATIVE),
-            metrics=MetricsConfig(perf=True),
-        ),
-        Reporter(io.StringIO()),
-        [
-            suite_runner.hipdnn_planner(_Handle({engine: "MIOPEN_ENGINE"})),
-            # Exercise a timed PyTorch row after the two hipDNN rows too.
-            lambda *a: suite_runner.RuntimePlan(
-                "pytorch", rows=lambda ctx: [pytorch_find(ctx, "engine")[0]]
-            ),
-        ],
+    planner = suite_runner.hipdnn_planner(
+        _Handle({engine: "MIOPEN_ENGINE"}), prime_once=fast
     )
+    reporter = Reporter(io.StringIO())
+    if fast:
+        plugin = tmp_path / "plugin.so"
+        plugin.touch()
+        config = SuiteConfig(engine_filter=[engine], fast=True, plugin_paths=[plugin])
+        rows = [
+            suite_runner.run_graph(
+                PATH, GRAPH, TENSORS, config, reporter, [planner]
+            ).results[0]
+            for _ in range(2)
+        ]
+        assert [r.verdict for r in rows] == ["unchecked", "unchecked"]
+        assert profiles == []
+        assert writes == []
+        assert (parent_db / record).read_text() == "pytorch\n"
+    else:
+        graph = suite_runner.run_graph(
+            PATH,
+            GRAPH,
+            TENSORS,
+            SuiteConfig(
+                engine_filter=[engine, engine],
+                validation=ValidationConfig(provider="pytorch", precision=NATIVE),
+                metrics=MetricsConfig(perf=True),
+            ),
+            reporter,
+            [
+                planner,
+                # Exercise a timed PyTorch row after the two hipDNN rows too.
+                lambda *a: suite_runner.RuntimePlan(
+                    "pytorch", rows=lambda ctx: [pytorch_find(ctx, "engine")[0]]
+                ),
+            ],
+        )
+        assert [r.verdict for r in graph.results] == [
+            "reference",
+            "passed",
+            "passed",
+            "unchecked",
+        ]
+        rows = graph.results[1:3]
+        assert profiles == [(db, "independent find") for db in snapshots]
+        assert writes == [(parent_db, "reference"), (parent_db, "engine")]
+        assert (parent_db / record).read_text() == "pytorch\npytorch\n"
 
-    assert [r.verdict for r in graph.results] == [
-        "reference",
-        "passed",
-        "passed",
-        "unchecked",
-    ]
-    assert [r.ootb.workspace_bytes for r in graph.results[1:3]] == [42, 42]
+    assert [r.ootb.workspace_bytes for r in rows] == [42, 42]
     assert len(set(snapshots)) == 2 and parent_db not in snapshots
-    assert profiles == [(db, "independent find") for db in snapshots]
     assert all(not db.exists() for db in snapshots)
-    assert writes == [(parent_db, "reference"), (parent_db, "engine")]
-    assert (parent_db / record).read_text() == "pytorch\npytorch\n"
 
 
 @pytest.mark.parametrize(
     "engine_name, fast, autotune, force",
     [
         ("MIOPEN_ENGINE_DETERMINISTIC", False, False, "0"),
-        ("MIOPEN_ENGINE", True, False, "0"),
-        ("MIOPEN_ENGINE", False, True, "0"),
+        ("MIOPEN_ENGINE_DETERMINISTIC", True, False, "0"),
+        ("MIOPEN_ENGINE", True, True, "0"),
         ("MIOPEN_ENGINE", False, False, "1"),
     ],
 )

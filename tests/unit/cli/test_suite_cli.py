@@ -728,15 +728,14 @@ def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> N
 
 
 def _engine_main(tmp_path, n_graphs: int, *extra: str) -> int:
-    """Run ``dnn-benchmark -e MIOPEN_ENGINE`` on ``n_graphs`` copies of the
-    sample, with a plugin library file."""
+    """Run the deterministic MIOpen engine on copies of the sample graph."""
     plugin = tmp_path / "libmiopen_plugin.so"
     plugin.write_bytes(b"")
     graphs = _graphs(tmp_path, n_graphs)
     return cli_main(
         [
             *("--graph", *map(str, graphs)),
-            *("-e", "MIOPEN_ENGINE", "--plugin-path", str(plugin)),
+            *("-e", "MIOPEN_ENGINE_DETERMINISTIC", "--plugin-path", str(plugin)),
             *extra,
         ]
     )
@@ -898,7 +897,8 @@ def test_handle_is_destroyed_while_the_ootb_state_exists(
 ) -> None:
     """The hipDNN handle (and its MIOpen handle) is destroyed before the
     command's OOTB state is removed, also when an error escapes the run."""
-    calls = _fake_hipdnn(monkeypatch, loaded=(0x15B46865C717A122,))
+    engine = create_parser().parse_args(["-e", "MIOPEN_ENGINE_DETERMINISTIC"]).engine[0]
+    calls = _fake_hipdnn(monkeypatch, loaded=(engine,))
     monkeypatch.setattr(runtimes, "run_graph", lambda *a: _graph(a[0], [_passed()]))
     if probe_fails:
 

@@ -97,7 +97,7 @@ in the same way.
 | `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner in the tuned state of the work directory. See [Kernel selection](#kernel-selection---autotune). |
 | `--benchmark-work-dir PATH` | `$DNN_BENCH_WORKSPACE/work`, else `$XDG_CACHE_HOME/dnn-benchmark/work`, else `<system temp dir>/dnn-benchmark-<user>/work` | Work directory for the caches and the kernel-selection state. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.benchmark_work_dir`. |
 | `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
-| `--fast`, `--no-fast` | off | Run every graph through one hipDNN engine in this process, keeping handle and plugin state across graphs. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
+| `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle when possible. Untuned `MIOPEN_ENGINE` rows still use fresh processes and selection state. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
@@ -756,13 +756,13 @@ The work directory holds the caches and the kernel-selection state:
   later command with the same work directory reuses the hipDNN rankings and
   the MIOpen find results that earlier tuned runs saved.
 - Untuned rows normally use `ootb/`, which preserves Find records across
-  commands. This includes PyTorch, `MIOPEN_ENGINE_DETERMINISTIC`, and `--fast`.
+  commands. This includes PyTorch and `MIOPEN_ENGINE_DETERMINISTIC`.
   Tuned rows do not write to `ootb/`.
-- Outside `--fast` and tuning modes, each `MIOPEN_ENGINE` row starts in a
-  child process with an empty user Find database and hipDNN cache. When
-  MIOpen needs measured Find, the row runs it independently. It never
-  reuses another row's selection. MIOpen still honors the installed Find
-  database and the caller's Find mode. Compile caches remain shared.
+- Each untuned `MIOPEN_ENGINE` row starts in a child process with an empty
+  user Find database and hipDNN cache, even with `--fast`. When MIOpen needs
+  measured Find, the row runs it independently of other rows. MIOpen still
+  honors the installed Find database and the caller's Find mode. Compile
+  caches remain shared.
 - `--fresh-state` replaces the kept selection state with temporary state
   for one command. Non-isolated rows share that state. Each tuned `--oracle`
   child also gets fresh state. Use this option for cold first-run numbers
@@ -806,16 +806,18 @@ value in the environment without `--autotune`.
 
 ## Fast mode (`--fast`)
 
-`--fast` runs every graph through one engine in the `dnn-benchmark` process.
-It keeps the engine state between graphs and opts out of per-row MIOpen
-isolation. Use it to time a large set of graphs on one engine.
+`--fast` benchmarks a single engine. For engines that reuse selection
+state, `--fast` keeps the handle and plugin loaded between graphs.
+Untuned `MIOPEN_ENGINE` is an exception: each row still uses a fresh child
+process and an empty user Find database and hipDNN cache. It does not get
+the warm-handle speedup.
 
 ```bash
-dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
+dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE_DETERMINISTIC \
   --plugin-path "$ROCM_PATH/lib/hipdnn_plugins/engines/libmiopen_plugin.so"
 ```
 
-What the tool does:
+For engines that reuse selection state, the tool does the following:
 
 1. It loads only the plugin library that `--plugin-path` names: the plugin
    that provides the selected engine. hipDNN loads no other plugin. A plugin
@@ -858,7 +860,8 @@ Requirements and limits:
   its winner.
 - The timing settings (`--warmup`, `--iters`, the stall gate) and the GPU
   clock samples stay as configured.
-- A crash in one graph ends the run. Only the last periodic result write
+- A crash in an isolated MIOpen child reports an error for its row. A crash
+  in the suite process ends the run. Only the last periodic result write
   survives (at most every 10 s, after a graph ends), with
   `run.complete = false`. Graphs that finished after that write, or every
   graph of a run that crashes within its first 10 s, are not in the file.

@@ -72,7 +72,7 @@ the keys below.
 | `reference_precision` | string or null | `--reference-precision` (`float64` or `native`). `null` when validation is off. Each row's `correctness.reference_precision` gives the reference that the row met. |
 | `oracle` | bool | `--oracle`. |
 | `autotune` | bool | `--autotune`. |
-| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. It holds the compile caches and kept selection state (`ootb/` and `tuned/`). Default untuned `MIOPEN_ENGINE` rows use independent temporary selection state unless `--fast` is set. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
+| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. It holds the compile caches and kept selection state (`ootb/` and `tuned/`). Untuned `MIOPEN_ENGINE` rows use independent temporary selection state, even with `--fast`. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
 | `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |

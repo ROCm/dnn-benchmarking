@@ -191,11 +191,11 @@ Rules that keep the design intact:
   `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
   a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
   child use the kept `<work>/tuned` state; every other
-  run, `--fast` included, starts with the kept `<work>/ootb` state.
-  `--fresh-state` replaces the kept state for the command. Outside `--fast`
-  and tuning modes, each `MIOPEN_ENGINE` row runs in a child with its own
-  empty selection state. A profiling child uses the state of the row it
-  profiles and stops with exit code 2 when either variable is missing.
+  run starts with the kept `<work>/ootb` state. `--fresh-state` replaces the
+  kept state for the command. Each untuned `MIOPEN_ENGINE` row runs in a
+  child with its own empty selection state, even with `--fast`. A profiling
+  child uses the timed row's state and stops with exit code 2 when either
+  variable is missing.
 
 ## Tests
 

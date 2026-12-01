@@ -467,9 +467,8 @@ class SuiteConfig:
     #: PyTorch row); 0: none. Finite by default, so a hung search costs one
     #: row, not the run.
     oracle_timeout_s: int = 1800
-    #: Run every graph through one engine in this process: one hipDNN handle
-    #: with only the plugin under test loaded, primed once, on the kept OOTB
-    #: selection state of the work dir (``common.work_dir``). Needs one
+    #: Benchmark one engine, with only its plugin library loaded. Share a
+    #: warm handle except for isolated untuned MIOPEN_ENGINE rows. Needs one
     #: ``--engine`` and a ``--plugin-path`` that names its plugin library.
     fast: bool = False
     #: Summed device-time budget per timed loop (0 = fixed iteration count).
@@ -647,10 +646,7 @@ class SuiteConfig:
             self._check_fast()
 
     def _check_fast(self) -> None:
-        """Reject what ``--fast`` cannot do in one process with one engine.
-
-        Validation, the oracle and profiling need torch or other processes.
-        """
+        """Keep fast mode limited to timing one hipDNN engine."""
         rejected = [
             ("--validate", self.validation.enabled),
             ("--oracle", self.oracle),

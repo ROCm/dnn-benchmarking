@@ -16,7 +16,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..common.exceptions import UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
-from ..common.work_dir import env_switch_on, ootb_state, tuned_state, work_dir
+from ..common.work_dir import (
+    env_switch_on,
+    isolates_miopen_row,
+    ootb_state,
+    tuned_state,
+    work_dir,
+)
 from ..config.benchmark_config import (
     INPUT_RECIPE_VERSION,
     RuntimeName,
@@ -145,7 +151,12 @@ def run_suite_cli(
     with ExitStack() as resources:
         _report_selection_state(config, reporter)
         if config.fast:
-            reporter.info("--fast: one process, one handle for every graph")
+            if isolates_miopen_row(config.engine_filter[0], autotune=config.autotune):
+                reporter.info(
+                    "--fast: untuned MIOPEN_ENGINE uses a fresh process per row"
+                )
+            else:
+                reporter.info("--fast: one process, one handle for every graph")
         _warn_ignored_options(config, reporter)
         _apply_pytorch_environment(config, reporter, tuned=tuned_child)
         if RuntimeName.HIPDNN in config.runtimes:

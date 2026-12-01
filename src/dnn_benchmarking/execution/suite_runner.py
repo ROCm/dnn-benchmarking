@@ -1580,7 +1580,7 @@ def _run_engine_selection(
 
     def run() -> ProviderEngineResult:
         config = ctx.config
-        if isolates_miopen_row(engine_id, fast=config.fast, autotune=config.autotune):
+        if isolates_miopen_row(engine_id, autotune=config.autotune):
             from .miopen_ootb import run_isolated_row
 
             row = run_isolated_row(ctx, engine_id, name, version, plugin_path)
