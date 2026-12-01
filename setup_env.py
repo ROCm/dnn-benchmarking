@@ -1039,13 +1039,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=["rocm", "cuda"],
+        choices=["rocm", "cuda", "cpu"],
         default="rocm",
         help=(
             "Select the installation mode. Default: rocm\n"
             "  rocm: install ROCm PyTorch and build hipDNN and its plugins. "
             "Use the ROCm SDK from the PyTorch wheels by default.\n"
             "  cuda: install CUDA PyTorch and cuDNN Frontend. Skip ROCm builds.\n"
+            "  cpu: install CPU-only PyTorch and build against installed ROCm.\n"
         ),
     )
     parser.add_argument(
@@ -1114,7 +1115,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Skip building hipDNN, providers and Python bindings; use the "
             "installed hipDNN prefix and hipdnn_frontend package instead. "
-            "ROCm mode requires a prepared venv with ROCm PyTorch and no --clean. "
+            "ROCm and CPU modes require a prepared venv with a matching PyTorch "
+            "build and no --clean. "
             "CUDA needs no hipDNN bindings."
         ),
     )
@@ -1922,7 +1924,16 @@ class Setup:
     def install_torch(self) -> None:
         mode = self.mode
         arch = ""
-        if mode == "cuda":
+        if mode == "cpu":
+            index_url = self.torch_index_url or "https://download.pytorch.org/whl/cpu"
+            if self.installed_torch_mode != "missing":
+                self.require_torch_mode("cpu")
+                self.require_same_torch_source()
+                print(f"Using existing CPU-only PyTorch in {self.venv_dir}.")
+                return
+            print(f"Installing CPU-only PyTorch from {index_url}")
+            self.pip("install", "torch", "--index-url", index_url)
+        elif mode == "cuda":
             index_url = self.torch_index_url or (
                 WINDOWS_CUDA_TORCH_INDEX_URL if IS_WINDOWS else ""
             )

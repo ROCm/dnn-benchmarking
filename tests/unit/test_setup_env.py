@@ -1088,6 +1088,7 @@ def _reused_venv(setup_env, tmp_path, monkeypatch, mode, *argv, record=True):
         index_url = {
             "rocm": setup_env.ROCM_TORCH_INDEX_URL,
             "cuda": "",
+            "cpu": "https://download.pytorch.org/whl/cpu",
         }[mode]
         arch = "gfx90a" if mode == "rocm" else ""
         (setup.venv_dir / setup_env.TORCH_RECORD).write_text(
@@ -1128,12 +1129,14 @@ def test_reused_venv_keeps_torch_when_flags_match(
         ("rocm", ["--torch-index-url", "https://example.invalid/"]),
         ("rocm", ["--rocm-version", "10.3.0a20261110"]),
         ("cuda", ["--torch-index-url", "https://example.invalid/"]),
+        ("cpu", ["--torch-index-url", "https://example.invalid/"]),
     ],
     ids=[
         "rocm-other-arch",
         "rocm-other-index",
         "rocm-other-version",
         "cuda-other-index",
+        "cpu-other-index",
     ],
 )
 def test_reused_venv_refuses_a_different_explicit_torch_source(
@@ -2228,18 +2231,27 @@ def test_reuse_accepts_bindings_whose_native_libraries_do_not_load(
     setup.install_bindings()
 
 
+@pytest.mark.parametrize("mode", ["rocm", "cpu"])
 def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
-    setup_env, tmp_path, monkeypatch
+    setup_env, tmp_path, monkeypatch, mode
 ) -> None:
     prepared, prefix = _reuse_setup(setup_env, tmp_path)
+    hip = "6.4" if mode == "rocm" else None
     _installed_venv_package(
         prepared,
         "torch",
-        "from types import SimpleNamespace\nversion = SimpleNamespace(hip='6.4', cuda=None)\n",
+        f"from types import SimpleNamespace\nversion = SimpleNamespace(hip={hip!r}, cuda=None)\n",
     )
     (prepared.venv_dir / setup_env.TORCH_RECORD).write_text(
         json.dumps(
-            {"torch_index_url": setup_env.ROCM_TORCH_INDEX_URL, "gpu_arch": "gfx90a"}
+            {
+                "torch_index_url": (
+                    setup_env.ROCM_TORCH_INDEX_URL
+                    if hip
+                    else "https://download.pytorch.org/whl/cpu"
+                ),
+                "gpu_arch": "gfx90a" if hip else "",
+            }
         )
         + "\n"
     )
@@ -2266,7 +2278,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
         setup_env,
         tmp_path,
         "--mode",
-        "rocm",
+        mode,
         "--rocm-prefix",
         prefix,
         "--reuse-artifacts",
@@ -2284,7 +2296,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
 
     assert setup.run() == 0
     assert setup.env["ROCM_PATH"] == prefix
-    assert setup.get_torch_mode() == "rocm"
+    assert setup.get_torch_mode() == mode
     assert marker.read_text() == "original venv"
     assert (frontend / "__init__.py").read_text() == (
         "raise OSError('no native runtime')\n"
@@ -2342,6 +2354,9 @@ def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path) -> None:
         ("rocm", "cpu", []),
         ("rocm", "rocm", ["--gpu-arch", "gfx942"]),
         ("cuda", "cpu", []),
+        ("cpu", "cpu", ["--clean"]),
+        ("cpu", "rocm", []),
+        ("cpu", "cpu", ["--torch-index-url", "https://example.invalid/wrong"]),
     ],
 )
 def test_reuse_rejects_clean_or_mismatched_venv_without_touching_it(
@@ -2495,12 +2510,77 @@ def test_cuda_setup_install_or_reuse(
     ] == [("install", "nvidia-cudnn-frontend==1.33.0", "cuda-bindings>=12.8,<14")]
 
 
+@pytest.mark.parametrize("index", [None, "https://example.invalid/cpu"])
+def test_cpu_setup_installs_cpu_torch_and_uses_installed_rocm(
+    setup_env, tmp_path, monkeypatch, index
+):
+    prefix = tmp_path / "rocm"
+    args = ["--mode", "cpu", "--rocm-prefix", str(prefix), "--no-aiter", "-y"]
+    if index:
+        args += ["--torch-index-url", index]
+    setup = _setup(setup_env, tmp_path, *args)
+    monkeypatch.setattr(setup_env, "require_working_cmake", lambda: "cmake")
+    monkeypatch.setattr(
+        setup, "setup_venv", lambda: _fake_venv(setup_env, setup.venv_dir)
+    )
+    monkeypatch.setattr(setup, "get_torch_mode", lambda: "cpu")
+    installs, build_prefixes = [], []
+    monkeypatch.setattr(setup, "pip", lambda *a, **kw: installs.append(a))
+    monkeypatch.setattr(
+        setup,
+        "build_hipdnn",
+        lambda: build_prefixes.append(
+            (setup.select_binding_prefix(), setup.toolchain_prefix)
+        ),
+    )
+    for stage in (
+        "ensure_rocm_libraries_checkout",
+        "install_build_deps",
+        "pull_provider_artifacts",
+        "install_bindings",
+        "install_rocke_packages",
+        "install_runtime_extras",
+        "verify",
+        "report_profiling_sources",
+    ):
+        monkeypatch.setattr(setup, stage, lambda: None)
+    assert setup.run() == 0
+    assert installs == [
+        (
+            "install",
+            "torch",
+            "--index-url",
+            index or "https://download.pytorch.org/whl/cpu",
+        ),
+        ("install", "-e", str(setup_env.SCRIPT_DIR)),
+    ]
+    assert build_prefixes == [(str(prefix), str(prefix))]
+    assert json.loads((setup.venv_dir / setup_env.TORCH_RECORD).read_text()) == {
+        "torch_index_url": index or "https://download.pytorch.org/whl/cpu",
+        "gpu_arch": "",
+    }
+    assert not (setup.venv_dir / setup_env.ROCM_BUILD_RECORD).exists()
+
+
+@pytest.mark.parametrize(
+    "env_prefix, expected", [(None, "/opt/rocm"), ("/custom/rocm", "/custom/rocm")]
+)
+def test_cpu_setup_resolves_installed_rocm_without_explicit_prefix(
+    setup_env, tmp_path, env_prefix, expected
+):
+    setup = _setup(setup_env, tmp_path, "--mode", "cpu")
+    if env_prefix is None:
+        setup.env.pop("ROCM_PATH", None)
+    else:
+        setup.env["ROCM_PATH"] = env_prefix
+    assert setup.select_binding_prefix() == setup.toolchain_prefix == expected
+
+
 def test_removed_setup_mode_spellings_are_usage_errors(setup_env, tmp_path):
     workspace = tmp_path / "unused"
     for legacy in (
         ["--torch-mode", "cuda"],
         ["--mode", "hip"],
-        ["--mode", "cpu"],
         ["--mode", "none"],
         ["--mode", "existing"],
         ["--no-cudnn-frontend"],

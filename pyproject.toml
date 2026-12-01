@@ -16,7 +16,7 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
 ]
-# setup_env.py selects the ROCm or CUDA PyTorch distribution with --mode.
+# setup_env.py selects the ROCm, CUDA or CPU PyTorch distribution with --mode.
 # Keep PyTorch and vendor runtime packages out of the generic package install.
 dependencies = [
     "numpy>=1.19.0",
