@@ -511,3 +511,19 @@ def test_compare_ranked_tuned_and_reference_are_independent(tmp_path, capsys):
     code, report = _json(capsys, [filtered, b, "--by", "default", "--strict-coverage"])
     assert code == 1
     assert report["pairs"][0]["engine_a"] is None
+
+
+@pytest.mark.parametrize("by", ["best", "default", "engine", "ref"])
+def test_tuned_compare_reports_oracle_errors(tmp_path, capsys, by):
+    role = "reference" if by == "ref" else "engine"
+    timeout = _row("same", 8, role=role)
+    timeout.oracle_error = "tuned child timed out"
+    other = _row("same", 8, role=role)
+    a = _write(tmp_path, "a.json", [("g", "id", [timeout])])
+    b = _write(tmp_path, "b.json", [("g", "id", [other])])
+    _, report = _json(capsys, [a, b, "--by", by, "--mode", "tuned"])
+    (pair,) = report["pairs"]
+    assert pair["label"] == "A error"
+    assert pair["speedup"] is None
+    _, ootb = _json(capsys, [a, b, "--by", by])
+    assert ootb["pairs"][0]["speedup"] == 1.0

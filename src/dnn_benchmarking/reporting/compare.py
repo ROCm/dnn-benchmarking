@@ -130,7 +130,9 @@ def _stat(row: Dict[str, Any], metric: str) -> Tuple[Optional[float], Optional[f
     return median, (p75 - p25) / median
 
 
-def _pick(graph: Dict[str, Any], by: str, metric: str) -> Optional[Dict[str, Any]]:
+def _pick(
+    graph: Dict[str, Any], by: str, metric: str, *, tuned: bool = False
+) -> Optional[Dict[str, Any]]:
     """Row to compare for ``best``/``ref``: fastest usable positive-median row.
 
     When validation ran on this graph (any engine row has verdict ``passed``
@@ -169,6 +171,8 @@ def _pick(graph: Dict[str, Any], by: str, metric: str) -> Optional[Dict[str, Any
             if timed_failed
             else failed[0]
         )
+    if tuned:
+        return next((r for r in role_rows if r["verdict"] == "error"), None)
     return None
 
 
@@ -193,7 +197,9 @@ def _tuned_rows(graph: Dict[str, Any]) -> Dict[str, Any]:
         plan = row.get("oracle")
         verdict = row["verdict"]
         if plan is None:
-            verdict = "skipped" if verdict != "error" else verdict
+            verdict = (
+                "error" if verdict == "error" or row.get("oracle_error") else "skipped"
+            )
         elif verdict not in ("skipped", "error", "reference"):
             match = (plan.get("correctness") or {}).get("match")
             verdict = (
@@ -370,7 +376,9 @@ def compare(
                     gb, b["run"]["config"]
                 )
             else:
-                ra, rb = _pick(ga, by, metric), _pick(gb, by, metric)
+                ra, rb = _pick(ga, by, metric, tuned=mode == "tuned"), _pick(
+                    gb, by, metric, tuned=mode == "tuned"
+                )
             kind = "ref" if by == "ref" else "engine"
             if ra is not None and rb is not None and metric == "kernel":
                 _, ta, _ = _timing_meta(ra)

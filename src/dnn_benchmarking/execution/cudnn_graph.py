@@ -59,6 +59,26 @@ _UNARY = frozenset(
 _BINARY = frozenset(
     "add add_square div logical_and logical_or mul sub max min mod pow cmp_eq cmp_ge cmp_gt cmp_le cmp_lt cmp_neq relu_backward swish_backward gelu_backward gelu_approx_tanh_backward elu_backward sigmoid_backward softplus_backward tanh_backward".split()
 )
+# hipDNN names for the activation builders that cuDNN exposes.
+_ACTIVATIONS = (
+    "elu",
+    "gelu_approx_tanh",
+    "gelu",
+    "relu",
+    "sigmoid",
+    "softplus",
+    "swish",
+    "tanh",
+)
+_POINTWISE_ALIASES = {
+    **{f"{op}_fwd": op for op in _ACTIVATIONS},
+    **{f"{op}_bwd": f"{op}_backward" for op in _ACTIVATIONS},
+    "max_op": "max",
+    "min_op": "min",
+}
+# Numeric forward phases occur in hipDNN JSON. Decode the source schema,
+# not the target enum's numeric values.
+_NORM_PHASES = {0: "NOT_SET", 1: "INFERENCE", 2: "TRAINING"}
 
 
 def _reject_extra(fields, allowed, where):
@@ -70,14 +90,10 @@ def _reject_extra(fields, allowed, where):
 
 
 def _enum(enum, value):
-    try:
-        return (
-            getattr(enum, str(value).upper()) if isinstance(value, str) else enum(value)
-        )
-    except (AttributeError, ValueError, TypeError) as e:
-        raise UnsupportedGraphError(
-            f"cuDNN has no {enum.__name__} for {value!r}"
-        ) from e
+    # hipDNN and cuDNN enum ordinals can mean different things.
+    if isinstance(value, str) and value.upper() in enum.__members__:
+        return enum.__members__[value.upper()]
+    raise UnsupportedGraphError(f"cuDNN has no {enum.__name__} for {value!r}")
 
 
 def _dtype(fe, value):
@@ -142,15 +158,7 @@ def _args(values, ports, tensors, where):
 
 def _pointwise(g, ins, outs, p, tensors, common):
     mode = str(p.pop("operation", "")).lower()
-    aliases = {
-        "relu_fwd": "relu",
-        "relu_bwd": "relu_backward",
-        "swish_fwd": "swish",
-        "swish_bwd": "swish_backward",
-        "gelu_fwd": "gelu",
-        "gelu_bwd": "gelu_backward",
-    }
-    op = aliases.get(mode, mode)
+    op = _POINTWISE_ALIASES.get(mode, mode)
     n = 1 if op in _UNARY else 2 if op in _BINARY else 3 if op == "binary_select" else 0
     if not n:
         raise UnsupportedGraphError(
@@ -311,7 +319,12 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
                 and (ins if port == "in" else outs).get(port) != duplicate
             ):
                 raise UnsupportedGraphError(f"Conflicting reduction {port} tensor UID")
-        kwargs["mode"] = _enum(fe.reduction_mode, p.pop("mode"))
+        mode = p.pop("mode", None)
+        if isinstance(mode, str):
+            mode = {"MIN_OP": "MIN", "MAX_OP": "MAX"}.get(mode.upper(), mode)
+        if mode is None or isinstance(mode, str) and mode.upper() == "NOT_SET":
+            raise UnsupportedGraphError("cuDNN reduction requires a mode")
+        kwargs["mode"] = _enum(fe.reduction_mode, mode)
         if p.pop("is_deterministic", False):
             raise UnsupportedGraphError(
                 "cuDNN Python reduction cannot require determinism"
@@ -321,6 +334,13 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
         # the scale has the same rank and describes exactly those axes.
         count = p.pop("normalized_dim_count", None)
         x, scale = args[:2] if op == "layernorm" else args[1:3]
+        # FlatBuffers defaults to zero when the axes are inferred.
+        if count is not None and (
+            type(count) is not int or not 0 <= count <= len(x.dim)
+        ):
+            raise UnsupportedGraphError(
+                f"Invalid LayerNorm normalized_dim_count={count!r} for rank {len(x.dim)}"
+            )
         if count:
             expected = [1] * (len(x.dim) - count) + list(x.dim[-count:])
             if scale is None or list(scale.dim) != expected:
@@ -329,7 +349,13 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
                 )
     if op in ("rmsnorm", "layernorm"):
         phase = p.pop("forward_phase", None)
-        if phase in (None, 0, "NOT_SET", "unset"):
+        if type(phase) is int:
+            phase = _NORM_PHASES.get(phase, phase)
+        if (
+            phase is None
+            or isinstance(phase, str)
+            and phase.upper() in ("NOT_SET", "UNSET")
+        ):
             phase = "TRAINING" if len(outs) > 1 else "INFERENCE"
         kwargs["norm_forward_phase"] = _enum(fe.norm_forward_phase, phase)
     if op == "rmsnorm_backward":

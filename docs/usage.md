@@ -1160,7 +1160,8 @@ Rules:
   When a file has more than one row with the same key, the rows pair in
   order of appearance.
 - Use `--mode tuned` to compare `oracle` plans instead of `ootb`. Missing
-  tuned results are not replaced with OOTB data.
+  tuned results are not replaced with OOTB data. If no plan can be compared,
+  a failed tuning run can appear as `A error` or `B error`.
 - When validation ran on a graph (any engine row has verdict `passed` or
   `failed`), `best` selects only `passed` rows and excludes `unchecked` rows.
   When no passing row exists but a `failed` row exists, `best` reports

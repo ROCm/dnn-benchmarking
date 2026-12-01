@@ -755,10 +755,10 @@ def measure(
 
     staged: Optional[StalledRegionTimer | _CudaRegionTimer] = None
     cuda = timer == "torch" and torch_stream is not None and is_cuda_torch()
-    if cuda and not policy.stall_gate:
-        reason = policy.stall_fallback_reason or STALL_RERUN_REASON
     if reason is None:
-        if cuda:
+        if cuda and not policy.stall_gate:
+            reason = policy.stall_fallback_reason or STALL_RERUN_REASON
+        elif cuda:
             # torch.cuda.Event allocates its CUDA event on first record.
             # Keep that one-time latency out of the armed region.
             events.start()

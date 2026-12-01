@@ -82,6 +82,106 @@ def test_frontend_fusion_reuses_the_produced_tensor(frontend):
         translate(graph, fe)
 
 
+@pytest.mark.parametrize(
+    "mode, builder, arity",
+    [
+        ("tanh_fwd", "tanh", 1),
+        ("sigmoid_fwd", "sigmoid", 1),
+        ("elu_fwd", "elu", 1),
+        ("gelu_approx_tanh_fwd", "gelu_approx_tanh", 1),
+        ("softplus_fwd", "softplus", 1),
+        ("tanh_bwd", "tanh_backward", 2),
+        ("sigmoid_bwd", "sigmoid_backward", 2),
+        ("elu_bwd", "elu_backward", 2),
+        ("gelu_approx_tanh_bwd", "gelu_approx_tanh_backward", 2),
+        ("softplus_bwd", "softplus_backward", 2),
+        ("max_op", "max", 2),
+        ("min_op", "min", 2),
+    ],
+)
+def test_frontend_pointwise_schema_names(frontend, mode, builder, arity):
+    graph = json.loads((GRAPHS / "sample_add.json").read_text())
+    node = graph["nodes"][0]
+    node["inputs"] = {
+        "operation": mode,
+        **{f"in_{i}_tensor_uid": i + 1 for i in range(arity)},
+    }
+    (op,) = translate(graph, frontend).nodes
+    assert op.params["mode"] == builder
+    assert [t.uid for t in op.inputs.values()] == list(range(1, arity + 1))
+
+
+@pytest.mark.parametrize(
+    "mode, member",
+    [("MIN_OP", "MIN"), ("max_op", "MAX"), (None, None), ("NOT_SET", None)],
+)
+def test_frontend_reduction_schema_names_and_missing_mode(frontend, mode, member):
+    graph = json.loads((GRAPHS / "sample_reduction.json").read_text())
+    node = graph["nodes"][0]
+    del node["is_deterministic"]
+    del node["mode"]
+    if mode is not None:
+        node["mode"] = mode
+    if member is None:
+        with pytest.raises(UnsupportedGraphError, match="reduction.*mode"):
+            translate(graph, frontend)
+    else:
+        (op,) = translate(graph, frontend).nodes
+        assert op.params["mode"] == frontend.reduction_mode[member]
+
+
+@pytest.mark.parametrize("field", ["compute_data_type", "virtual_data_type"])
+def test_frontend_declines_unknown_integer_dtype(frontend, field):
+    graph = json.loads((GRAPHS / "sample_add.json").read_text())
+    if field == "compute_data_type":
+        graph[field] = 2  # hipDNN HALF, cuDNN DOUBLE
+    else:
+        graph["tensors"][-1].update(virtual=True, data_type=2)
+    with pytest.raises(UnsupportedGraphError, match="data_type.*2"):
+        translate(graph, frontend)
+
+
+def test_frontend_declines_integer_moe_mode(frontend):
+    graph = json.loads((GRAPHS / "sample_add.json").read_text())
+    graph["nodes"] = [
+        {
+            "type": "MoeGroupedMatmulAttributes",
+            "inputs": {"token_tensor_uid": 1, "weight_tensor_uid": 2},
+            "outputs": {"output_tensor_uid": 3},
+            "mode": 1,  # hipDNN GATHER, cuDNN NONE
+        }
+    ]
+    with pytest.raises(UnsupportedGraphError, match="moe_grouped_matmul_mode.*1"):
+        translate(graph, frontend)
+
+
+@pytest.mark.parametrize("count", [-1, 4, 1.5])
+def test_frontend_declines_layernorm_axes_outside_rank(frontend, count):
+    graph = json.loads((GRAPHS / "sample_layernorm.json").read_text())
+    source, scale, bias = graph["tensors"][:3]
+    for affine in (scale, bias):
+        affine.update(dims=source["dims"], strides=source["strides"])
+    graph["nodes"][0]["normalized_dim_count"] = count
+    with pytest.raises(UnsupportedGraphError, match="normalized_dim_count"):
+        translate(graph, frontend)
+
+
+@pytest.mark.parametrize("phase, member", [(1, "INFERENCE"), (2, "TRAINING")])
+def test_frontend_preserves_numeric_norm_phase_and_inferred_axes(
+    frontend, phase, member
+):
+    graph = json.loads((GRAPHS / "sample_layernorm.json").read_text())
+    node = graph["nodes"][0]
+    node.update(normalized_dim_count=0, forward_phase=phase)
+    for affine in graph["tensors"][1:3]:
+        affine.update(dims=[1, 1, 4], strides=[4, 4, 1])
+    if phase == 1:
+        node["outputs"] = {"y_tensor_uid": 5}
+        graph["tensors"] = graph["tensors"][:5]
+    (op,) = translate(graph, frontend).nodes
+    assert op.params["norm_forward_phase"] == frontend.norm_forward_phase[member]
+
+
 class _Declined(RuntimeError):
     pass
 
