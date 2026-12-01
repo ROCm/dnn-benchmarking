@@ -819,4 +819,3 @@ ends. The tool measures one isolated launch.
   reads page 0, so `--validate` cannot catch a kernel that ignores the page table. hipDNN
   rejects a K or V batch size (page count) that differs from the Q batch size
   (`SdpaFwdNode::pre_validate_node`). Unit tests check multi-page tables in the input generator.
-
