@@ -25,7 +25,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
-from ..common.work_dir import SelectionState, tuned_state, work_dir
+from ..common.work_dir import (
+    DEFAULT_STATE_RUNTIME,
+    SelectionState,
+    miopen_selection_mode_tag,
+    tuned_state,
+    work_dir,
+)
 from ..config.benchmark_config import SuiteConfig
 from ..metrics._diagnostic import warn_once
 from ..metrics._subprocess import run_capped
@@ -104,17 +110,24 @@ def _set_throughputs(oracle: OracleResult, row: ProviderEngineResult) -> None:
 
 
 def _tuned_state(
-    config: SuiteConfig, fresh_root: Optional[Path] = None
+    config: SuiteConfig,
+    fresh_root: Optional[Path] = None,
+    *,
+    runtime: str = DEFAULT_STATE_RUNTIME,
 ) -> SelectionState:
-    """The tuned selection state, created.
+    """The tuned selection state for ``runtime``, created.
 
     When ``config.fresh_state`` is set and ``fresh_root`` is supplied, create
     an isolated empty selection state inside the child's temporary directory
-    instead of reusing the persistent ``<work>/tuned`` state.
+    instead of reusing the persistent ``<work>/tuned/<runtime>`` state.
     """
     if config.fresh_state and fresh_root is not None:
         return SelectionState.under(fresh_root / "tuned-state").create()
-    return tuned_state(work_dir(config.benchmark_work_dir)).create()
+    return tuned_state(
+        work_dir(config.benchmark_work_dir),
+        runtime=runtime,
+        mode_tag=miopen_selection_mode_tag(),
+    ).create()
 
 
 def _child_failure(proc: "subprocess.CompletedProcess[str]") -> str:
@@ -182,7 +195,7 @@ def _hipdnn_tuned_env(
     inherited ``HIPDNN_DISABLE_CACHE`` stays as it is."""
     env = dict(os.environ)
     env.update(TUNED_CHILD_ENV)
-    env.update(_tuned_state(config, fresh_root).env())
+    env.update(_tuned_state(config, fresh_root, runtime="hipdnn").env())
     return env
 
 
@@ -425,6 +438,8 @@ def _pytorch_tuned_argv(
         str(graph_path),
         "--warmup",
         str(config.warmup_iters),
+        "--warmup-ms",
+        str(config.warmup_ms),
         "--iters",
         str(config.benchmark_iters),
         "--min-time-ms",
@@ -491,7 +506,8 @@ def _run_pytorch_tuned_child(
                 ),
                 timeout_s,
                 env=tuned_subprocess_env(
-                    state_dir, _tuned_state(config, Path(state_dir))
+                    state_dir,
+                    _tuned_state(config, Path(state_dir), runtime="pytorch"),
                 ),
             )
         except subprocess.TimeoutExpired:

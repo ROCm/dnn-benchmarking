@@ -57,6 +57,7 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
     # Fixed count: the executor needs a policy, but nothing is timed.
     policy = TimingPolicy(
         warmup_iters=args.warmup,
+        warmup_ms=0.0,
         iters=args.iters,
         min_time_ms=0.0,
         cache_mode="rotate" if n_rot > 1 else "warm",

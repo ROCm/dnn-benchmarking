@@ -40,6 +40,7 @@ RUN_CONFIG_KEYS = (
     "engine_filter",
     "plugin_paths",
     "warmup_iters",
+    "warmup_ms",
     "iters",
     "min_time_ms",
     "cache_mode",

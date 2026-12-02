@@ -313,28 +313,36 @@ from `post_padding`). For these graphs:
 
 ## Warmup
 
-`--warmup N` (default 10) is a launch count, not a time budget. The priming
-launches are part of the count. The remaining `N - 1` launches (`N - 2` for
-the PyTorch runtime) go through the timed-iteration path: the same mode
-(`staged` or `events`), the same per-iteration sync and, in `cold` mode, the
-same flush. The tool discards their samples.
+`--warmup N` (default 10) sets the minimum untimed launch count, and
+`--warmup-ms MS` (default 25.0) sets the minimum device warmup time in
+milliseconds (`0` restores fixed-count warmup). The priming launches count
+toward `--warmup`. After priming, `measure()` runs iterations through the
+timed-iteration path—the same mode (`staged` or `events`), the same
+per-iteration sync and, in `cold` mode, the same flush—and discards their
+samples until both `--warmup` launches and `--warmup-ms` of device warmup time
+have elapsed (capped at `max(10000, --warmup)` launches; in `cold` mode,
+warmup wall time also satisfies `--warmup-ms` so slow cache flushes on tiny
+kernels do not stall).
 
-Thus the GPU clocks and the caches reach the state of the timed loop before
-the first sample. Back-to-back warmup launches do not do this: the timed loop
-syncs after each launch, so the clocks can change at the start of the loop.
-On MI210 (`sample_conv_fwd`, 100 iterations), back-to-back warmup gave a
-kernel CV of 9.7 % and a maximum of 50.6 us (2 x median). Warmup through the
-timed path gave a CV of 0.95 % and a maximum of 26.2 us. The median did not
-change (25.4 to 25.6 us).
+Running the target graph's own timed path for a fixed minimum time budget
+brings GPU clocks (DPM P-states) and caches to the timed loop's steady state
+uniformly across fast and slow GPUs and across short and long graphs.
+Back-to-back warmup launches do not do this: the timed loop syncs after each
+launch, so clocks can shift at the start of the loop. On MI210
+(`sample_conv_fwd`, 100 iterations), back-to-back warmup gave a kernel CV of
+9.7 % and a maximum of 50.6 us (2 x median); warmup through the timed path
+gave a CV of 0.95 % and a maximum of 26.2 us.
 
 `timing.warmup_iters` is the number of untimed launches that actually ran
-inside `measure()`. Outside block mode it is `max(priming launches, --warmup)`:
-priming is 1 launch for hipDNN, 2 for torch-driven runtimes (PyTorch, rocKE
-and AITER: first call plus host-sync probe), and 3 when the probe finds a host
-sync and runs the launch again. `timing.requested_warmup_iters` records the
-requested `--warmup` separately. In block mode `warmup_iters` is the priming
-launches plus `--warmup` for every sample, the discarded first sample included.
-
+inside `measure()`, `timing.requested_warmup_iters` records `--warmup`,
+`timing.requested_warmup_ms` records `--warmup-ms`, and `timing.warmup_time_ms`
+records the summed device time of the measured-path warmups. Priming is 1
+launch for hipDNN, 2 for torch-driven runtimes (PyTorch, rocKE and AITER:
+first call plus host-sync probe), and 3 when the probe finds a host sync and
+runs the launch again. In `block` mode, when `--warmup-ms > 0`, `measure()`
+runs pre-warmup batches before the block sampling loop; `warmup_iters`
+includes priming, pre-warmup batches, and the `--warmup` launches before every
+sample (including the discarded first sample).
 ## Event-span overhead
 
 `kernel_med` is a **device event span** (stop event minus start event), not a

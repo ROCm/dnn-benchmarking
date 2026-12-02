@@ -11,6 +11,11 @@ from typing import Any, Callable, Dict, List, Optional
 from ..common import torch_support
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import RuntimeName, SuiteConfig
+from ..execution.pytorch_worker import (
+    PyTorchWorker,
+    PyTorchWorkerError,
+    needs_isolated_pytorch,
+)
 from ..execution.suite_runner import (
     GraphPlanner,
     aiter_planner,
@@ -18,6 +23,7 @@ from ..execution.suite_runner import (
     cudnn_planner,
     hipdnn_planner,
     pytorch_plan,
+    pytorch_worker_planner,
     rocke_planner,
     rocke_session,
     run_graph,
@@ -61,7 +67,15 @@ def start_runtime(
     _check_plugin_paths(config)
     if RuntimeName.HIPDNN in config.runtimes:
         hipdnn, load_error = _load_hipdnn_bindings()
-    _check_reference_provider(config)
+    pytorch_worker: Optional[PyTorchWorker] = None
+    if needs_isolated_pytorch(config):
+        try:
+            pytorch_worker = PyTorchWorker(config)
+            resources.enter_context(pytorch_worker)
+        except PyTorchWorkerError as e:
+            raise RuntimeStartupError(str(e), exit_code=e.exit_code) from e
+    else:
+        _check_reference_provider(config)
     planners: List[GraphPlanner] = []
     for runtime in config.runtimes:
         if runtime is RuntimeName.HIPDNN:
@@ -69,10 +83,22 @@ def start_runtime(
             if handle is not None:
                 resources.callback(hipdnn.destroy_handle, handle)
             planners.append(hipdnn_planner(handle, prime_once=config.fast))
+        elif runtime is RuntimeName.PYTORCH and pytorch_worker is not None:
+            planners.append(pytorch_worker_planner(pytorch_worker))
         elif runtime is RuntimeName.CUDNN:
             planners.append(_start_cudnn(reporter, resources))
         else:
             planners.append(_STARTERS[runtime](config, reporter))
+    if pytorch_worker is not None:
+        return lambda path, graph_json, infos: run_graph(
+            path,
+            graph_json,
+            infos,
+            config,
+            reporter,
+            planners,
+            pytorch_worker=pytorch_worker,
+        )
     return lambda path, graph_json, infos: run_graph(
         path, graph_json, infos, config, reporter, planners
     )

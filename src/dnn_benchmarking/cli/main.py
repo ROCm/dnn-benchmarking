@@ -12,20 +12,30 @@ from typing import List, Optional, Sequence
 from ..common.exceptions import GraphLoadError
 from ..common.work_dir import (
     COMPILE_CACHE_SUBDIRS,
+    DEFAULT_STATE_RUNTIME,
     FRESH_STATE_PREFIX,
     SelectionState,
     benchmarks_kernels,
     graph_store_cache,
+    miopen_selection_mode_tag,
     ootb_state,
+    state_runtime_for,
     tuned_state,
     work_dir,
 )
+from ..config.benchmark_config import parse_runtimes
 from .config_file import apply_config_file
 from .parser import create_parser
 
 
 def _configure_cache_env(
-    work: Path, *, tuned: bool, fresh: bool, replace_compile_caches: bool
+    work: Path,
+    *,
+    tuned: bool,
+    fresh: bool,
+    replace_compile_caches: bool,
+    runtime: str = DEFAULT_STATE_RUNTIME,
+    mode_tag: Optional[str] = None,
 ) -> List[tempfile.TemporaryDirectory[str]]:
     """Point the caches and the selection state into the work directory.
 
@@ -36,8 +46,9 @@ def _configure_cache_env(
       replace inherited values when ``replace_compile_caches``.
     - With ``fresh``, the selection state is a new, empty directory in the
       system temporary directory, removed when the command ends. Otherwise
-      it is ``<work>/tuned`` with ``tuned``, else ``<work>/ootb``; both are
-      kept across commands. The state replaces inherited values.
+      it is ``<work>/tuned/<runtime>[/<mode_tag>]`` with ``tuned``, else
+      ``<work>/ootb/<runtime>[/<mode_tag>]``; both are kept across commands.
+      The state replaces inherited values.
 
     MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process, so every graph of
     the run shares the state. Must run before any GPU runtime initialises.
@@ -59,9 +70,9 @@ def _configure_cache_env(
             lifetimes.append(run_dir)
             state = SelectionState.under(Path(run_dir.name)).create()
         elif tuned:
-            state = tuned_state(work).create()
+            state = tuned_state(work, runtime=runtime, mode_tag=mode_tag).create()
         else:
-            state = ootb_state(work).create()
+            state = ootb_state(work, runtime=runtime, mode_tag=mode_tag).create()
     except OSError as e:
         raise ValueError(f"benchmark work dir {work}: {e}") from e
     os.environ.update(state.env())
@@ -89,6 +100,18 @@ def _check_inherited_selection_state() -> None:
         )
 
 
+def _selected_state_runtime(args, tuned_child: bool) -> str:
+    if tuned_child:
+        return "pytorch"
+    raw = getattr(args, "runtime", None)
+    if not raw:
+        return DEFAULT_STATE_RUNTIME
+    try:
+        return state_runtime_for(parse_runtimes(raw))
+    except ValueError:
+        return DEFAULT_STATE_RUNTIME
+
+
 def _configure_work_dir(
     args, tuned_child: bool
 ) -> List[tempfile.TemporaryDirectory[str]]:
@@ -107,6 +130,8 @@ def _configure_work_dir(
         tuned=tuned_child or benchmarks_kernels(bool(args.autotune)),
         fresh=bool(args.fresh_state),
         replace_compile_caches=work_arg is not None and not tuned_child,
+        runtime=_selected_state_runtime(args, tuned_child),
+        mode_tag=miopen_selection_mode_tag(),
     )
 
 

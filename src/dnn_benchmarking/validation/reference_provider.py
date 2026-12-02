@@ -9,8 +9,8 @@ enabling validation of GPU execution against known-correct implementations.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Type
-
 from ..config.benchmark_config import ReferencePrecision
 
 if TYPE_CHECKING:
@@ -37,15 +37,20 @@ class ReferenceOutput:
     tensor_uid: int
     device_data: Optional[Any] = None
     precision: str = ReferencePrecision.NATIVE.value
+    data_path: Optional[Path] = None
 
     def host_data(self) -> "np.ndarray":
         """Return the values as a dense host array in the validation representation.
 
-        A device-only reference is copied to the host on each call and the
+        A device-only or file-backed reference is loaded on each call and the
         copy is not kept, so the host holds it only during one comparison.
         """
         if self.data is not None:
             return self.data
+        if self.data_path is not None:
+            import numpy as np
+
+            return np.load(self.data_path)
         from ..execution.pytorch_buffer_manager import host_numpy
 
         return host_numpy(self.device_data)

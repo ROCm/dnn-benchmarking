@@ -57,7 +57,8 @@ the keys below.
 | `runtimes` | array of string or null | Every selected runtime in run order, for example `["hipdnn", "rocke"]` for `--runtime hipdnn,rocke`. `null` in files written before this key. |
 | `engine_filter` | array of string or null | `--engine` selections as hex engine IDs (same format as `engine.id`). `null` means all discovered engines. |
 | `plugin_paths` | array of string or null | Plugin directories. `null` for `--runtime pytorch`, `--runtime aiter` and `--runtime pytorch,aiter`. With `--runtime rocke`, the directories whose rocKE descriptors give the variant rows. |
-| `warmup_iters` | int | `--warmup`. |
+| `warmup_iters` | int | `--warmup` (minimum untimed warmup launches). |
+| `warmup_ms` | float | `--warmup-ms` (minimum device warmup time in ms; `0` = fixed count). |
 | `iters` | int | `--iters` (minimum timed iterations). |
 | `min_time_ms` | float | `--min-time-ms`. `0` means exactly `iters` samples. |
 | `cache_mode` | string | `warm`, `cold` (read-only capacity sweep), or `rotate` (rotating I/O buffer sets). |
@@ -74,8 +75,8 @@ the keys below.
 | `reference_precision` | string or null | `--reference-precision` (`float64` or `native`). `null` when validation is off. Each row's `correctness.reference_precision` gives the reference that the row met. |
 | `oracle` | bool | `--oracle`. |
 | `autotune` | bool | `--autotune`. |
-| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. Without `--fresh-state`, runs use its kept selection state (`ootb/`, or `tuned/` for `--autotune` and for a true `HIPDNN_FORCE_BENCHMARKING` in the environment), so they can be warm. `--oracle` tuned runs use `tuned/`, or a fresh temporary state when `--fresh-state` is set. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
-| `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
+| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. Without `--fresh-state`, runs use its kept per-runtime selection state (`ootb/<runtime>/`, or `tuned/<runtime>/` for `--autotune` and for a true `HIPDNN_FORCE_BENCHMARKING`, scoped further when `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE` is set). `--oracle` tuned runs use `tuned/<runtime>/`, or a fresh temporary state when `--fresh-state` is set. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
+| `fresh_state` | bool | `--fresh-state`: the command, its isolated PyTorch worker (if any), and its `--oracle` tuned children ran on new, empty selection states, removed at exit. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
@@ -118,7 +119,7 @@ The CLI collects these values one time, at suite start.
 | `python_version` | string | Python version. |
 | `torch_version` | string | `__version__` of `torch/version.py`. |
 | `amdsmi_available` | bool | `true` when amdsmi loads, initializes and exposes at least one processor handle. Without amdsmi or a mapped handle, `gpu_hbm_gb`, `gpu_pcie_link`, `amdgpu_driver_version`, `gpu_power_cap_w`, `gpu_max_sclk_mhz`, `gpu_compute_partition` and all clock values are `null`. |
-| `selection_env` | object or null | Effective kernel-selection environment variables (`HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`), each string or `null`. `null` unless `--oracle` or `--autotune`. |
+| `selection_env` | object or null | Effective kernel-selection environment variables (`HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`, `MIOPEN_FIND_MODE`, `MIOPEN_FIND_ENFORCE`), each string or `null`. Always recorded on runs produced by the CLI (`null` in older files without `--oracle`/`--autotune`). |
 
 ## summary
 
@@ -255,8 +256,10 @@ search wall time, including builds and checks), and `search_timing_mode`.
 |---|---|---|
 | `mode` | string | `staged` (stall-gated device event span), `events` (event pair around each launch), or `block` (event pair around `timing_block` back-to-back launches; samples are `elapsed / timing_block`). |
 | `timer` | string | Event timer: `hip` (HIP events) or `torch` (`torch.cuda.Event`). |
-| `warmup_iters` | int | Untimed launches that actually ran inside `measure()`: priming (and, for torch-driven runtimes — PyTorch, rocKE and AITER — the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
-| `requested_warmup_iters` | int or null | The requested `--warmup` value before adding priming/probe launches. |
+| `warmup_iters` | int | Untimed launches that actually ran inside `measure()`: priming (and, for torch-driven runtimes — PyTorch, rocKE and AITER — the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the pre-warmup batches and `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
+| `requested_warmup_iters` | int or null | The requested `--warmup` value before adding priming/probe or time-budgeted warmup launches. |
+| `requested_warmup_ms` | float or null | The requested `--warmup-ms` minimum warmup time budget in ms. |
+| `warmup_time_ms` | float or null | Summed device time in ms of the measured-path warmup launches (before timed sampling began). |
 | `samples` | int | Number of timed samples behind `kernel` and `host` (`n` below). Equal to `--iters` unless `--min-time-ms` extends the loop. |
 | `first_call_ms` | float | Wall time of the first launch inside `measure()` plus a device sync. Includes one-time costs not already paid in `prepare()`. |
 | `capped` | bool | `true` when the `max_iters` cap (`max(10000, --iters)`) stopped the loop before `--min-time-ms` was reached. |
