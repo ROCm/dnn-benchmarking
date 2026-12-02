@@ -5,12 +5,10 @@
 
 Modes
 -----
-* ``staged`` (default on HIP): each iteration is enqueued behind a stalled
-  stream (``StalledRegionTimer``), so the start->stop event span is gap-free
-  device time with no host submission inside it.
-* ``events``: start/stop events around each enqueue. Used when staging is not
-  available (torch timer, missing stream-wait-value support) or when the
-  enqueue synchronizes with the host, which would deadlock a stalled stream.
+* ``staged``: each iteration is enqueued behind a stalled stream, so its
+  start->stop event span excludes host submission gaps.
+* ``events``: start/stop events around each enqueue. Used when staging is
+  disabled or unavailable, or when the enqueue synchronizes with the host.
 
 In both modes ``host_ms`` is ``perf_counter`` around the enqueue call only,
 i.e. host submission cost.
@@ -273,6 +271,41 @@ class StalledRegionTimer:
         if self._gate.timed_out():
             raise StallFallbackError("stall watchdog invalidated the measurement")
         return (t1 - t0) * 1000.0, float(self._start.elapsed_time(self._stop))
+
+
+class _CudaRegionTimer:
+    def __init__(self, events: EventTimer, stream: Any) -> None:
+        from .cuda_stall_gate import CudaStallGate
+
+        self._events = events
+        self._gate = CudaStallGate(stream)
+
+    def measure(self, enqueue: Callable[[], None]) -> Tuple[float, float]:
+        try:
+            try:
+                self._gate.arm()
+            except RuntimeError as e:
+                raise StallFallbackError(f"CUDA stall gate could not arm: {e}") from e
+            self._events.start()
+            t0 = time.perf_counter()
+            enqueue()
+            t1 = time.perf_counter()
+            self._events.stop()
+        finally:
+            self._gate.release()
+        kernel = self._events.elapsed_ms()
+        if self._gate.complete():
+            raise StallFallbackError("CUDA stall watchdog invalidated the measurement")
+        return (t1 - t0) * 1000.0, kernel
+
+    def close(self) -> None:
+        self._gate.close()
+
+
+def is_cuda_torch() -> bool:
+    """The process already loaded a CUDA (not ROCm) PyTorch build."""
+    version = getattr(sys.modules.get("torch"), "version", None)
+    return bool(getattr(version, "cuda", None) and not getattr(version, "hip", None))
 
 
 def device_sync(timer: str) -> None:
@@ -720,19 +753,32 @@ def measure(
             timed_work_notes=notes,
         )
 
-    staged: Optional[StalledRegionTimer] = None
+    staged: Optional[StalledRegionTimer | _CudaRegionTimer] = None
+    cuda = timer == "torch" and torch_stream is not None and is_cuda_torch()
     if reason is None:
-        if timer != "hip":
+        if cuda and not policy.stall_gate:
+            reason = policy.stall_fallback_reason or STALL_RERUN_REASON
+        elif cuda:
+            # torch.cuda.Event allocates its CUDA event on first record.
+            # Keep that one-time latency out of the armed region.
+            events.start()
+            events.stop()
+            events.elapsed_ms()
+            try:
+                staged = _CudaRegionTimer(events, torch_stream)
+            except (ImportError, RuntimeError, OSError) as e:
+                reason = f"CUDA stall gate unavailable: {e}"
+        elif timer != "hip":
             reason = "staged timing requires the hip timer"
         elif not policy.stall_gate:
             reason = policy.stall_fallback_reason or STALL_RERUN_REASON
         else:
             reason = _staged_unavailable_reason()
-    if reason is None:
-        try:
-            staged = StalledRegionTimer(stream)
-        except RuntimeError as e:
-            raise StallFallbackError(f"stall gate unavailable: {e}") from e
+            if reason is None:
+                try:
+                    staged = StalledRegionTimer(stream)
+                except RuntimeError as e:
+                    raise StallFallbackError(f"stall gate unavailable: {e}") from e
 
     cold = policy.cache_mode == "cold"
     flush_method: Optional[str] = "rotate" if rotated_buffers > 1 else None
@@ -756,21 +802,24 @@ def measure(
             after_iteration()
         return sample
 
-    for _ in range(primed, policy.warmup_iters):
-        iteration()
-
     kernel_ms: List[float] = []
     host_ms: List[float] = []
     total_ms = 0.0
     capped = False
-    while len(kernel_ms) < policy.iters or total_ms < policy.min_time_ms:
-        if len(kernel_ms) >= policy.max_iters:
-            capped = True
-            break
-        host, kernel = iteration()
-        host_ms.append(host)
-        kernel_ms.append(kernel)
-        total_ms += kernel
+    try:
+        for _ in range(primed, policy.warmup_iters):
+            iteration()
+        while len(kernel_ms) < policy.iters or total_ms < policy.min_time_ms:
+            if len(kernel_ms) >= policy.max_iters:
+                capped = True
+                break
+            host, kernel = iteration()
+            host_ms.append(host)
+            kernel_ms.append(kernel)
+            total_ms += kernel
+    finally:
+        if isinstance(staged, _CudaRegionTimer):
+            staged.close()
 
     return Measurement(
         kernel_ms=kernel_ms,

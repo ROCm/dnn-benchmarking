@@ -1074,12 +1074,6 @@ def test_setup_venv_reuses_unless_clean(
     assert setup.installed_torch_mode == ("missing" if clean else "rocm")
 
 
-def test_clean_with_existing_torch_mode_is_a_usage_error(setup_env) -> None:
-    with pytest.raises(SystemExit) as exc:
-        setup_env.main(["--clean", "--torch-mode", "existing"])
-    assert exc.value.code == 2
-
-
 _RECORDED_ROCM_VERSION = "10.3.0a20261115"
 
 
@@ -1088,13 +1082,13 @@ def _reused_venv(setup_env, tmp_path, monkeypatch, mode, *argv, record=True):
     default index (gfx90a and ROCm _RECORDED_ROCM_VERSION for rocm).
     ``record=False`` drops the records, as on a venv set up before setup
     wrote them."""
-    setup = _setup(setup_env, tmp_path, "--torch-mode", mode, *argv)
+    setup = _setup(setup_env, tmp_path, "--mode", mode, *argv)
     setup.venv_dir.mkdir(parents=True)
     if record:
         index_url = {
             "rocm": setup_env.ROCM_TORCH_INDEX_URL,
-            "cpu": "https://download.pytorch.org/whl/cpu",
             "cuda": "",
+            "cpu": "https://download.pytorch.org/whl/cpu",
         }[mode]
         arch = "gfx90a" if mode == "rocm" else ""
         (setup.venv_dir / setup_env.TORCH_RECORD).write_text(
@@ -1134,15 +1128,15 @@ def test_reused_venv_keeps_torch_when_flags_match(
         ("rocm", ["--gpu-arch", "gfx942"]),
         ("rocm", ["--torch-index-url", "https://example.invalid/"]),
         ("rocm", ["--rocm-version", "10.3.0a20261110"]),
-        ("cpu", ["--torch-index-url", "https://example.invalid/"]),
         ("cuda", ["--torch-index-url", "https://example.invalid/"]),
+        ("cpu", ["--torch-index-url", "https://example.invalid/"]),
     ],
     ids=[
         "rocm-other-arch",
         "rocm-other-index",
         "rocm-other-version",
-        "cpu-other-index",
         "cuda-other-index",
+        "cpu-other-index",
     ],
 )
 def test_reused_venv_refuses_a_different_explicit_torch_source(
@@ -1565,7 +1559,7 @@ def test_torch_index_url_installs_its_newest_rocm_without_quartz(
 
 def test_rocm_version_needs_rocm_torch_mode(setup_env) -> None:
     with pytest.raises(SystemExit) as exc:
-        setup_env.main(["--torch-mode", "cpu", "--rocm-version", "10.3.0a20261115"])
+        setup_env.main(["--mode", "cuda", "--rocm-version", "10.3.0a20261115"])
     assert exc.value.code == 2
 
 
@@ -1974,17 +1968,16 @@ def test_explicit_rocm_libraries_ref_overrides_quartz_therock_commit(
 @pytest.mark.parametrize(
     "torch_mode, record",
     [
-        ("cpu", {"rocm_version": _RECORDED_ROCM_VERSION, "therock_commit": "d" * 40}),
         ("rocm", {"rocm_version": _RECORDED_ROCM_VERSION, "therock_commit": None}),
         ("rocm", None),
     ],
-    ids=["cpu-mode", "rocm-without-therock-commit", "rocm-without-record"],
+    ids=["rocm-without-therock-commit", "rocm-without-record"],
 )
 def test_rocm_libraries_falls_back_to_rocm_pin_without_quartz_therock_commit(
     setup_env, tmp_path, rocm_libraries, torch_mode, record
 ) -> None:
     pin_sha, _ = _two_commit_rocm_libraries(tmp_path)
-    setup = _setup(setup_env, tmp_path, "--torch-mode", torch_mode)
+    setup = _setup(setup_env, tmp_path, "--mode", "rocm")
     setup.venv_dir.mkdir(parents=True)
     setup.installed_torch_mode = torch_mode
     if record is not None:
@@ -2112,19 +2105,6 @@ def test_rejected_rerun_keeps_the_venv_activate_local(
     assert activate_local.read_text() == "export ROCM_PATH=/wheel/prefix\n"
 
 
-@pytest.mark.parametrize("installed", ["rocm", "cuda", "cpu"])
-def test_torch_mode_none_refuses_a_venv_with_torch(
-    setup_env, tmp_path, capsys, installed
-) -> None:
-    # Building for "none" on a venv with ROCm wheel torch would mix the wheel
-    # and system ROCm; with CUDA torch it would skip the hipDNN build.
-    setup = _setup(setup_env, tmp_path, "--torch-mode", "none")
-    setup.installed_torch_mode = installed
-    with pytest.raises(SystemExit):
-        setup.install_torch()
-    assert "--clean" in capsys.readouterr().err
-
-
 # --- --reuse-artifacts bindings check ----------------------------------------
 
 
@@ -2138,8 +2118,8 @@ def _reuse_setup(setup_env, tmp_path):
     setup = _setup(
         setup_env,
         tmp_path,
-        "--torch-mode",
-        "existing",
+        "--mode",
+        "rocm",
         "--rocm-prefix",
         str(prefix),
         "--reuse-artifacts",
@@ -2251,41 +2231,30 @@ def test_reuse_accepts_bindings_whose_native_libraries_do_not_load(
     setup.install_bindings()
 
 
-@pytest.mark.parametrize(
-    "mode, torch_source",
-    [
-        (
-            "cpu",
-            "from types import SimpleNamespace\n"
-            "version = SimpleNamespace(hip=None, cuda=None)\n",
-        ),
-        (
-            "rocm",
-            "from types import SimpleNamespace\n"
-            "version = SimpleNamespace(hip='6.4', cuda=None)\n",
-        ),
-        ("none", None),
-    ],
-)
+@pytest.mark.parametrize("mode", ["rocm", "cpu"])
 def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
-    setup_env, tmp_path, monkeypatch, mode, torch_source
+    setup_env, tmp_path, monkeypatch, mode
 ) -> None:
     prepared, prefix = _reuse_setup(setup_env, tmp_path)
-    if torch_source is not None:
-        _installed_venv_package(prepared, "torch", torch_source)
-        (prepared.venv_dir / setup_env.TORCH_RECORD).write_text(
-            json.dumps(
-                {
-                    "torch_index_url": (
-                        setup_env.ROCM_TORCH_INDEX_URL
-                        if mode == "rocm"
-                        else "https://download.pytorch.org/whl/cpu"
-                    ),
-                    "gpu_arch": "gfx90a" if mode == "rocm" else "",
-                }
-            )
-            + "\n"
+    hip = "6.4" if mode == "rocm" else None
+    _installed_venv_package(
+        prepared,
+        "torch",
+        f"from types import SimpleNamespace\nversion = SimpleNamespace(hip={hip!r}, cuda=None)\n",
+    )
+    (prepared.venv_dir / setup_env.TORCH_RECORD).write_text(
+        json.dumps(
+            {
+                "torch_index_url": (
+                    setup_env.ROCM_TORCH_INDEX_URL
+                    if hip
+                    else "https://download.pytorch.org/whl/cpu"
+                ),
+                "gpu_arch": "gfx90a" if hip else "",
+            }
         )
+        + "\n"
+    )
     frontend = _installed_venv_package(
         prepared, "hipdnn_frontend", "raise OSError('no native runtime')\n"
     )
@@ -2308,7 +2277,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
     setup = _setup(
         setup_env,
         tmp_path,
-        "--torch-mode",
+        "--mode",
         mode,
         "--rocm-prefix",
         prefix,
@@ -2327,7 +2296,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
 
     assert setup.run() == 0
     assert setup.env["ROCM_PATH"] == prefix
-    assert setup.get_torch_mode() == (mode if mode != "none" else "missing")
+    assert setup.get_torch_mode() == mode
     assert marker.read_text() == "original venv"
     assert (frontend / "__init__.py").read_text() == (
         "raise OSError('no native runtime')\n"
@@ -2339,7 +2308,7 @@ def test_hipdnn_reuse_keeps_prepared_venv_and_does_not_fetch_sources(
 def test_rocm_reuse_does_not_install_missing_toolchain(
     setup_env, tmp_path, monkeypatch
 ) -> None:
-    setup = _setup(setup_env, tmp_path, "--torch-mode", "rocm", "--reuse-artifacts")
+    setup = _setup(setup_env, tmp_path, "--mode", "rocm", "--reuse-artifacts")
     setup.resolved_torch_index_url = setup_env.ROCM_TORCH_INDEX_URL
     monkeypatch.setattr(setup, "_rocm_sdk_devel_root", lambda: None)
     monkeypatch.setattr(
@@ -2353,8 +2322,7 @@ def test_rocm_reuse_does_not_install_missing_toolchain(
 # --- --reuse-artifacts preflight and main() failure reporting ----------------
 
 
-@pytest.mark.parametrize("mode", ("rocm", "cpu", "none", "existing"))
-def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path, mode) -> None:
+def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path) -> None:
     workspace = tmp_path / "fresh"
     result = subprocess.run(
         [
@@ -2362,8 +2330,8 @@ def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path, mode) -> N
             str(_SETUP_ENV),
             "--workspace",
             str(workspace),
-            "--torch-mode",
-            mode,
+            "--mode",
+            "rocm",
             "--reuse-artifacts",
             "-y",
         ],
@@ -2381,13 +2349,14 @@ def test_reuse_rejects_fresh_venv_before_workspace_creation(tmp_path, mode) -> N
 @pytest.mark.parametrize(
     "mode, installed, flags",
     [
-        ("cpu", "cpu", ["--clean"]),
-        ("cpu", "cpu", ["--torch-index-url", "https://example.invalid/wrong"]),
-        ("cpu", "rocm", []),
+        ("rocm", "rocm", ["--clean"]),
+        ("rocm", "rocm", ["--torch-index-url", "https://example.invalid/wrong"]),
         ("rocm", "cpu", []),
         ("rocm", "rocm", ["--gpu-arch", "gfx942"]),
-        ("none", "cpu", []),
         ("cuda", "cpu", []),
+        ("cpu", "cpu", ["--clean"]),
+        ("cpu", "rocm", []),
+        ("cpu", "cpu", ["--torch-index-url", "https://example.invalid/wrong"]),
     ],
 )
 def test_reuse_rejects_clean_or_mismatched_venv_without_touching_it(
@@ -2430,7 +2399,7 @@ def test_reuse_rejects_clean_or_mismatched_venv_without_touching_it(
     setup = _setup(
         setup_env,
         tmp_path,
-        "--torch-mode",
+        "--mode",
         mode,
         "--rocm-prefix",
         prefix,
@@ -2450,7 +2419,7 @@ def test_reuse_rejects_clean_or_mismatched_venv_without_touching_it(
     )
 
 
-def test_existing_reuse_needs_installed_torch_before_modifying_venv(
+def test_rocm_reuse_needs_installed_torch_before_modifying_venv(
     setup_env, tmp_path
 ) -> None:
     setup, _ = _reuse_setup(setup_env, tmp_path)
@@ -2463,32 +2432,6 @@ def test_existing_reuse_needs_installed_torch_before_modifying_venv(
     assert marker.read_text() == "unchanged"
     if not setup_env.IS_WINDOWS:
         assert not (setup.venv_dir / "bin/activate.local").exists()
-
-
-def test_none_reuse_rejects_a_broken_torch_package(setup_env, tmp_path) -> None:
-    prepared, prefix = _reuse_setup(setup_env, tmp_path)
-    _installed_venv_package(prepared, "torch", "raise OSError('broken torch')\n")
-    assert prepared.get_torch_mode() == "missing"
-    found = prepared.probe(
-        "import importlib.util; print(importlib.util.find_spec('torch') is not None)"
-    )
-    assert found.returncode == 0 and found.stdout.strip() == "True"
-    marker = prepared.venv_dir / "keep-me"
-    marker.write_text("unchanged")
-    setup = _setup(
-        setup_env,
-        tmp_path,
-        "--torch-mode",
-        "none",
-        "--rocm-prefix",
-        prefix,
-        "--reuse-artifacts",
-    )
-
-    with pytest.raises(SystemExit):
-        setup.run()
-
-    assert marker.read_text() == "unchanged"
 
 
 @pytest.mark.parametrize(
@@ -2508,14 +2451,144 @@ def test_main_names_the_failed_stage(
     monkeypatch.setattr(setup_env.Setup, "setup_venv", lambda self: None)
     monkeypatch.setattr(setup_env.Setup, "install_torch", fail_torch)
 
-    assert (
-        setup_env.main(["--workspace", str(tmp_path / "ws"), "--torch-mode", "cuda"])
-        == rc
-    )
+    assert setup_env.main(["--workspace", str(tmp_path / "ws"), "--mode", "cuda"]) == rc
     err = capsys.readouterr().err
-    assert "PyTorch (--torch-mode cuda)" in err
+    assert "PyTorch (--mode cuda)" in err
     if isinstance(error, subprocess.CalledProcessError):
         assert "pip install torch" in err
+
+
+@pytest.mark.parametrize(
+    "windows, override, reuse, expected_index",
+    [
+        (False, "", False, ""),
+        (True, "", False, "https://download.pytorch.org/whl/cu124"),
+        (True, "https://example.invalid/cuda", False, "https://example.invalid/cuda"),
+        (False, "", True, None),
+    ],
+)
+def test_cuda_setup_install_or_reuse(
+    setup_env,
+    tmp_path,
+    monkeypatch,
+    windows,
+    override,
+    reuse,
+    expected_index,
+):
+    monkeypatch.setattr(setup_env, "IS_WINDOWS", windows)
+    args = ["--mode", "cuda"]
+    if override:
+        args += ["--torch-index-url", override]
+    setup = _setup(setup_env, tmp_path, *args)
+    monkeypatch.setattr(
+        setup, "setup_venv", lambda: _fake_venv(setup_env, setup.venv_dir)
+    )
+    monkeypatch.setattr(setup, "get_torch_mode", lambda: "cuda")
+    monkeypatch.setattr(
+        setup, "probe", lambda code: SimpleNamespace(returncode=0, stdout="1.33.0\n")
+    )
+    monkeypatch.setattr(setup, "verify", lambda: None)
+    monkeypatch.setattr(
+        setup, "build_hipdnn", lambda: pytest.fail("CUDA must not build hipDNN")
+    )
+    installs = []
+    monkeypatch.setattr(setup, "pip", lambda *a, **kw: installs.append(a))
+    if reuse:
+        _fake_venv(setup_env, setup.venv_dir)
+
+    assert setup.run() == 0
+    torch_installs = [a for a in installs if a[:2] == ("install", "torch")]
+    if expected_index is None:
+        assert torch_installs == []
+    elif expected_index:
+        assert torch_installs == [("install", "torch", "--index-url", expected_index)]
+    else:
+        assert torch_installs == [("install", "torch")]
+    assert [
+        a for a in installs if any(p.startswith("nvidia-cudnn-frontend") for p in a)
+    ] == [("install", "nvidia-cudnn-frontend==1.33.0", "cuda-bindings>=12.8,<14")]
+
+
+@pytest.mark.parametrize("index", [None, "https://example.invalid/cpu"])
+def test_cpu_setup_installs_cpu_torch_and_uses_installed_rocm(
+    setup_env, tmp_path, monkeypatch, index
+):
+    prefix = tmp_path / "rocm"
+    args = ["--mode", "cpu", "--rocm-prefix", str(prefix), "--no-aiter", "-y"]
+    if index:
+        args += ["--torch-index-url", index]
+    setup = _setup(setup_env, tmp_path, *args)
+    monkeypatch.setattr(setup_env, "require_working_cmake", lambda: "cmake")
+    monkeypatch.setattr(
+        setup, "setup_venv", lambda: _fake_venv(setup_env, setup.venv_dir)
+    )
+    monkeypatch.setattr(setup, "get_torch_mode", lambda: "cpu")
+    installs, build_prefixes = [], []
+    monkeypatch.setattr(setup, "pip", lambda *a, **kw: installs.append(a))
+    monkeypatch.setattr(
+        setup,
+        "build_hipdnn",
+        lambda: build_prefixes.append(
+            (setup.select_binding_prefix(), setup.toolchain_prefix)
+        ),
+    )
+    for stage in (
+        "ensure_rocm_libraries_checkout",
+        "install_build_deps",
+        "pull_provider_artifacts",
+        "install_bindings",
+        "install_rocke_packages",
+        "install_runtime_extras",
+        "verify",
+        "report_profiling_sources",
+    ):
+        monkeypatch.setattr(setup, stage, lambda: None)
+    assert setup.run() == 0
+    assert installs == [
+        (
+            "install",
+            "torch",
+            "--index-url",
+            index or "https://download.pytorch.org/whl/cpu",
+        ),
+        ("install", "-e", str(setup_env.SCRIPT_DIR)),
+    ]
+    assert build_prefixes == [(str(prefix), str(prefix))]
+    assert json.loads((setup.venv_dir / setup_env.TORCH_RECORD).read_text()) == {
+        "torch_index_url": index or "https://download.pytorch.org/whl/cpu",
+        "gpu_arch": "",
+    }
+    assert not (setup.venv_dir / setup_env.ROCM_BUILD_RECORD).exists()
+
+
+@pytest.mark.parametrize(
+    "env_prefix, expected", [(None, "/opt/rocm"), ("/custom/rocm", "/custom/rocm")]
+)
+def test_cpu_setup_resolves_installed_rocm_without_explicit_prefix(
+    setup_env, tmp_path, env_prefix, expected
+):
+    setup = _setup(setup_env, tmp_path, "--mode", "cpu")
+    if env_prefix is None:
+        setup.env.pop("ROCM_PATH", None)
+    else:
+        setup.env["ROCM_PATH"] = env_prefix
+    assert setup.select_binding_prefix() == setup.toolchain_prefix == expected
+
+
+def test_removed_setup_mode_spellings_are_usage_errors(setup_env, tmp_path):
+    workspace = tmp_path / "unused"
+    for legacy in (
+        ["--torch-mode", "cuda"],
+        ["--mode", "hip"],
+        ["--mode", "none"],
+        ["--mode", "existing"],
+        ["--no-cudnn-frontend"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            setup_env.main(["--workspace", str(workspace), *legacy])
+        assert exc.value.code == 2
+    assert not workspace.exists()
 
 
 @pytest.mark.skipif(

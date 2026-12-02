@@ -9,11 +9,9 @@ Invoke directly with the *system* interpreter, before any venv exists::
     python3 setup_env.py [options]        # Linux
     py -3 setup_env.py [options]          # Windows
 
-Creates (or, on rerun, reuses) a venv under the workspace, installs torch per
-``--torch-mode``, editable-installs the benchmark package, and (for ROCm/CPU/none
-source builds) builds hipDNN + the provider plugins incrementally and wires up
-the hipDNN Python bindings. ``--clean`` starts over from an empty venv and build
-directories.
+Creates or reuses a workspace venv and installs the benchmark and the GPU
+stack selected by ``--mode``. ``--clean`` starts over with an empty venv
+and build directories.
 
 Stdlib only: this file must import and run under the system interpreter before
 the package it installs exists. Never import torch/numpy/third-party at module
@@ -89,6 +87,9 @@ def aiter_build_requires(aiter_dir: Path) -> list[str]:
 
 
 DEFAULT_ROCM_PREFIX = "/opt/rocm"
+# PyPI's Windows torch distribution can be CPU-only. Use the CUDA index
+# exercised by the Windows setup smoke test unless the caller selects one.
+WINDOWS_CUDA_TORCH_INDEX_URL = "https://download.pytorch.org/whl/cu124"
 
 
 ROCM_NIGHTLY_BASE = "https://nightly.repo.amd.com/rocm"
@@ -1037,25 +1038,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--torch-mode",
-        choices=["rocm", "cuda", "cpu", "existing", "none"],
+        "--mode",
+        choices=["rocm", "cuda", "cpu"],
         default="rocm",
         help=(
-            "Select how torch is provided. Default: rocm\n"
-            "  rocm: install the ROCm torch nightly pinned in rocm-pin.json "
-            "(or --rocm-version latest / VERSION), use ROCm libraries/toolchain "
-            "from the torch wheel's bundled ROCm SDK packages, and build local "
-            "hipDNN/provider artifacts when absent.\n"
-            "  cuda: install CUDA torch from PyPI (or --torch-index-url) for the "
-            "PyTorch execution backend only. hipDNN bindings, engine plugins, "
-            "and ROCm setup are skipped.\n"
-            "  cpu:  install CPU-only torch and build bindings against installed "
-            "ROCm/hipDNN.\n"
-            "  existing: reuse torch already present in the venv. ROCm torch uses "
-            "its bundled SDK libraries; CUDA torch skips hipDNN/ROCm setup; CPU "
-            "torch uses installed ROCm/hipDNN.\n"
-            "  none: leave torch uninstalled and build bindings against installed "
-            "ROCm/hipDNN."
+            "Select the installation mode. Default: rocm\n"
+            "  rocm: install ROCm PyTorch and build hipDNN and its plugins. "
+            "Use the ROCm SDK from the PyTorch wheels by default.\n"
+            "  cuda: install CUDA PyTorch and cuDNN Frontend. Skip ROCm builds.\n"
+            "  cpu: install CPU-only PyTorch and build against installed ROCm.\n"
         ),
     )
     parser.add_argument(
@@ -1081,7 +1072,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--torch-index-url",
         default="",
         help=(
-            "Override the pip index URL used for torch. In rocm mode without "
+            "Override the pip index URL used for torch. In ROCm mode without "
             "--rocm-version, setup does not read Quartz and installs the "
             "newest ROCm torch on this index."
         ),
@@ -1092,7 +1083,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="VERSION",
         help=(
-            "ROCm wheel version for --torch-mode rocm: 'latest' (the newest "
+            "ROCm wheel version for --mode rocm: 'latest' (the newest "
             f"nightly of the last {QUARTZ_LOOKBACK_DAYS} days that Quartz "
             "reports usable for the GPU architecture) or a specific version "
             "such as 10.3.0a20261123 (installed even when Quartz reports it "
@@ -1124,9 +1115,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Skip building hipDNN, providers and Python bindings; use the "
             "installed hipDNN prefix and hipdnn_frontend package instead. "
-            "ROCm, CPU and none modes require a pre-existing venv with the "
-            "requested torch mode and no --clean. --torch-mode existing keeps "
-            "the installed torch; CUDA-only setups need no hipDNN bindings."
+            "ROCm and CPU modes require a prepared venv with a matching PyTorch "
+            "build and no --clean. "
+            "CUDA needs no hipDNN bindings."
         ),
     )
     parser.add_argument(
@@ -1145,7 +1136,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Delete and recreate the virtual environment and wipe the hipDNN/"
             "provider and binding CMake build directories. By default setup "
             "reuses the existing venv (and its torch) and rebuilds incrementally; "
-            "changing its --torch-mode, --gpu-arch, --torch-index-url or "
+            "changing its --mode, --gpu-arch, --torch-index-url or "
             "--rocm-version then "
             "requires --clean. A build directory configured with other CMake "
             "arguments (another --workspace, --rocm-prefix, GPU arch or "
@@ -1204,7 +1195,7 @@ class Setup:
     """Holds resolved config and venv state for one setup run."""
 
     def __init__(self, args: argparse.Namespace) -> None:
-        self.torch_mode = args.torch_mode
+        self.mode = args.mode
         self.reuse_artifacts = args.reuse_artifacts
         self.with_aiter = args.aiter
         self.auto_yes = args.yes
@@ -1224,7 +1215,7 @@ class Setup:
         self.n_stages = 0
         self._stage_index = 0
 
-        self.do_build = not self.reuse_artifacts and self.torch_mode != "cuda"
+        self.do_build = not self.reuse_artifacts and self.mode != "cuda"
 
         # Resolve: this path is written into activate.local, which is sourced
         # from arbitrary working directories.
@@ -1276,7 +1267,7 @@ class Setup:
 
         Precedence:
         1. Explicit ``--rocm-libraries-ref``.
-        2. In ``rocm`` mode (or ``existing`` on a ROCm venv), the cached
+        2. For a ROCm PyTorch build, the cached
            ``rocm_libraries_commit`` in ``ROCM_BUILD_RECORD`` (already set when
            installed from ``rocm-pin.json``), or resolved from its Quartz
            ``therock_commit`` via ``ROCm/TheRock`` so ``miopen-provider`` and
@@ -1635,10 +1626,10 @@ class Setup:
     def require_torch_mode(self, expected: str) -> None:
         if self.installed_torch_mode != expected:
             fail(
-                f"--torch-mode {expected} requested, but {self.venv_dir} "
-                f"contains torch mode '{self.installed_torch_mode}'.",
+                f"--mode {self.mode} requires PyTorch build '{expected}', but "
+                f"{self.venv_dir} reports '{self.installed_torch_mode}'.",
                 "Pass --clean to recreate the virtual environment, or use another "
-                "--workspace, before changing torch modes.",
+                "--workspace before changing PyTorch builds.",
             )
 
     # -- GPU arch -----------------------------------------------------------
@@ -1897,13 +1888,10 @@ class Setup:
         # An explicit --rocm-prefix wins. Otherwise the prefix follows the torch
         # mode (where ROCm comes from), NOT whether the build is on (the default)
         # or skipped (--reuse-artifacts): that only controls *whether* hipDNN is
-        # rebuilt, not *where*. In rocm/existing-rocm mode that is the torch
-        # wheel's bundled SDK, so a from-source build works with no system ROCm.
+        # rebuilt, not *where*. ROCm mode uses the PyTorch wheel's bundled SDK.
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
-        if self.torch_mode == "rocm":
-            return self.require_rocm_wheel_libraries_prefix()
-        if self.torch_mode == "existing" and self.installed_torch_mode == "rocm":
+        if self.mode == "rocm":
             return self.require_rocm_wheel_libraries_prefix()
         return self.resolve_installed_rocm_prefix()
 
@@ -1911,19 +1899,15 @@ class Setup:
     def toolchain_prefix(self) -> str:
         """ROCm compiler/devel prefix for the binding and provider builds.
 
-        Same rule as select_binding_prefix: it follows the torch mode. For
-        rocm/existing-rocm that is the wheel's devel SDK (clang + lib/cmake/hip),
-        which a from-source build must use too -- the libraries wheel ships no
-        compiler.
+        ROCm mode uses the wheel's devel SDK (clang and lib/cmake/hip).
+        The libraries wheel does not ship a compiler.
         """
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
-        if self.torch_mode == "rocm":
+        if self.mode == "rocm":
             # Reuse must not install the devel SDK into an existing venv.
             index_url = "" if self.reuse_artifacts else self.resolved_torch_index_url
             return self.ensure_rocm_wheel_devel_prefix(index_url)
-        if self.torch_mode == "existing" and self.installed_torch_mode == "rocm":
-            return self.ensure_rocm_wheel_devel_prefix("")
         return self.resolve_installed_rocm_prefix()
 
     # -- torch install ------------------------------------------------------
@@ -1939,25 +1923,7 @@ class Setup:
         return self.gpu_arch
 
     def install_torch(self) -> None:
-        mode = self.torch_mode
-        if mode == "none":
-            # A reused venv keeps its torch; "none" must not build against it.
-            if self.installed_torch_mode != "missing":
-                self.require_torch_mode("none")
-            print("Leaving torch uninstalled.")
-            return
-
-        if mode == "existing":
-            if self.installed_torch_mode == "missing":
-                fail(
-                    "--torch-mode existing requires torch to already be "
-                    f"installed in {self.venv_dir}.",
-                    "Use --torch-mode rocm or --torch-mode cpu to install torch "
-                    "automatically.",
-                )
-            print(f"Using existing PyTorch in {self.venv_dir}.")
-            return
-
+        mode = self.mode
         arch = ""
         if mode == "cpu":
             index_url = self.torch_index_url or "https://download.pytorch.org/whl/cpu"
@@ -1969,7 +1935,9 @@ class Setup:
             print(f"Installing CPU-only PyTorch from {index_url}")
             self.pip("install", "torch", "--index-url", index_url)
         elif mode == "cuda":
-            index_url = self.torch_index_url  # "" = PyPI
+            index_url = self.torch_index_url or (
+                WINDOWS_CUDA_TORCH_INDEX_URL if IS_WINDOWS else ""
+            )
             if self.installed_torch_mode != "missing":
                 self.require_torch_mode("cuda")
                 self.require_same_torch_source()
@@ -1981,7 +1949,7 @@ class Setup:
             else:
                 print("Installing CUDA PyTorch from PyPI")
                 self.pip("install", "torch")
-        elif mode == "rocm":
+        else:
             index_url = self.torch_index_url or ROCM_TORCH_INDEX_URL
             self.resolved_torch_index_url = index_url
             if self.installed_torch_mode != "missing":
@@ -2709,6 +2677,19 @@ class Setup:
             sys.stderr.write(result.stderr)
             fail("dnn-benchmark CLI failed to run.")
 
+    def install_cudnn_frontend(self) -> None:
+        self.pip("install", "nvidia-cudnn-frontend==1.33.0", "cuda-bindings>=12.8,<14")
+        result = self.probe(
+            "import torch; import cudnn; from cuda.bindings import driver; "
+            "print(cudnn.__version__)"
+        )
+        if result.returncode:
+            fail(
+                "Could not import cuDNN Frontend or CUDA bindings.",
+                result.stderr.strip(),
+            )
+        print(f"cuDNN Frontend {result.stdout.strip()}")
+
     # -- top-level flow -----------------------------------------------------
 
     def unify_wheel_rocprofiler_libs(self) -> None:
@@ -2775,70 +2756,23 @@ class Setup:
         has_venv = venv_python(self.venv_dir).exists()
         if (
             self.reuse_artifacts
-            and self.torch_mode != "cuda"
+            and self.mode != "cuda"
             and (self.clean or not has_venv)
         ):
             fail(
-                f"--reuse-artifacts with --torch-mode {self.torch_mode} needs "
+                f"--reuse-artifacts with --mode {self.mode} needs "
                 "a pre-existing virtual environment that will not be cleaned.",
                 f"No reusable venv at {self.venv_dir}. Prepare one with "
                 "hipdnn_frontend, or drop --reuse-artifacts to build its bindings.",
             )
         if has_venv and not self.clean:
             self.installed_torch_mode = self.get_torch_mode()
-        elif self.torch_mode == "existing":
-            fail(
-                f"--torch-mode existing requires an existing virtual "
-                f"environment at {self.venv_dir}.",
-                "Use --torch-mode rocm or --torch-mode cpu to create one and "
-                "install torch automatically.",
-            )
         if self.reuse_artifacts and has_venv and not self.clean:
-            if self.torch_mode in ("rocm", "cpu", "cuda"):
-                if self.installed_torch_mode != self.torch_mode:
-                    fail(
-                        f"--reuse-artifacts with --torch-mode {self.torch_mode} "
-                        f"cannot reuse {self.venv_dir}: it contains torch mode "
-                        f"'{self.installed_torch_mode}'.",
-                        "Use --torch-mode existing to keep that torch, or drop "
-                        "--reuse-artifacts and pass --clean to change modes.",
-                    )
-                self.require_same_torch_source(check_arch=self.torch_mode == "rocm")
-            elif (
-                self.torch_mode == "existing" and self.installed_torch_mode == "missing"
-            ):
-                fail(
-                    "--reuse-artifacts with --torch-mode existing needs torch "
-                    f"already installed in {self.venv_dir}.",
-                    "Install torch in that venv first, or drop --reuse-artifacts.",
-                )
-            elif self.torch_mode == "none":
-                if self.installed_torch_mode != "missing":
-                    fail(
-                        "--reuse-artifacts with --torch-mode none needs a venv "
-                        f"without torch; found '{self.installed_torch_mode}'.",
-                        "Use --torch-mode existing to keep its installed torch.",
-                    )
-                # An installed but broken torch also probes as "missing".
-                torch = self.probe(
-                    "import importlib.util, sys; "
-                    "sys.exit(importlib.util.find_spec('torch') is not None)"
-                )
-                if torch.returncode:
-                    fail(
-                        "--reuse-artifacts with --torch-mode none needs a venv "
-                        "without torch.",
-                        torch.stderr.strip()
-                        or "Remove torch from this venv before reusing it.",
-                    )
+            self.require_torch_mode(self.mode)
+            self.require_same_torch_source(check_arch=self.mode == "rocm")
         self.workspace.mkdir(parents=True, exist_ok=True)
-        # CUDA torch supports only the PyTorch execution backend: no hipDNN
-        # Python bindings, engine plugins, amdsmi, or ROCm prefix.
-        cuda = self.torch_mode == "cuda" or (
-            self.torch_mode == "existing" and self.installed_torch_mode == "cuda"
-        )
-        if cuda:
-            self.do_build = False
+        # CUDA torch needs no hipDNN bindings, engine plugins or ROCm prefix.
+        cuda = self.mode == "cuda"
         self.confirm_build()
         if self.do_build:
             # Before any stage downloads wheels: an old cmake fails only at
@@ -2847,7 +2781,7 @@ class Setup:
 
         stages = [
             ("Virtual environment", self.setup_venv),
-            (f"PyTorch (--torch-mode {self.torch_mode})", self.install_torch),
+            (f"PyTorch (--mode {self.mode})", self.install_torch),
             ("dnn-benchmarking package", self.install_package),
         ]
         if cuda:
@@ -2855,6 +2789,7 @@ class Setup:
                 "CUDA torch: skipping hipDNN/provider builds, hipDNN Python "
                 "bindings, and ROCm environment setup."
             )
+            stages.append(("cuDNN Frontend", self.install_cudnn_frontend))
         else:
             if self.do_build:
                 stages += [
@@ -2897,8 +2832,11 @@ class Setup:
         print("")
 
         if cuda:
-            print("Run PyTorch-backend benchmarks with:")
+            print("Run CUDA benchmarks with:")
             print("  python -m dnn_benchmarking --graph <graph.json> --runtime pytorch")
+            print(
+                "  python -m dnn_benchmarking --graph <graph.json> --runtime cudnn --validate pytorch --oracle"
+            )
             return
 
         print("Run benchmarks with:")
@@ -2932,12 +2870,8 @@ def main(argv=None) -> int:
     sys.stdout.reconfigure(line_buffering=True)
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.clean and args.torch_mode == "existing":
-        parser.error(
-            "--clean deletes the virtual environment --torch-mode existing reuses"
-        )
-    if args.rocm_version and args.torch_mode != "rocm":
-        parser.error("--rocm-version needs --torch-mode rocm")
+    if args.rocm_version and args.mode != "rocm":
+        parser.error("--rocm-version needs --mode rocm")
     setup = Setup(args)
     try:
         return setup.run()

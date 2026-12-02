@@ -91,7 +91,7 @@ in the same way.
 
 | Option | Default | Description |
 |---|---|---|
-| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs the engine plugins. `pytorch` runs the graph through PyTorch (ROCm or CUDA). `rocke` launches rocKE kernels directly (SDPA forward today). `aiter` launches AITER SDPA forward kernels directly: `aiter:auto` (AITER's own selection) and one row per backend; `aiter:auto` runs only the `aiter:auto` row. A comma list, for example `hipdnn,rocke`, adds the rows of each runtime to each graph. See [Several runtimes](#several-runtimes). |
+| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. See [Several runtimes](#several-runtimes). |
 | `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
 | `--plugin-path PATHS` | see below | Plugin directory or plugin library file, or a comma list with one path for each `--engine` entry. A directory loads every plugin library in it; a file loads only that plugin. `--runtime rocke` needs directories. `--fast` needs one library file. |
 | `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner in the tuned state of the work directory. See [Kernel selection](#kernel-selection---autotune). |
@@ -346,8 +346,8 @@ maximum host RSS of the process grew by 0.06 GiB to 0.2 GiB.
 
 | Option | Default | Description |
 |---|---|---|
-| `--oracle`, `--no-oracle` | off | Also build and time a tuned (`global.benchmarking=1`) plan of each engine, and a tuned PyTorch run. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
-| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned child process (one per row, hipDNN or PyTorch). A child that times out gives `oracle_error` for its row only. `0` disables the limit. |
+| `--oracle`, `--no-oracle` | off | Also measure tuned hipDNN, PyTorch and cuDNN plans. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
+| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned child process. A timeout sets `oracle_error` for that row. `0` disables the limit. |
 
 ### Output
 
@@ -426,7 +426,7 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
   --validate pytorch --timing-block 50 -o results.json
 ```
 
-- The runtimes run in the order `hipdnn`, `pytorch`, `rocke`, `aiter`,
+- The runtimes run in the order `hipdnn`, `pytorch`, `cudnn`, `rocke`, `aiter`,
   whatever the typed order. hipDNN loads its HIP runtime before torch does,
   and its rows exist before a later runtime can stop the process.
 - All runtimes use the same inputs. `--validate pytorch` gives one reference
@@ -444,6 +444,34 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
   the reference row would time the same PyTorch graph again.
 - `run.config.runtime` is the first runtime, and `run.config.runtimes` lists
   all of them (see [results-schema.md](results-schema.md)).
+
+## cuDNN runtime
+
+On an NVIDIA GPU, install CUDA PyTorch and cuDNN Frontend. To collect both
+out-of-the-box (OOTB) and tuned results for cuDNN and PyTorch, run:
+
+```bash
+dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn \
+  --validate pytorch --oracle -o nvidia.json
+```
+
+This emits one cuDNN `engine` row and a PyTorch `reference` row when PyTorch
+can run the graph. The cuDNN row keeps the Frontend's first buildable
+heuristic plan in `ootb` and the tuning winner in `oracle`. The child
+searches the Frontend's ranked plan list, not every possible engine knob
+combination. Each candidate gets warmups and five timed samples. When a
+reference is available, the child tries candidates in median-time order
+and selects the first whose outputs pass the reference check. Otherwise,
+the lowest median wins. The child measures the winner again with the full
+timing policy and saves its outputs for the parent to validate.
+
+To benchmark both runtimes without correctness checks, use
+`--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
+
+The translator preserves graph operations, data types and tensor layouts.
+It skips operations and attributes that it cannot map, such as resampling,
+variance-based batch normalization, or a ragged layout. The backend can
+decline additional graphs on a specific GPU or software version.
 
 ## PyTorch runtime
 
@@ -867,9 +895,10 @@ Requirements and limits:
 
 ## Oracle
 
-`--oracle` compares the default (out-of-the-box, OOTB) plan of each engine
-with a tuned plan of the same engine. Without it, the tool times the OOTB plan
-only.
+`--oracle` measures a tuned plan as well as the OOTB plan. For cuDNN, see
+[cuDNN runtime](#cudnn-runtime). For PyTorch, see
+[PyTorch kernel selection](#pytorch-kernel-selection). For hipDNN the steps
+below apply independently to every engine row.
 
 The tool builds the OOTB plan through one timed path:
 `create_execution_plan_ext(engine_id, knobs)`, then `check_support()`, then
@@ -1098,7 +1127,8 @@ reads JSON only, not CSV.
 
 | Option | Default | Description |
 |---|---|---|
-| `--by {best,ref,engine}` | best | `best`: the fastest usable engine row of each graph. `ref`: the reference rows. `engine`: the same engine in both files. |
+| `--by {best,default,ref,engine}` | best | `best`: fastest usable engine. `default`: first-ranked hipDNN or cuDNN. `ref`: PyTorch reference. `engine`: same engine in both files. |
+| `--mode {ootb,tuned}` | ootb | Compare the OOTB or tuned plans. |
 | `--metric {kernel,host}` | kernel | Compare kernel medians or submit medians. |
 | `--threshold PCT` | 5 | Regression threshold in percent. |
 | `--allow-mismatch` | off | Compare also when `run.config` (`cache_mode`, `timing_block`, `input_recipe`), row timing/launch mode, or validation state differs. |
@@ -1132,6 +1162,9 @@ Rules:
   rows with `--by ref`. Rows join on runtime, engine ID and engine name.
   When a file has more than one row with the same key, the rows pair in
   order of appearance.
+- Use `--mode tuned` to compare `oracle` plans instead of `ootb`. Missing
+  tuned results are not replaced with OOTB data. If no plan can be compared,
+  a failed tuning run can appear as `A error` or `B error`.
 - When validation ran on a graph (any engine row has verdict `passed` or
   `failed`), `best` selects only `passed` rows and excludes `unchecked` rows.
   When no passing row exists but a `failed` row exists, `best` reports
@@ -1170,8 +1203,24 @@ dnn-benchmark -g 'graphs/*.json' -o new.json
 dnn-benchmark compare base.json new.json
 ```
 
-To compare a ROCm host with a CUDA host, run `--runtime pytorch -o` on each
-host, then compare the two files on one host.
+To compare the default hipDNN heuristic choice with cuDNN, collect AMD
+results with `--runtime hipdnn --validate pytorch --oracle` and no `--engine`
+filter. Collect NVIDIA results with the command in [cuDNN runtime](#cudnn-runtime).
+Then choose the plan and comparison:
+
+```bash
+dnn-benchmark compare amd.json nvidia.json --by default --mode ootb
+dnn-benchmark compare amd.json nvidia.json --by default --mode tuned
+dnn-benchmark compare amd.json nvidia.json --by ref --mode tuned
+```
+
+`--by default` uses the first-ranked hipDNN row and the cuDNN row. The
+pinned hipDNN frontend tries that first-ranked engine by default, but
+can try another if its build fails. The comparison does not substitute
+another row if the first is missing, fails or has no tuned result.
+Use `--by best` to compare the fastest measured engine separately.
+Use `--by ref` for PyTorch-to-PyTorch using the reference rows, or `--by
+engine` for files collected with `--runtime pytorch` on both hosts.
 
 To compare rocKE with hipDNN, see [rocKE runtime](#rocke-runtime).
 

@@ -63,20 +63,21 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           rc=0
-          python setup_env.py -y \
+          python setup_env.py --mode rocm -y \
             --workspace .bad-arch-ws 2> arch.err || rc=$?
           cat arch.err
           test "$rc" -eq 1
           grep -q "could not detect a GPU architecture" arch.err
 
-      # cu124 (not bare PyPI torch, which is CPU-only on Windows) reports
-      # torch.version.cuda even with no GPU, so the cuda path completes here.
+      # Windows uses the CUDA index selected by setup. Keep the Linux smoke
+      # on cu124 to exercise an explicit override without a visible GPU.
       - name: Install smoke (no-GPU CUDA path)
         run: |
-          python setup_env.py \
-            --torch-mode cuda \
-            --torch-index-url https://download.pytorch.org/whl/cu124 \
-            --workspace .ci-workspace
+          torch_index=()
+          if [ "$RUNNER_OS" != "Windows" ]; then
+            torch_index=(--torch-index-url https://download.pytorch.org/whl/cu124)
+          fi
+          python setup_env.py --mode cuda "${torch_index[@]}" --workspace .ci-workspace
 
       - name: Assert install and run unit tests
         env:
@@ -108,12 +109,13 @@ jobs:
       # on any GPU runner label. ROCm PyTorch and rocm-libraries come from
       # rocm-pin.json, or the ROCM_VERSION repository variable when set
       # (including 'latest' for live Quartz selection).
-      - name: Full rocm-mode build
+      - name: Full ROCm setup
         env:
           PIP_NO_CACHE_DIR: "1"
           ROCM_VERSION: ${{ vars.ROCM_VERSION }}
         run: |
           python setup_env.py \
+            --mode rocm \
             --workspace .ci-gpu-workspace \
             ${ROCM_VERSION:+--rocm-version "$ROCM_VERSION"} \
             -y

@@ -1,5 +1,26 @@
 # Troubleshooting
 
+## cuDNN Frontend on NVIDIA
+
+If `--runtime cudnn` fails at startup, use a CUDA build of PyTorch with a
+visible NVIDIA GPU and run `setup_env.py --mode cuda`. Check that
+`cudnn_frontend_backend_version` matches the intended library. A different
+`libcudnn` on `LD_LIBRARY_PATH` can override the backend bundled with PyTorch.
+
+If `timing.mode` is `events`, read `timing.fallback_reason` and stderr.
+Do not compare that result with `staged` results as equal device spans.
+
+On the target NVIDIA GPU, run the gate and execution checks before using
+the results for cross-vendor comparisons:
+
+```bash
+pytest -q tests/integration/test_cudnn_cuda.py -m cuda
+```
+
+The checks exercise the mapped signal, device watchdog, output validation,
+and both runtimes' OOTB and tuned rows. The deviceless tests do not prove
+the driver can run the gate or that any plan runs on a particular GPU.
+
 ## Using ROCm libraries from the venv
 
 Prefer the venv ROCm SDK libraries first to avoid LLVM symbol mismatches:

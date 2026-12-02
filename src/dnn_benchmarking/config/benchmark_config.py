@@ -34,6 +34,7 @@ class RuntimeName(str, Enum):
 
     HIPDNN = "hipdnn"
     PYTORCH = "pytorch"
+    CUDNN = "cudnn"
     ROCKE = "rocke"
     AITER = "aiter"
 
@@ -56,6 +57,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
         }
     ),
     RuntimeName.PYTORCH: frozenset({"--oracle"}),
+    RuntimeName.CUDNN: frozenset({"--oracle", "--validate pytorch"}),
     # --plugin-path locates the shipped rocKE descriptors.
     RuntimeName.ROCKE: frozenset({"--plugin-path", "--validate pytorch"}),
     RuntimeName.AITER: frozenset({"--validate pytorch"}),

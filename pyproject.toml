@@ -16,9 +16,8 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering",
 ]
-# torch is intentionally not listed here — setup_env.py selects either CPU-only
-# torch for CI/testing or ROCm torch nightlies for benchmarking, and pip cannot
-# express those mutually exclusive indices in pyproject.toml.
+# setup_env.py selects the ROCm, CUDA or CPU PyTorch distribution with --mode.
+# Keep PyTorch and vendor runtime packages out of the generic package install.
 dependencies = [
     "numpy>=1.19.0",
     # psutil reads total host RAM in metrics/machine_info.py (with a
