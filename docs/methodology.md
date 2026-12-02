@@ -649,11 +649,9 @@ call runs the find when the database has no record for the problem, and the
 find can take minutes per problem: on one gfx1151 host, 7 convolution graphs
 took 475 s on an empty database and 46 s on the database of an earlier run.
 
-The work directory keeps two selection states (see
-[usage.md](usage.md#work-directory---benchmark-work-dir)).
-`--autotune` runs, runs with a true `HIPDNN_FORCE_BENCHMARKING` in the
-environment, and the tuned runs of `--oracle` read and extend
-`<work>/tuned`. Untuned PyTorch and deterministic MIOpen use `<work>/ootb`.
+The work directory keeps separate selection state for hipDNN and PyTorch
+and for each set of MIOpen Find settings. See
+[Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
 Each untuned `MIOPEN_ENGINE` row starts from an empty user Find database
 and hipDNN cache in its own process, even with `--fast`. If MIOpen needs
 measured Find, it runs independently of other rows. Installed Find records

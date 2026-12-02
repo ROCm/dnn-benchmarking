@@ -9,29 +9,33 @@ Layout of ``--benchmark-work-dir`` (default :func:`work_dir`)::
       cache/                 compile caches, kept: they only save time
         xdg/  miopen-kernels/  comgr/
       ootb/                  selection state of OOTB runs, kept across commands
-        hipdnn-cache/        HIPDNN_CACHE_DIR
-        miopen-user-db/      MIOPEN_USER_DB_PATH (MIOpen find results)
+        {hipdnn,pytorch}/    hipdnn-cache/ and miopen-user-db/
       tuned/                 selection state of tuned runs, kept across commands
-        hipdnn-cache/        (tuned rankings, ingestor winners)
-        miopen-user-db/
+        {hipdnn,pytorch}/    hipdnn-cache/ and miopen-user-db/
       graph-store/           local copy of each graph store prefix (-g s3://...),
         <bucket>/<prefix>/   kept: a sync downloads only new or changed objects
 
-Untuned rows normally use the command's OOTB state. Each untuned
-``MIOPEN_ENGINE`` row instead starts a child with empty selection state,
-including with ``--fast``. Tuned state serves ``--autotune``, a true
-``HIPDNN_FORCE_BENCHMARKING`` in the environment (:func:`benchmarks_kernels`),
-and the tuned runs of ``--oracle`` (``execution.oracle``).
+Each untuned ``MIOPEN_ENGINE`` row starts a child with empty selection
+state, including with ``--fast``. Deterministic MIOpen and tuned hipDNN
+use a child when PyTorch also runs, so they do not read PyTorch's Find
+records. Compile caches remain shared.
 With ``--fresh-state``, the command uses temporary state instead of the kept
 state (:data:`FRESH_STATE_PREFIX`). ``cli.main`` sets the variables.
 """
 
 import getpass
+import hashlib
+import json
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
+
+from .engine_ids import MIOPEN_DETERMINISTIC_ENGINE_ID, MIOPEN_ENGINE_ID
+
+SelectionRuntime = Literal["hipdnn", "pytorch"]
+MIOPEN_FIND_ENV = ("MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE")
 
 #: Compile caches under ``<work>/cache``: variable -> subdirectory.
 COMPILE_CACHE_SUBDIRS: Dict[str, str] = {
@@ -91,9 +95,15 @@ class SelectionState:
 
 
 def isolates_miopen_row(engine_id: int, *, autotune: bool) -> bool:
-    """Use independent selection for the default MIOpen engine, not DET."""
-    # hipDNN's FNV-1a-64 ID of "MIOPEN_ENGINE", including for discovered rows.
-    return engine_id == 0x15B46865C717A122 and not benchmarks_kernels(autotune)
+    """Only the untuned default MIOpen engine needs empty state every row."""
+    return engine_id == MIOPEN_ENGINE_ID and not benchmarks_kernels(autotune)
+
+
+def needs_miopen_child(engine_id: int, *, autotune: bool, uses_pytorch: bool) -> bool:
+    """Keep MIOpen writes out of the PyTorch process, even on old ROCm builds."""
+    return isolates_miopen_row(engine_id, autotune=autotune) or (
+        uses_pytorch and engine_id in (MIOPEN_ENGINE_ID, MIOPEN_DETERMINISTIC_ENGINE_ID)
+    )
 
 
 def work_dir(benchmark_work_dir: Optional[str]) -> Path:
@@ -129,14 +139,14 @@ def _user() -> str:
         raise
 
 
-def ootb_state(work: Path) -> SelectionState:
-    """The OOTB selection state, kept across commands."""
-    return SelectionState.under(work / "ootb")
-
-
-def tuned_state(work: Path) -> SelectionState:
-    """The tuned selection state, kept across commands."""
-    return SelectionState.under(work / "tuned")
+def kept_state(work: Path, runtime: SelectionRuntime, *, tuned: bool) -> SelectionState:
+    """Keep separate records for each runtime and Find policy."""
+    root = work / ("tuned" if tuned else "ootb") / runtime
+    policy = [os.environ.get(name) for name in MIOPEN_FIND_ENV]
+    if any(value is not None for value in policy):
+        digest = hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+        root /= f"find-{digest}"
+    return SelectionState.under(root)
 
 
 def graph_store_cache(work: Path) -> Path:

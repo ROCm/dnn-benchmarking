@@ -86,7 +86,12 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(suite_runner_cli, "collect_environment_info", lambda: {})
     # Runs set these process-wide. setenv records the caller's value so teardown
     # restores it; delenv then gives every test an unset starting point.
-    for name in (*pytorch_tuning.ENV_NAMES, "HIPDNN_FORCE_BENCHMARKING"):
+    for name in (
+        *pytorch_tuning.ENV_NAMES,
+        "HIPDNN_FORCE_BENCHMARKING",
+        "MIOPEN_FIND_MODE",
+        "MIOPEN_FIND_ENFORCE",
+    ):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
 
@@ -575,7 +580,11 @@ def test_run_config_records_non_default_selection_and_validation(
     assert [config[k] for k in selection] == [True, True, str(work)]
 
 
-def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -> None:
+def test_selection_env_records_find_policy_on_ootb_and_tuned_runs(
+    tmp_path, runtime, monkeypatch
+) -> None:
+    monkeypatch.setenv("MIOPEN_FIND_MODE", "5")
+    monkeypatch.setenv("MIOPEN_FIND_ENFORCE", "1")
     runtime(lambda path: _graph(path, [_passed()]))
     plain, oracle = tmp_path / "plain.json", tmp_path / "oracle.json"
     tuned = tmp_path / "tuned.json"
@@ -583,10 +592,11 @@ def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -
     _run(_args("-o", str(oracle), "--oracle"), _graphs(tmp_path, 1))
     _run(_args("-o", str(tuned), "--autotune"), _graphs(tmp_path, 1))
 
-    assert SuiteResult.load(plain)["environment"]["selection_env"] is None
+    for path in (plain, oracle, tuned):
+        env = SuiteResult.load(path)["environment"]["selection_env"]
+        assert env["MIOPEN_FIND_MODE"] == "5"
+        assert env["MIOPEN_FIND_ENFORCE"] == "1"
     assert SuiteResult.load(oracle)["run"]["config"]["oracle"] is True
-    env = SuiteResult.load(oracle)["environment"]["selection_env"]
-    assert set(env) == set(suite_runner_cli._SELECTION_ENV)
     env = SuiteResult.load(tuned)["environment"]["selection_env"]
     assert env["HIPDNN_FORCE_BENCHMARKING"] == "1"
 
@@ -651,7 +661,14 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         None, {}, []
     )
 
-    assert calls == [[a], "Handle", [b], "Handle"]
+    assert [call[0] if isinstance(call, tuple) else call for call in calls] == [
+        [a],
+        "Handle",
+        "destroy",
+        [b],
+        "Handle",
+        "destroy",
+    ]
     assert handles == [None]  # the runner creates one handle per pair
     selections = config.engine_selections_for(config.engine_filter)
     assert [str(s.plugin_path) for s in selections] == [a, b]
@@ -778,7 +795,7 @@ def test_runs_keep_their_selection_state_across_commands(
     assert _engine_main(tmp_path, 1, *args) == 0
 
     (cache, db, first), (_, db2, second) = seen
-    root = work / state
+    root = work / state / "hipdnn"
     assert (cache, db) == (root / "hipdnn-cache", root / "miopen-user-db")
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     config = SuiteResult.load(out)["run"]["config"]
@@ -810,7 +827,7 @@ def test_fresh_state_is_new_empty_and_removed_after_the_command(
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     assert (db3 != db, third) == (True, [])  # the next command starts empty
     assert list(system_tmp.iterdir()) == []
-    assert not list(work.glob("*/miopen-user-db/*"))
+    assert not list(work.glob("**/miopen-user-db/*"))
 
 
 def _profiling_child(monkeypatch) -> list:

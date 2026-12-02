@@ -421,7 +421,7 @@ def test_fresh_state_isolates_oracle_tuned_state(tmp_path) -> None:
         oracle=True,
     )
     fresh_root = tmp_path / "child_tmp"
-    state = oracle._tuned_state(cfg, fresh_root)
+    state = oracle._tuned_state(cfg, "pytorch", fresh_root)
     assert fresh_root in state.hipdnn_cache.parents
     assert (tmp_path / "work" / "tuned") not in state.hipdnn_cache.parents
     argv = oracle._pytorch_tuned_argv(tmp_path / "g.json", cfg, tmp_path / "out.json")

@@ -114,7 +114,7 @@ The CLI collects these values one time, at suite start.
 | `python_version` | string | Python version. |
 | `torch_version` | string | `__version__` of `torch/version.py`. |
 | `amdsmi_available` | bool | `true` when amdsmi loads, initializes and exposes at least one processor handle. Without amdsmi or a mapped handle, `gpu_hbm_gb`, `gpu_pcie_link`, `amdgpu_driver_version`, `gpu_power_cap_w`, `gpu_max_sclk_mhz`, `gpu_compute_partition` and all clock values are `null`. |
-| `selection_env` | object or null | Suite process kernel-selection environment variables (`HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`), each string or `null`. Paths for isolated rows are not recorded here. `null` unless `--oracle` or `--autotune`. |
+| `selection_env` | object or null | Suite process kernel-selection environment variables: `HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`, `MIOPEN_FIND_MODE`, and `MIOPEN_FIND_ENFORCE`. Each value is a string or `null`. This object excludes paths used by isolated rows. Older results may have `null`. |
 
 ## summary
 

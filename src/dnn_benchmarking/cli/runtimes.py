@@ -208,12 +208,13 @@ def _create_hipdnn_handle(
             # pair now so a bad engine or directory fails before any graph.
             for selection in config.engine_selections_for(config.engine_filter):
                 set_plugin_path(hipdnn, selection.plugin_path)
-                _check_engines_loaded(
-                    hipdnn,
-                    hipdnn.Handle(),
-                    [selection.engine_id],
-                    selection.plugin_path,
-                )
+                probe = hipdnn.Handle()
+                try:
+                    _check_engines_loaded(
+                        hipdnn, probe, [selection.engine_id], selection.plugin_path
+                    )
+                finally:
+                    hipdnn.destroy_handle(probe)
             return None
         set_plugin_path(hipdnn, config.plugin_path)
         handle = hipdnn.Handle()

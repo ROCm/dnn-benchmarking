@@ -17,10 +17,10 @@ from typing import Any, Callable, Dict, List, Optional
 from ..common.exceptions import UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
 from ..common.work_dir import (
+    MIOPEN_FIND_ENV,
     env_switch_on,
     isolates_miopen_row,
-    ootb_state,
-    tuned_state,
+    kept_state,
     work_dir,
 )
 from ..config.benchmark_config import (
@@ -49,14 +49,14 @@ WRITE_INTERVAL_S = 10.0
 
 #: Seconds a SIGTERM'd run gets to write its partial file before a forced exit.
 SIGTERM_GRACE_S = 30.0
-
-#: Variables that decide hipDNN kernel selection; recorded for oracle/autotune.
+#: Variables that control selection in the suite process.
 _SELECTION_ENV = (
     "HIPDNN_DISABLE_EXACT_ENGINE_CACHE",
     "HIPDNN_CACHE_DIR",
     "HIPDNN_DISABLE_CACHE",
     "HIPDNN_FORCE_BENCHMARKING",
     "MIOPEN_USER_DB_PATH",
+    *MIOPEN_FIND_ENV,
     "MIOPEN_CUSTOM_CACHE_DIR",
 )
 
@@ -303,8 +303,7 @@ def _run_suite(
 ) -> int:
     """Run every graph, writing results as it goes; return the exit code."""
     environment = collect_environment_info()
-    if config.oracle or config.autotune:
-        environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
     run_config = _run_config(config)
     total = len(graph_paths)
     reporter.print_suite_header(environment, run_config, total)
@@ -475,12 +474,14 @@ def _apply_pytorch_environment(
 def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
     """Report the suite process's selection state and the oracle state."""
     work = work_dir(config.benchmark_work_dir)
-    tuned = tuned_state(work)
     cache = os.environ.get("HIPDNN_CACHE_DIR")
     user_db = os.environ.get("MIOPEN_USER_DB_PATH")
     kept = {
-        tuned.env()["HIPDNN_CACHE_DIR"]: "tuned, kept across commands",
-        ootb_state(work).env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
+        str(
+            kept_state(work, runtime, tuned=tuned).hipdnn_cache
+        ): f"{'tuned' if tuned else 'OOTB'} {runtime}, kept across commands"
+        for runtime in ("hipdnn", "pytorch")
+        for tuned in (False, True)
     }
     in_effect = kept.get(
         cache or "", "created empty for this command, removed after it"
@@ -490,7 +491,7 @@ def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
         oracle = (
             "; --oracle tuned runs use fresh state"
             if config.fresh_state
-            else f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
+            else f"; --oracle tuned runs use separate runtime state under {work / 'tuned'}"
         )
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "

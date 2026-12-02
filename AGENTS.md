@@ -188,14 +188,12 @@ Rules that keep the design intact:
   process can deadlock (seen on MI210), and `--oracle-timeout` then costs
   one row, not the run.
 - `common/work_dir.py` owns the work-directory layout. `cli.main` sets
-  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
-  a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
-  child use the kept `<work>/tuned` state; every other
-  run starts with the kept `<work>/ootb` state. `--fresh-state` replaces the
-  kept state for the command. Each untuned `MIOPEN_ENGINE` row runs in a
-  child with its own empty selection state, even with `--fast`. A profiling
-  child uses the timed row's state and stops with exit code 2 when either
-  variable is missing.
+  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` before GPU startup. The kept
+  `ootb/` and `tuned/` states are separate by runtime and MIOpen Find policy.
+  `--fresh-state` replaces kept state for the command. Each untuned
+  `MIOPEN_ENGINE` row uses a child with empty selection state, even with
+  `--fast`. A profiling child uses the timed row's state and stops with
+  exit code 2 when either variable is missing.
 
 ## Tests
 

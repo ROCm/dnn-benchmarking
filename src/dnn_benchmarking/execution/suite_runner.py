@@ -32,11 +32,12 @@ from typing import (
 
 from ..common import torch_support
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
-from ..common.work_dir import isolates_miopen_row
+from ..common.work_dir import isolates_miopen_row, needs_miopen_child
 from ..config.benchmark_config import (
     AiterRows,
     PyTorchSdpaBackendName,
     ReferencePrecision,
+    RuntimeName,
     SuiteConfig,
     TimingPolicy,
 )
@@ -55,7 +56,6 @@ from ..execution.timing import (
     StallFallbackError,
     Timer,
     _detect_flush_bytes,
-    measure,
     query_free_vram_bytes,
 )
 from ..graph.tensor_info import TensorInfo
@@ -738,7 +738,6 @@ def _time_hipdnn_row(
     plugin_path: Optional[Path],
     *,
     save_outputs: Optional[Callable[[Any, Callable[[], None]], None]] = None,
-    buffer_device: Optional[str] = None,
 ) -> ProviderEngineResult:
     """Build and time one engine plan, then validate or save its outputs."""
     config = ctx.config
@@ -763,9 +762,9 @@ def _time_hipdnn_row(
             row.ootb.workspace_bytes = executor.workspace_size
 
         buf_dev = (
-            _hipdnn_buffer_device(ctx.reference_outputs)
-            if save_outputs is None
-            else buffer_device
+            None
+            if save_outputs is not None
+            else _hipdnn_buffer_device(ctx.reference_outputs)
         )
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
@@ -805,9 +804,6 @@ def _time_hipdnn_row(
                 _validate_row(row, ctx, bm, execute)
             else:
                 save_outputs(bm, execute)
-        # Release the workspace before a child (tuned run, profiling) allocates
-        # its own VRAM.
-        del executor
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:
@@ -1460,6 +1456,8 @@ def _run_graph(
             reference_row = _prepare_references(ctx)
             if reference_row is not None:
                 graph.results.append(reference_row)
+            if _uses_only_child_validation(plans, config):
+                _offload_reference_outputs(ctx)
     for plan in plans:
         graph.results.extend(plan.rows(ctx))
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
@@ -1488,6 +1486,27 @@ def _run_graph(
                 plugin = Path(row.plugin_path) if row.plugin_path else None
                 _run_profiling(row, ctx, row.engine_id, row.engine_name or "", plugin)
     return graph
+
+
+def _uses_only_child_validation(
+    plans: Sequence[RuntimePlan], config: SuiteConfig
+) -> bool:
+    """Do not change the allocator or validation of in-process engine rows."""
+    rows = [(plan.runtime, engine) for plan in plans for engine in plan.engine_ids]
+    return bool(rows) and all(
+        runtime == "hipdnn"
+        and needs_miopen_child(engine, autotune=config.autotune, uses_pytorch=True)
+        for runtime, engine in rows
+    )
+
+
+def _offload_reference_outputs(ctx: _GraphContext) -> None:
+    """Keep host copies for child validation and return the device storage."""
+    for ref in (ctx.reference_outputs or {}).values():
+        if ref.device_data is not None:
+            ref.data = ref.host_data()
+            ref.device_data = None
+    _release_torch_cache()
 
 
 def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
@@ -1557,7 +1576,9 @@ def _run_engine_selection(
     plugin_path: Optional[Path],
 ) -> ProviderEngineResult:
     """One engine row, creating a plugin-scoped handle when none is shared."""
-    if handle is None:
+    owned_handle = handle is None
+    hipdnn = None
+    if owned_handle:
         try:
             import hipdnn_frontend as hipdnn
 
@@ -1565,32 +1586,49 @@ def _run_engine_selection(
             handle = hipdnn.Handle()
         except Exception as e:
             label = engine_id_hex(engine_id) or ""
+            error = f"{type(e).__name__}: {e}"
             return _report_row(
                 ctx.reporter,
                 label,
                 lambda: ProviderEngineResult.error_row(
                     "hipdnn",
                     engine_id,
-                    f"{type(e).__name__}: {e}",
+                    error,
                     engine_name=label,
                     plugin_path=str(plugin_path) if plugin_path else None,
                 ),
             )
-    name, version = _engine_identity(handle, engine_id)
-
-    def run() -> ProviderEngineResult:
+    try:
+        name, version = _engine_identity(handle, engine_id)
         config = ctx.config
-        if isolates_miopen_row(engine_id, autotune=config.autotune):
-            from .miopen_ootb import run_isolated_row
+        fresh_row = isolates_miopen_row(engine_id, autotune=config.autotune)
+        in_child = needs_miopen_child(
+            engine_id,
+            autotune=config.autotune,
+            uses_pytorch=config.validation.enabled
+            or RuntimeName.PYTORCH in config.runtimes,
+        )
+        if owned_handle and in_child:
+            probe, handle = handle, None
+            hipdnn.destroy_handle(probe)
 
-            row = run_isolated_row(ctx, engine_id, name, version, plugin_path)
-        else:
-            row = _time_hipdnn_row(
-                ctx, handle, primer, engine_id, name, version, plugin_path
-            )
-        return _add_hipdnn_oracle(row, ctx, engine_id, plugin_path)
+        def run() -> ProviderEngineResult:
+            if in_child:
+                from .miopen_ootb import run_isolated_row
 
-    return _report_row(ctx.reporter, name, run)
+                row = run_isolated_row(
+                    ctx, engine_id, name, version, plugin_path, fresh_row=fresh_row
+                )
+            else:
+                row = _time_hipdnn_row(
+                    ctx, handle, primer, engine_id, name, version, plugin_path
+                )
+            return _add_hipdnn_oracle(row, ctx, engine_id, plugin_path)
+
+        return _report_row(ctx.reporter, name, run)
+    finally:
+        if owned_handle and handle is not None:
+            hipdnn.destroy_handle(handle)
 
 
 def pytorch_plan(

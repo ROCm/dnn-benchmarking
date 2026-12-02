@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
-from ..common.work_dir import SelectionState, tuned_state, work_dir
+from ..common.work_dir import SelectionRuntime, SelectionState, kept_state, work_dir
 from ..config.benchmark_config import SuiteConfig
 from ..metrics._diagnostic import warn_once
 from ..metrics._subprocess import run_capped
@@ -97,20 +97,21 @@ def _set_throughputs(oracle: OracleResult, row: ProviderEngineResult) -> None:
 
 
 def _tuned_state(
-    config: SuiteConfig, fresh_root: Optional[Path] = None
+    config: SuiteConfig, runtime: SelectionRuntime, fresh_root: Path
 ) -> SelectionState:
     """The tuned selection state, created.
 
-    When ``config.fresh_state`` is set and ``fresh_root`` is supplied, create
-    an isolated empty selection state inside the child's temporary directory
-    instead of reusing the persistent ``<work>/tuned`` state.
+    Fresh runs use the child's temporary directory. Other runs keep state
+    across commands for that runtime and Find policy.
     """
-    if config.fresh_state and fresh_root is not None:
+    if config.fresh_state:
         return SelectionState.under(fresh_root / "tuned-state").create()
-    return tuned_state(work_dir(config.benchmark_work_dir)).create()
+    return kept_state(work_dir(config.benchmark_work_dir), runtime, tuned=True).create()
 
 
-def _child_failure(proc: "subprocess.CompletedProcess[str]") -> str:
+def _child_failure(
+    proc: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired,
+) -> str:
     """The child's last error line, or its last line, for an error message."""
     lines = [
         line.strip()
@@ -164,15 +165,13 @@ def _hipdnn_tuned_argv(
 TUNED_CHILD_ENV = {"HIPDNN_FORCE_BENCHMARKING": "1"}
 
 
-def _hipdnn_tuned_env(
-    config: SuiteConfig, fresh_root: Optional[Path] = None
-) -> Dict[str, str]:
+def _hipdnn_tuned_env(config: SuiteConfig, fresh_root: Path) -> Dict[str, str]:
     """The tuned child's environment: :data:`TUNED_CHILD_ENV` and the tuned
     selection state (``HIPDNN_CACHE_DIR``, ``MIOPEN_USER_DB_PATH``). An
     inherited ``HIPDNN_DISABLE_CACHE`` stays as it is."""
     env = dict(os.environ)
     env.update(TUNED_CHILD_ENV)
-    env.update(_tuned_state(config, fresh_root).env())
+    env.update(_tuned_state(config, "hipdnn", fresh_root).env())
     return env
 
 
@@ -387,7 +386,7 @@ def _run_pytorch_tuned_child(
                 ),
                 timeout_s,
                 env=tuned_subprocess_env(
-                    state_dir, _tuned_state(config, Path(state_dir))
+                    state_dir, _tuned_state(config, "pytorch", Path(state_dir))
                 ),
             )
         except subprocess.TimeoutExpired:

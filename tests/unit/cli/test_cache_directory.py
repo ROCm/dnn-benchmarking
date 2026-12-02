@@ -39,7 +39,7 @@ def test_kept_state_replaces_inherited_paths_and_outlives_the_command(
 
     assert _configure(tmp_path, tuned=tuned) == []
 
-    root = tmp_path / ("tuned" if tuned else "ootb")
+    root = tmp_path / ("tuned" if tuned else "ootb") / "hipdnn"
     hipdnn_cache, user_db = _state()
     assert (hipdnn_cache, user_db) == (root / "hipdnn-cache", root / "miopen-user-db")
     (user_db / "record.ufdb.txt").write_text("find result")
@@ -98,7 +98,13 @@ def test_compile_caches_fill_unset_and_replace_only_when_asked(
 
 
 def _args(work: Path, **overrides) -> argparse.Namespace:
-    values = {"benchmark_work_dir": work, "autotune": False, "fresh_state": False}
+    values = {
+        "benchmark_work_dir": work,
+        "autotune": False,
+        "fresh_state": False,
+        "runtime": "hipdnn",
+        "validate": None,
+    }
     return argparse.Namespace(**{**values, **overrides})
 
 
@@ -111,6 +117,9 @@ def test_a_tuned_child_keeps_the_compile_caches_its_parent_exported(
     """The parent passes --benchmark-work-dir to its children, so only the
     command that the user started may replace inherited compile caches."""
     monkeypatch.setenv("MIOPEN_CUSTOM_CACHE_DIR", "/user/kernels")
+    if tuned_child:
+        monkeypatch.setenv("HIPDNN_CACHE_DIR", str(tmp_path / "inherited-cache"))
+        monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path / "inherited-db"))
 
     _configure_work_dir(_args(tmp_path), tuned_child)
 
@@ -118,7 +127,7 @@ def test_a_tuned_child_keeps_the_compile_caches_its_parent_exported(
     assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"] == (
         kernels if replaced else "/user/kernels"
     )
-    expected_state = tmp_path / ("tuned" if tuned_child else "ootb")
+    expected_state = tmp_path if tuned_child else tmp_path / "ootb" / "hipdnn"
     assert _state()[0].parent == expected_state
 
 
@@ -134,7 +143,7 @@ def test_benchmarking_forced_by_the_environment_runs_on_the_tuned_state(
 
     _configure_work_dir(_args(tmp_path), tuned_child=False)
 
-    assert _state()[0].parent == tmp_path / root
+    assert _state()[0].parent == tmp_path / root / "hipdnn"
 
 
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX uid fallback")
@@ -170,7 +179,26 @@ def test_the_default_work_dir_is_resolved_before_xdg_cache_home_changes(
     work = tmp_path / "xdg" / "dnn-benchmark" / "work"
     assert args.benchmark_work_dir == work
     assert work_dir(str(args.benchmark_work_dir)) == work
-    assert _state()[0] == work / "ootb" / "hipdnn-cache"
+    assert _state()[0] == work / "ootb" / "hipdnn" / "hipdnn-cache"
+
+
+@pytest.mark.parametrize("name", ["MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE"])
+def test_find_policy_changes_do_not_reuse_prior_records(tmp_path, monkeypatch, name):
+    args = _args(tmp_path, runtime="pytorch")
+    monkeypatch.setenv(name, "1")
+    _configure_work_dir(args, tuned_child=False)
+    _, first = _state()
+    (first / "record.ufdb.txt").write_text("policy one")
+
+    monkeypatch.setenv(name, "2")
+    _configure_work_dir(args, tuned_child=False)
+    _, second = _state()
+    assert second != first
+    assert list(second.iterdir()) == []
+
+    monkeypatch.setenv(name, "1")
+    _configure_work_dir(args, tuned_child=False)
+    assert (_state()[1] / "record.ufdb.txt").read_text() == "policy one"
 
 
 def test_unusable_work_dir_names_it(tmp_path: Path) -> None:

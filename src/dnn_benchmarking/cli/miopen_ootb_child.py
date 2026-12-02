@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Time one OOTB MIOpen row with the selection environment set by its parent."""
+"""Time one MIOpen row with the selection environment set by its parent."""
 
 import json
 import sys
@@ -88,7 +88,6 @@ def _run(out_dir: Path) -> None:
             request["engine_version"],
             plugin,
             save_outputs=save_outputs,
-            buffer_device=request["buffer_device"],
         )
         (out_dir / RESULT_FILE).write_text(json.dumps(asdict(row)))
     finally:

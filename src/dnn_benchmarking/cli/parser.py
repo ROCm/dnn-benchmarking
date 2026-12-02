@@ -12,6 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
+from ..common.engine_ids import engine_name_id
 from ..config.benchmark_config import (
     CACHE_MODE_CHOICES,
     INPUT_RECIPE_CHOICES,
@@ -111,14 +112,6 @@ _UINT64 = 1 << 64
 _INT64_MIN = -(1 << 63)
 
 
-def _fnv1a64(name: str) -> int:
-    """64-bit FNV-1a hash; hipDNN derives engine IDs from engine names this way."""
-    value = 0xCBF29CE484222325
-    for byte in name.encode():
-        value = ((value ^ byte) * 0x100000001B3) % _UINT64
-    return value
-
-
 def _signed64(value: int, token: str) -> int:
     """Wrap an unsigned 64-bit engine ID to the signed int64 hipDNN uses."""
     if not _INT64_MIN <= value < _UINT64:
@@ -144,7 +137,7 @@ def parse_engine_id(token: str) -> int:
         return _signed64(int(text), token)
     if re.fullmatch(r"0[xX][0-9a-fA-F]+", text):
         return _signed64(int(text, 16), token)
-    engine_id = _signed64(_fnv1a64(text), token)
+    engine_id = engine_name_id(text)
     TYPED_ENGINE_NAMES[engine_id] = text
     return engine_id
 
@@ -532,7 +525,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 0),
         default=_default(SuiteConfig, "oracle_timeout_s"),
         metavar="SECONDS",
-        help="timeout of each tuned child process (one per row); 0 disables",
+        help="timeout of each tuned or isolated MIOpen child; 0 disables",
         config_key="oracle_timeout",
         config_kind=ConfigKind.SCALAR,
         config_type=int,

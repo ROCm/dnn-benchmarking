@@ -347,7 +347,7 @@ maximum host RSS of the process grew by 0.06 GiB to 0.2 GiB.
 | Option | Default | Description |
 |---|---|---|
 | `--oracle`, `--no-oracle` | off | Also build and time a tuned (`global.benchmarking=1`) plan of each engine, and a tuned PyTorch run. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
-| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned child process (one per row, hipDNN or PyTorch). A child that times out gives `oracle_error` for its row only. `0` disables the limit. |
+| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned or isolated MIOpen child. A timeout fails only that row or its oracle result. `0` disables the limit. |
 
 ### Output
 
@@ -521,8 +521,8 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
   choices in a process-wide cache whose key ignores `cudnn.benchmark`, so a
   tuned run in the benchmark process would reuse or leak the OOTB choice.
 - The child keeps its TunableOp results file in a temporary directory, which
-  the tool deletes after the run. Its MIOpen conv search uses the kept tuned
-  state of the work directory (`<work>/tuned`), as the hipDNN tuned runs do.
+  the tool deletes after the run. Its MIOpen conv search uses `<work>/tuned/pytorch`,
+  separate from the hipDNN tuned state.
 - The child starts after the OOTB buffers are released. It uses the same
   warmup and sampling settings. Its search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
@@ -534,8 +534,9 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
   `oracle_error` and no tuned result.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
-The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. The hipDNN
-MIOpen plugin reads them too, so they would also change the hipDNN rows.
+The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. Both
+runtimes read them. Results record both values, and kept state is separate
+for each pair of values.
 
 ## rocKE runtime
 
@@ -742,31 +743,32 @@ The work directory holds the caches and the kernel-selection state:
 <work>/
   cache/                 compile caches, kept: xdg/, miopen-kernels/, comgr/
   ootb/                  OOTB selection state, kept across commands
-    hipdnn-cache/        HIPDNN_CACHE_DIR
-    miopen-user-db/      MIOPEN_USER_DB_PATH
+    hipdnn/              hipdnn-cache/ and miopen-user-db/
+    pytorch/             hipdnn-cache/ and miopen-user-db/
   tuned/                 tuned selection state, kept across commands
-    hipdnn-cache/
-    miopen-user-db/
+    hipdnn/              hipdnn-cache/ and miopen-user-db/
+    pytorch/             hipdnn-cache/ and miopen-user-db/
   graph-store/           local copy of each graph store prefix, kept
     <bucket>/<prefix>/   (see Graph store)
 ```
 
-- `--autotune` runs, runs with `HIPDNN_FORCE_BENCHMARKING` set to a true
-  value in the environment, and the tuned runs of `--oracle` use `tuned/`. A
-  later command with the same work directory reuses the hipDNN rankings and
-  the MIOpen find results that earlier tuned runs saved.
-- Untuned rows normally use `ootb/`, which preserves Find records across
-  commands. This includes PyTorch and `MIOPEN_ENGINE_DETERMINISTIC`.
-  Tuned rows do not write to `ootb/`.
+- `--autotune` and a true `HIPDNN_FORCE_BENCHMARKING` select `tuned/hipdnn`
+  for hipDNN. The tuned runs of `--oracle` use the respective `tuned/` state.
+- Untuned PyTorch and deterministic MIOpen keep separate Find records. In
+  a run with PyTorch timing or validation, deterministic MIOpen and tuned
+  hipDNN MIOpen rows use a separate process to select their kernels.
+- The tool does not load the old shared databases directly under `ootb/`
+  and `tuned/`. Explicit Find settings select a separate `find-<hash>`
+  subdirectory under the runtime directory.
 - Each untuned `MIOPEN_ENGINE` row starts in a child process with an empty
   user Find database and hipDNN cache, even with `--fast`. When MIOpen needs
   measured Find, the row runs it independently of other rows. MIOpen still
   honors the installed Find database and the caller's Find mode. Compile
   caches remain shared.
 - `--fresh-state` replaces the kept selection state with temporary state
-  for one command. Non-isolated rows share that state. Each tuned `--oracle`
-  child also gets fresh state. Use this option for cold first-run numbers
-  (`first_call_ms`, wall time) when a mode would otherwise reuse state.
+  for one command. MIOpen maintains separate databases for each runtime.
+  Each tuned `--oracle` child also gets fresh state. Use this option for
+  cold first-run numbers when a mode would otherwise reuse state.
 - A profiling child (see [Profiling](#profiling)) uses the timed row's
   selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
@@ -775,8 +777,8 @@ The work directory holds the caches and the kernel-selection state:
   `--benchmark-work-dir`.
 - A work directory that cannot be created stops the run with exit code 2.
 
-The tool states the selection state on stderr, for example
-`selection state: hipDNN cache <work>/ootb/hipdnn-cache, ...`.
+The tool reports the suite process's selection state on stderr, for example
+`selection state: hipDNN cache <work>/ootb/hipdnn/hipdnn-cache, ...`.
 
 ## Kernel selection (`--autotune`)
 
@@ -789,7 +791,7 @@ A hipDNN engine selects a kernel in one of two ways:
   the kernel set.
 
 With the hipDNN backend the tool states the path on stderr, for example
-`kernel selection: heuristic; cache: <work>/ootb/hipdnn-cache`.
+`kernel selection: heuristic; cache: <work>/ootb/hipdnn/hipdnn-cache`.
 This is an info line, so `-q` hides it.
 
 `--autotune` runs on the tuned state of the work directory, which outlives

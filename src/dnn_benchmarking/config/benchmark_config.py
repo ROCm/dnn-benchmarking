@@ -463,9 +463,8 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit in seconds of each tuned child (one per hipDNN or
-    #: PyTorch row); 0: none. Finite by default, so a hung search costs one
-    #: row, not the run.
+    #: Wall-clock limit in seconds of each tuned or isolated MIOpen child.
+    #: Zero disables the limit. A hung search normally costs one row.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine, with only its plugin library loaded. Share a
     #: warm handle except for isolated untuned MIOPEN_ENGINE rows. Needs one

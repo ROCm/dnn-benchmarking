@@ -1494,6 +1494,7 @@ def test_per_engine_handle_loads_only_that_rows_plugin(fake, monkeypatch):
             PluginLoadingMode=SimpleNamespace(ABSOLUTE="abs"),
             set_engine_plugin_paths=lambda paths, mode: calls.append((paths, mode)),
             Handle=make_handle,
+            destroy_handle=lambda handle: None,
         ),
     )
     a, b = Path("/a"), Path("/b")
@@ -1637,6 +1638,87 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
     assert "discover" not in fake.events
 
 
+def test_isolated_child_starts_after_probe_and_reference_vram_are_released(
+    fake, tmp_path, monkeypatch
+):
+    import json
+    from dataclasses import asdict
+
+    from dnn_benchmarking.common.engine_ids import MIOPEN_ENGINE_ID
+    from dnn_benchmarking.execution import miopen_ootb
+
+    events = []
+    engine = MIOPEN_ENGINE_ID
+    reference = suite_runner.ReferenceOutput(
+        data=None, tensor_uid=2, device_data=object()
+    )
+    monkeypatch.setattr(
+        type(reference),
+        "host_data",
+        lambda self: REF.copy() if self.data is None else self.data,
+    )
+
+    def prepare(ctx):
+        ctx.reference_outputs = {2: reference}
+
+    def launch(argv, timeout, *, env):
+        assert events[-1] == "destroy"
+        assert reference.device_data is None
+        out_dir = Path(argv[-1])
+        np.save(out_dir / "output_2.npy", REF)
+        row = suite_runner.ProviderEngineResult("hipdnn", engine, "success")
+        (out_dir / "result.json").write_text(json.dumps(asdict(row)))
+        events.append("child")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(suite_runner, "_prepare_references", prepare)
+    monkeypatch.setattr(miopen_ootb, "run_capped", launch)
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "hipdnn_frontend",
+        SimpleNamespace(
+            Handle=lambda: _Handle({engine: "MIOPEN_ENGINE"}),
+            destroy_handle=lambda handle: events.append("destroy"),
+            set_engine_plugin_paths=lambda paths, mode: None,
+            PluginLoadingMode=SimpleNamespace(ABSOLUTE="abs"),
+        ),
+    )
+
+    graph, _ = _validate(
+        engine_filter=[engine, engine],
+        handle=None,
+        plugin_paths=[tmp_path / "a", tmp_path / "b"],
+    )
+
+    assert [row.verdict for row in graph.results] == ["passed", "passed"]
+    assert events == ["destroy", "child", "destroy", "child"]
+
+
+def test_child_saved_outputs_use_hipdnn_storage_even_with_device_reference(fake):
+    config = SuiteConfig()
+    ctx = suite_runner._GraphContext(
+        PATH, GRAPH, "g", TENSORS, config, Reporter(io.StringIO()), {}
+    )
+    ctx.reference_outputs = {
+        2: suite_runner.ReferenceOutput(data=None, tensor_uid=2, device_data=object())
+    }
+
+    row = suite_runner._time_hipdnn_row(
+        ctx,
+        _Handle(),
+        suite_runner.EnginePrimer(),
+        1,
+        "ENG_A",
+        "",
+        None,
+        save_outputs=lambda buffers, execute: execute(),
+    )
+
+    assert row.status == "success"
+    assert fake.buffer_devices == [None]
+
+
 @pytest.mark.parametrize("fast", [False, True], ids=["default", "fast"])
 def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
     fake, tmp_path, monkeypatch, fast
@@ -1646,7 +1728,9 @@ def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
     from dnn_benchmarking.execution import miopen_ootb
     from dnn_benchmarking.metrics import profiling_orchestrator
 
-    engine = 0x15B46865C717A122
+    from dnn_benchmarking.common.engine_ids import MIOPEN_ENGINE_ID
+
+    engine = MIOPEN_ENGINE_ID
     work = tmp_path / "work"
     db_var = "MIOPEN_USER_DB_PATH"
     monkeypatch.setenv(db_var, str(tmp_path / "inherited"))
@@ -1656,8 +1740,10 @@ def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
     monkeypatch.setenv("MIOPEN_FIND_MODE", "DYNAMIC_HYBRID")
     for name in ("XDG_CACHE_HOME", "MIOPEN_CUSTOM_CACHE_DIR", "AMD_COMGR_CACHE_DIR"):
         monkeypatch.setenv(name, str(tmp_path / "compile-cache"))
-    _configure_cache_env(work, tuned=False, fresh=False, replace_compile_caches=False)
-    parent_db = work / "ootb" / "miopen-user-db"
+    _configure_cache_env(
+        work, tuned=False, fresh=False, replace_compile_caches=False, runtime="pytorch"
+    )
+    parent_db = Path(os.environ[db_var])
     record = "gpu.ufdb.txt"
     writes = []
     if fast:
@@ -1683,7 +1769,7 @@ def test_miopen_rows_do_not_inherit_pytorch_or_each_others_find_db(
     snapshots = []
     profiles = []
 
-    def run_find(argv, timeout, *, env, capture_output):
+    def run_find(argv, timeout, *, env):
         # Replace native execution with a CPU Find model in a real process.
         # The outcome depends only on what that process can see in its DB.
         child = """
@@ -1696,7 +1782,7 @@ class Handle:
     def __init__(self):
         self.db = pathlib.Path(os.environ["MIOPEN_USER_DB_PATH"])
 
-def time_row(ctx, handle, primer, engine, name, version, plugin, *, save_outputs, buffer_device):
+def time_row(ctx, handle, primer, engine, name, version, plugin, *, save_outputs):
     assert set(ctx.input_data) == {1}
     found = list(handle.db.iterdir())
     if not found:
@@ -1726,7 +1812,8 @@ sys.exit(child.main(pathlib.Path(sys.argv[1])))
         assert env["HIPDNN_DISABLE_CACHE"] == "1"
         assert env["MIOPEN_FIND_MODE"] == "DYNAMIC_HYBRID"
         assert env["MIOPEN_CUSTOM_CACHE_DIR"] == os.environ["MIOPEN_CUSTOM_CACHE_DIR"]
-        return launch([sys.executable, "-c", child, argv[-1]], 30, env=env)
+        assert timeout == 1800
+        return launch([sys.executable, "-c", child, argv[-1]], timeout, env=env)
 
     def profile(**kw):
         db = kw["selection_root"] / "miopen-user-db"
@@ -1786,6 +1873,86 @@ sys.exit(child.main(pathlib.Path(sys.argv[1])))
     assert [r.ootb.workspace_bytes for r in rows] == [42, 42]
     assert len(set(snapshots)) == 2 and parent_db not in snapshots
     assert all(not db.exists() for db in snapshots)
+
+
+@pytest.mark.parametrize("autotune", [False, True], ids=["det", "autotune"])
+def test_mixed_miopen_rows_reuse_only_hipdnn_find_records(
+    fake, tmp_path, monkeypatch, autotune
+):
+    from dnn_benchmarking.cli.main import _configure_work_dir
+    from dnn_benchmarking.cli.parser import create_parser, parse_engine_id
+    from dnn_benchmarking.execution import miopen_ootb
+
+    engine_name = "MIOPEN_ENGINE" if autotune else "MIOPEN_ENGINE_DETERMINISTIC"
+    engine = parse_engine_id(engine_name)
+    work = tmp_path / "work"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "compile"))
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
+    args = create_parser().parse_args(
+        [
+            "--runtime",
+            "hipdnn,pytorch",
+            "--benchmark-work-dir",
+            str(work),
+            *(["--autotune"] if autotune else []),
+        ]
+    )
+    _configure_work_dir(args, tuned_child=False)
+    parent_db = Path(os.environ["MIOPEN_USER_DB_PATH"])
+    record = "same-key.ufdb.txt"
+    (parent_db / record).write_text("PyTorch solver")
+    seen = []
+
+    def find(argv, timeout, *, env):
+        db = Path(env["MIOPEN_USER_DB_PATH"])
+        path = db / record
+        seen.append(path.read_text() if path.exists() else None)
+        path.write_text("hipDNN solver")
+        assert db.parent == work / ("tuned" if autotune else "ootb") / "hipdnn"
+        from dataclasses import asdict
+        import json
+
+        row = suite_runner.ProviderEngineResult("hipdnn", engine, "success")
+        (Path(argv[-1]) / "result.json").write_text(json.dumps(asdict(row)))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(miopen_ootb, "run_capped", find)
+    for _ in range(2):
+        graph, _ = _run(
+            engine_filter=[engine],
+            handle=_Handle({engine: engine_name}),
+            runtime="hipdnn,pytorch",
+            autotune=autotune,
+            benchmark_work_dir=str(work),
+        )
+        assert graph.results[0].status == "success"
+    assert seen == [None, "hipDNN solver"]
+    assert (parent_db / record).read_text() == "PyTorch solver"
+
+
+@pytest.mark.parametrize("hang", [False, True], ids=["crash", "timeout"])
+def test_isolated_miopen_child_failure_keeps_diagnostics(
+    fake, monkeypatch, capfd, hang
+):
+    from dnn_benchmarking.common.engine_ids import MIOPEN_ENGINE_ID
+    from dnn_benchmarking.execution import miopen_ootb
+
+    launch = miopen_ootb.run_capped
+
+    def failing_child(argv, timeout, *, env):
+        script = "import sys, time; print('native: HIP error', file=sys.stderr, flush=True); "
+        script += "time.sleep(30)" if hang else "sys.exit(17)"
+        return launch([sys.executable, "-c", script], timeout, env=env)
+
+    monkeypatch.setattr(miopen_ootb, "run_capped", failing_child)
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
+    graph, _ = _run(engine_filter=[MIOPEN_ENGINE_ID], oracle_timeout_s=1, quiet=True)
+
+    [row] = graph.results
+    assert row.status == "error"
+    assert "native: HIP error" in row.error_message
+    assert ("timed out after 1 s" if hang else "exited 17") in row.error_message
+    assert "native: HIP error" not in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(
