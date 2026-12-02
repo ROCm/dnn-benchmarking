@@ -15,6 +15,7 @@ from ..execution.suite_runner import (
     GraphPlanner,
     aiter_planner,
     aiter_session,
+    cudnn_planner,
     hipdnn_planner,
     pytorch_plan,
     rocke_planner,
@@ -68,6 +69,8 @@ def start_runtime(
             if handle is not None:
                 resources.callback(hipdnn.destroy_handle, handle)
             planners.append(hipdnn_planner(handle, prime_once=config.fast))
+        elif runtime is RuntimeName.CUDNN:
+            planners.append(_start_cudnn(reporter, resources))
         else:
             planners.append(_STARTERS[runtime](config, reporter))
     return lambda path, graph_json, infos: run_graph(
@@ -78,6 +81,20 @@ def start_runtime(
 def _start_pytorch(config: SuiteConfig, reporter: Reporter) -> GraphPlanner:
     _check_torch_gpu("pytorch")
     return pytorch_plan
+
+
+def _start_cudnn(reporter: Reporter, resources: ExitStack) -> GraphPlanner:
+    from ..execution.cudnn_executor import require_cuda_frontend
+
+    try:
+        frontend = require_cuda_frontend()
+        handle = frontend.create_handle()
+        resources.callback(frontend.destroy_handle, handle)
+        backend = frontend.backend_version()
+    except Exception as e:
+        raise RuntimeStartupError(f"--runtime cudnn: {type(e).__name__}: {e}") from e
+    reporter.info(f"cuDNN Frontend {frontend.__version__} (backend {backend})")
+    return cudnn_planner(frontend, handle)
 
 
 def _start_rocke(config: SuiteConfig, reporter: Reporter) -> GraphPlanner:

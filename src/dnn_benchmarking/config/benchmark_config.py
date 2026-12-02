@@ -34,6 +34,7 @@ class RuntimeName(str, Enum):
 
     HIPDNN = "hipdnn"
     PYTORCH = "pytorch"
+    CUDNN = "cudnn"
     ROCKE = "rocke"
     AITER = "aiter"
 
@@ -56,6 +57,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
         }
     ),
     RuntimeName.PYTORCH: frozenset({"--oracle"}),
+    RuntimeName.CUDNN: frozenset({"--oracle", "--validate pytorch"}),
     # --plugin-path locates the shipped rocKE descriptors.
     RuntimeName.ROCKE: frozenset({"--plugin-path", "--validate pytorch"}),
     RuntimeName.AITER: frozenset({"--validate pytorch"}),
@@ -463,7 +465,7 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit in seconds of each tuned or isolated MIOpen child.
+    #: Wall-clock limit in seconds for each tuned child or isolated MIOpen row.
     #: Zero disables the limit. A hung search normally costs one row.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine, with only its plugin library loaded. Share a

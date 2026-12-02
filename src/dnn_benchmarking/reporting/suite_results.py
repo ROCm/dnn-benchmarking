@@ -86,6 +86,8 @@ ENVIRONMENT_KEYS = (
     "rocm_version",
     "cuda_version",
     "cudnn_version",
+    "cudnn_frontend_version",
+    "cudnn_frontend_backend_version",
     "hipdnn_version",
     "rocm_build_version",
     "rocm_build_date",
@@ -270,6 +272,7 @@ class PlanResult:
         dispatch: PyTorch rows: what one untimed launch of the timed path
             ran (keys per :data:`DISPATCH_KEYS`). None on other rows, or
             when the capture failed.
+        selection: cuDNN rows: provenance of the selected execution plan.
     """
 
     cpu_build_time_ms: Optional[float] = None
@@ -281,6 +284,7 @@ class PlanResult:
     derived_gbytes_per_s: Optional[float] = None
     correctness: Optional[CorrectnessResult] = None
     dispatch: Optional[Dict[str, Any]] = None
+    selection: Optional[Dict[str, Any]] = None
 
     def plan_dict(self) -> Dict[str, Any]:
         """Convert to the v3 plan object (``ootb`` and ``oracle``)."""
@@ -300,6 +304,7 @@ class PlanResult:
                 if self.dispatch is not None
                 else None
             ),
+            "selection": self.selection,
         }
 
 

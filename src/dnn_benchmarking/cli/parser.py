@@ -358,6 +358,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         help="comma list of "
         + ", ".join([*_values(RuntimeName), *RUNTIME_VARIANTS])
         + ": hipdnn runs engine plugins; pytorch runs the graph through PyTorch; "
+        "cudnn runs one cuDNN Frontend plan on NVIDIA CUDA; "
         "rocke launches rocKE kernels directly (SDPA forward today); "
         "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
         "(AITER's own backend selection) and one row per backend; aiter:auto "
@@ -514,9 +515,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Comparison",
         SuiteConfig,
         "oracle",
-        "also build and time a global.benchmarking=1 plan per engine, and a "
-        "tuned PyTorch run, each in its own child process (much slower; not "
-        "with --autotune)",
+        "also time tuned hipDNN, cuDNN and PyTorch plans in separate child "
+        "processes (much slower; not with --autotune)",
     ),
     CliOption(
         flags=("--oracle-timeout",),
@@ -525,7 +525,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 0),
         default=_default(SuiteConfig, "oracle_timeout_s"),
         metavar="SECONDS",
-        help="timeout of each tuned or isolated MIOpen child; 0 disables",
+        help="timeout for each tuned child or isolated MIOpen row; 0 disables",
         config_key="oracle_timeout",
         config_kind=ConfigKind.SCALAR,
         config_type=int,
