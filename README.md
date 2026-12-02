@@ -1,78 +1,66 @@
+<div align="center">
+
 # dnn-benchmarking
 
-Benchmarking and validation tool for hipDNN graphs.
+**Unified benchmarking and numerical validation for hipDNN graphs across ROCm and CUDA runtimes.**
 
-> **Caution**: This tool is in early development and can change. Do not use it in build workflows or CI gating.
+[![Unit Tests](https://github.com/ROCm/dnn-benchmarking/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/ROCm/dnn-benchmarking/actions/workflows/unit-tests.yml)
+[![Graph Deserialize](https://github.com/ROCm/dnn-benchmarking/actions/workflows/check-deserialize.yml/badge.svg)](https://github.com/ROCm/dnn-benchmarking/actions/workflows/check-deserialize.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Backends](https://img.shields.io/badge/runtimes-hipDNN%20%7C%20PyTorch%20%7C%20rocKE%20%7C%20AITER-ED1C24)](#runtimes)
 
-## Purpose
+[Quick Start](#quick-start) · [Runtimes](#runtimes) · [Commands](#command-forms) · [Documentation](#documentation) · [Graph Validation](#validating-graphs) · [Tests](#tests)
 
-The tool:
+</div>
 
-- Loads serialized hipDNN graphs (JSON).
-- Runs each graph through:
-  - hipDNN engine plugins (default).
-  - `--runtime pytorch`.
-  - `--runtime rocke`.
-  - `--runtime aiter`.
-- Accepts a comma list for `--runtime`, for example `--runtime hipdnn,rocke`.
+> [!CAUTION]
+> **Early development:** Interfaces, schemas, and defaults can change. Do not use `dnn-benchmarking` for CI gating or release workflows.
 
-## Requirements
+## Runtimes
 
-| Use | Requires |
-|---|---|
-| All use | Python 3.12+ |
-| hipDNN runtime | AMD GPU with ROCm, `hipdnn_frontend`, and engine plugins. `setup_env.py` builds them. |
-| PyTorch runtime | ROCm or CUDA build of PyTorch. hipDNN not needed. |
-| rocKE runtime | See [rocKE runtime](docs/usage.md#rocke-runtime). |
-| AITER runtime | See [AITER runtime](docs/usage.md#aiter-runtime). |
-| `--validate pytorch` | Any build. CPU is enough. |
-| Profiling flags | Optional: `amdsmi`, `rocprofv3`, `perf`, `rocprof-compute`. |
+Runs serialized hipDNN graphs (`.json`) through one or more runtimes in a single pass (`--runtime hipdnn,rocke`), measures stall-gated median kernel time (`kernel_med`), and optionally validates outputs against a PyTorch reference.
 
-> **Mixed-prefix hazard**: With ROCm torch and a separate `--rocm-prefix`, one process can see two hipDNN backends. Read [Mixed ROCm torch and hipDNN prefixes](docs/setup.md#mixed-rocm-torch-and-hipdnn-prefixes) before you use `--validate pytorch`.
+| Runtime | Flag | Platform | Requirements |
+|---|---|---|---|
+| **hipDNN** | `hipdnn` *(default)* | AMD ROCm | `hipdnn_frontend` + engine plugins (`setup_env.py` builds both) |
+| **PyTorch** | `--runtime pytorch` | AMD ROCm / NVIDIA CUDA | ROCm or CUDA PyTorch >= 2.5 (no hipDNN required) |
+| **rocKE** | `--runtime rocke` | AMD ROCm (Linux) | See [rocKE runtime](docs/usage.md#rocke-runtime) |
+| **AITER** | `--runtime aiter` | AMD ROCm (Linux) | See [AITER runtime](docs/usage.md#aiter-runtime) |
+| **Validation** | `--validate pytorch` | Any | Any PyTorch >= 2.5 (CPU build is sufficient) |
+| **Profiling** | `--profile` / `--roofline` | AMD ROCm (Linux) | Optional: `amdsmi`, `rocprofv3`, `perf`, `rocprof-compute` |
+
+> [!WARNING]
+> **Mixed-prefix hazard:** Using ROCm PyTorch with a separate `--rocm-prefix` can expose two `libhipdnn_backend.so` builds in one process. Read [Mixed ROCm torch and hipDNN prefixes](docs/setup.md#mixed-rocm-torch-and-hipdnn-prefixes) before combining them with `--validate pytorch`.
 
 ## Quick start
 
-1. Set up the environment:
+**1. Bootstrap environment** *(Python 3.12+; see [docs/setup.md](docs/setup.md) for CUDA, CPU-only, or Docker)*
 
-   ```bash
-   python3 setup_env.py --workspace .workspace
-   source .workspace/.venv/bin/activate
-   ```
+```bash
+python3 setup_env.py --workspace .workspace
+source .workspace/.venv/bin/activate
+```
 
-   For CUDA, CPU-only, or Docker hosts, see [docs/setup.md](docs/setup.md).
+**2. Benchmark a graph** *(hipDNN or PyTorch)*
 
-2. Run one graph on hipDNN:
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json
+dnn-benchmark -g graphs/sample_conv_fwd.json --runtime pytorch
+```
 
-   ```bash
-   dnn-benchmark -g graphs/sample_conv_fwd.json
-   ```
+**3. Validate a suite and save results**
 
-   Sample output header:
+```bash
+dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.json
+dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.csv
+```
 
-   ```text
-   sample_conv_fwd (sample_conv_fwd_16x16x16x16_k16_3x3) [c6ab89a41cb4]
-   ```
+**4. Compare two runs** *(`speedup = A / B`; `> 1.0` means `B` is faster)*
 
-   The engines are `MIOPEN_ENGINE` and `MIOPEN_ENGINE_DETERMINISTIC`.
-
-3. Run the same graph on PyTorch:
-
-   ```bash
-   dnn-benchmark -g graphs/sample_conv_fwd.json --runtime pytorch
-   ```
-
-4. Run a graph set with validation and save results:
-
-   ```bash
-   dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.json
-   dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.csv
-   ```
-
-5. Compare two JSON result files. Speedup = A / B. A value above 1 means B is faster.
-
-   ```bash
-   dnn-benchmark compare base.json results.json
-   ```
+```bash
+dnn-benchmark compare base.json results.json
+```
 
 ## Command forms
 
@@ -82,52 +70,44 @@ dnn-benchmark --config FILE [options]
 dnn-benchmark compare A.json B.json [options]
 ```
 
-`python -m dnn_benchmarking` runs the same command.
-
-For all flags, run `dnn-benchmark --help` and `dnn-benchmark compare --help`. The help text is the authoritative option list.
+> [!TIP]
+> `python -m dnn_benchmarking` is equivalent to `dnn-benchmark`. Run `dnn-benchmark --help`, `dnn-benchmark compare --help`, or `python3 setup_env.py --help` for the authoritative CLI option reference.
 
 ## Documentation
 
-| File | Content |
+| Doc | Scope |
 |---|---|
-| [setup.md](docs/setup.md) | `setup_env.py`: torch modes, CMake defines, rocm-libraries source, CUDA hosts, Docker. |
-| [usage.md](docs/usage.md) | Runtime behavior, config files, output, exit codes, `compare`, profiling. |
-| [graph-store.md](docs/graph-store.md) | Object keys, tag vocabulary, `--tag` queries, upload procedure. |
-| [methodology.md](docs/methodology.md) | What `kernel_med` measures, warmup, cache modes, stop rule, statistics, parity with rocKE and PyTorch, known limits. |
-| [results-schema.md](docs/results-schema.md) | Result schema v3 (JSON and CSV). |
-| [troubleshooting.md](docs/troubleshooting.md) | ROCm library paths, profiler requirements, artefacts. |
-| [AGENTS.md](AGENTS.md) | Architecture and development rules. |
-
-## Exit codes
-
-See [Exit codes](docs/usage.md#exit-codes).
+| [docs/setup.md](docs/setup.md) | `setup_env.py` torch modes, Quartz/nightly pins, CMake defines, AITER, CUDA, Docker |
+| [docs/usage.md](docs/usage.md) | Engine selection, runtimes, `--fast`, `--oracle`, config files, [exit codes](docs/usage.md#exit-codes), `compare` |
+| [docs/graph-store.md](docs/graph-store.md) | S3 object keys, tag vocabulary, `--tag` queries, upload workflow |
+| [docs/methodology.md](docs/methodology.md) | `kernel_med`, stall-gating, cache modes, stop rules, statistics, parity, limits |
+| [docs/results-schema.md](docs/results-schema.md) | Result schema v3 contract (JSON and CSV) |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | ROCm library paths, profiler permissions, artefacts |
+| [AGENTS.md](AGENTS.md) | Architecture and development rules |
 
 ## Validating graphs
 
-Run these checks before you upload graphs.
+Run `tools/check_deserialize.py` before uploading graphs to the store (accepts globs, directories, and tarball trees; exits non-zero on failure):
 
-| Command | Needs hipDNN build | Notes |
+| Command | hipDNN build | Purpose |
 |---|---|---|
-| `python tools/check_deserialize.py --level json --src src graphs` | No | Pure-Python loader. |
-| `python tools/check_deserialize.py --level opgraph graphs` | Yes | |
-| `python tools/check_deserialize.py --level json --src src <work>/graph-store/therock-dvc/dnn-benchmarking-graphs` | No | Checks a local graph store copy. |
+| `python tools/check_deserialize.py --level json --src src graphs` | No | Pure-Python loader check |
+| `python tools/check_deserialize.py --level opgraph graphs` | Yes | Full backend opgraph deserialize + finalize |
+| `python tools/check_deserialize.py --level json --src src <work>/graph-store/therock-dvc/dnn-benchmarking-graphs` | No | Local graph store copy |
 
-The script accepts globs, directories, and tarball trees. It exits non-zero on any failure and prints the first failures.
+<details>
+<summary><strong>SDPA validation warning codes</strong> (<code>NOSCALE</code>, <code>DECODE</code>)</summary>
 
-It also prints warnings:
+- **`NOSCALE`** *(exit 0; `--strict-scale` fails)*: SDPA forward/backward node has neither `attn_scale_value` nor `scale_tensor_uid` (hipDNN defaults to `1.0`, matching cuDNN).
+- **`DECODE`** *(exit 0; `--strict-decode-mask` fails)*: Causal SDPA node has `Sq = 1` with a top-left effective diagonal (attends only key 0). Other effective top-left causal nodes with `Sq != Skv` also warn; bottom-right is standard for decode and chunked prefill.
 
-- `NOSCALE`: an SDPA node (forward or backward) has neither `attn_scale_value` nor `scale_tensor_uid`. hipDNN reads 1.0, as cuDNN does. Exit 0. `--strict-scale` makes it a failure.
-- `DECODE`: a causal SDPA node has Sq = 1 and a top-left effective diagonal. It attends only key 0. Exit 0. `--strict-decode-mask` makes it a failure.
-
-"Effective" means the mask hipDNN resolves. Other effective top-left causal nodes with Sq != Skv give a warning. Bottom-right is usual for decode and chunked prefill.
-
-## Related tools
-
-- `dnn-convert-shapes`: <https://github.com/ROCm/rocm-libraries/tree/develop/projects/hipdnn/tools/dnn-convert-shapes>
+</details>
 
 ## Tests
 
-- `pytest -m "not gpu"`: any host.
-- `pytest`: GPU host with ROCm or CUDA.
+- **Unit tests (any host):** `pytest -m "not gpu"`
+- **Full suite (ROCm / CUDA GPU):** `pytest` — see [AGENTS.md#tests](AGENTS.md#tests)
 
-See [AGENTS.md#tests](AGENTS.md#tests).
+### Related tools
+
+- [`dnn-convert-shapes`](https://github.com/ROCm/rocm-libraries/tree/develop/projects/hipdnn/tools/dnn-convert-shapes)
