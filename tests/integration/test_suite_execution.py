@@ -10,6 +10,8 @@ import re
 import sys
 
 import pytest
+from dnn_benchmarking.common.exceptions import InvalidKnobError
+from dnn_benchmarking.config.benchmark_config import TimingPolicy
 
 from dnn_benchmarking.config import (
     RuntimeName,
@@ -251,3 +253,129 @@ def test_nondefault_sdpa_backend_errors_without_native_sdpa(torch_gpu) -> None:
     [row] = result.results
     assert row.verdict == "error"
     assert row.ootb.gpu_kernel_stats is None and row.ootb.host_stats is None
+
+
+def _first_miopen_engine_with_knobs(hipdnn):
+    """Pick a sample_conv_fwd engine exposing global.benchmarking and workspace_size_limit."""
+    path, graph_json, tensor_infos = load_graph("sample_conv_fwd.json")
+    handle = hipdnn.Handle()
+    graph_str = json.dumps(graph_json)
+    engines = Executor(graph_str, TimingPolicy()).discover_engines(handle)
+    for eid in engines:
+        ex = Executor(graph_str, TimingPolicy())
+        ex._build_through_operation_graph(handle)
+        exposed = {k.knob_id: k for k in ex._get_exposed_knobs(eid)}
+        if {"global.benchmarking", "global.workspace_size_limit"} <= set(exposed):
+            ws_default = int(exposed["global.workspace_size_limit"].default_value)
+            return path, graph_json, tensor_infos, eid, ws_default
+    pytest.skip(
+        "No sample_conv_fwd engine exposes global.benchmarking and workspace_size_limit"
+    )
+
+
+def test_hipdnn_knob_pinning_validates_and_records_typed_knobs(hipdnn) -> None:
+    """--knob pins real hipDNN knobs, skips constraint violations, and rejects unknown IDs."""
+    path, graph_json, tensor_infos, eid, _ = _first_miopen_engine_with_knobs(hipdnn)
+    handle = hipdnn.Handle()
+    pinned = {"global.benchmarking": 0, "global.workspace_size_limit": 0}
+
+    result = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        SuiteConfig(
+            warmup_iters=1,
+            benchmark_iters=2,
+            engine_filter=[eid],
+            knobs=pinned,
+        ),
+        Reporter(output=io.StringIO()),
+        [hipdnn_planner(handle)],
+    )
+    assert result.error is None, result.error
+    [row] = result.results
+    assert row.status == "success", row.error_message or row.skip_reason
+    assert row.knobs == pinned
+    row_dict = json.loads(json.dumps(row.to_dict(), allow_nan=False))
+    assert row_dict["engine"]["knobs"] == pinned
+
+    # Out-of-range value for IntConstraint{min=0, max=1} produces a skipped row.
+    oob = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        SuiteConfig(
+            warmup_iters=1,
+            benchmark_iters=2,
+            engine_filter=[eid],
+            knobs={"global.benchmarking": 99},
+        ),
+        Reporter(output=io.StringIO()),
+        [hipdnn_planner(handle)],
+    )
+    [oob_row] = oob.results
+    assert oob_row.status == "skipped"
+    assert oob_row.skip_reason and "global.benchmarking" in oob_row.skip_reason
+
+    # Unknown knob ID raises fatal InvalidKnobError through the real backend.
+    with pytest.raises(InvalidKnobError, match="nonexistent.knob"):
+        run_graph(
+            path,
+            graph_json,
+            tensor_infos,
+            SuiteConfig(
+                warmup_iters=1,
+                benchmark_iters=2,
+                engine_filter=[eid],
+                knobs={"nonexistent.knob": 1},
+            ),
+            Reporter(output=io.StringIO()),
+            [hipdnn_planner(handle)],
+        )
+
+
+def test_hipdnn_sweep_knobs_runs_baseline_and_candidates(hipdnn, tmp_path) -> None:
+    """--sweep-knobs runs baseline + valid candidates and skips out-of-range candidates."""
+    path, graph_json, tensor_infos, eid, ws_default = _first_miopen_engine_with_knobs(
+        hipdnn
+    )
+    ws_alt = max(1, ws_default // 2)
+    candidates_path = tmp_path / "candidates.json"
+    candidates_path.write_text(
+        json.dumps(
+            [
+                {"id": "ws0", "knobs": {"global.workspace_size_limit": 0}},
+                {"id": "ws_alt", "knobs": {"global.workspace_size_limit": ws_alt}},
+                {"id": "oob", "knobs": {"global.benchmarking": 99}},
+            ]
+        )
+    )
+
+    result = run_graph(
+        path,
+        graph_json,
+        tensor_infos,
+        SuiteConfig(
+            warmup_iters=1,
+            benchmark_iters=2,
+            engine_filter=[eid],
+            sweep_knobs=True,
+            knob_candidates=candidates_path,
+        ),
+        Reporter(output=io.StringIO()),
+        [hipdnn_planner(hipdnn.Handle())],
+    )
+    assert result.error is None, result.error
+    assert len(result.results) == 4
+    base, ws0, ws_alt_row, oob = result.results
+
+    assert base.status == "success" and base.knobs is None
+    assert ws0.status == "success"
+    assert ws0.engine_name == f"{base.engine_name}[ws0]"
+    assert ws0.knobs == {"global.workspace_size_limit": 0}
+    assert ws_alt_row.status == "success"
+    assert ws_alt_row.engine_name == f"{base.engine_name}[ws_alt]"
+    assert ws_alt_row.knobs == {"global.workspace_size_limit": ws_alt}
+    assert oob.status == "skipped"
+    assert oob.engine_name == f"{base.engine_name}[oob]"
+    assert oob.skip_reason
