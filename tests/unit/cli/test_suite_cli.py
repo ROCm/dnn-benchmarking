@@ -652,7 +652,7 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle),
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: None)
+    monkeypatch.setattr(runtimes, "run_graph", lambda *args, **kw: None)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "1,1", "--plugin-path", f"{a},{b}")
     )
@@ -862,21 +862,6 @@ def test_profiling_child_runs_on_the_inherited_selection_state(monkeypatch) -> N
     assert seen == [("/parent/hipdnn-cache", "/parent/miopen-user-db")]
 
 
-def test_profiling_child_uses_isolated_rows_selection_state(tmp_path, monkeypatch):
-    monkeypatch.setenv("HIPDNN_CACHE_DIR", "/suite/hipdnn-cache")
-    monkeypatch.setenv("MIOPEN_USER_DB_PATH", "/suite/miopen-user-db")
-    seen = _profiling_child(monkeypatch)
-    cache, db = (tmp_path / name for name in ("hipdnn-cache", "miopen-user-db"))
-    cache.mkdir()
-    db.mkdir()
-
-    assert (
-        cli_main([*_PROFILING_CHILD_ARGV, "--internal-selection-root", str(tmp_path)])
-        == 0
-    )
-    assert seen == [(str(cache), str(db))]
-
-
 @pytest.mark.parametrize("missing", ["HIPDNN_CACHE_DIR", "MIOPEN_USER_DB_PATH"])
 def test_profiling_child_without_the_parent_state_is_a_usage_error(
     monkeypatch, capsys, missing
@@ -916,7 +901,9 @@ def test_handle_is_destroyed_while_the_ootb_state_exists(
     command's OOTB state is removed, also when an error escapes the run."""
     engine = create_parser().parse_args(["-e", "MIOPEN_ENGINE_DETERMINISTIC"]).engine[0]
     calls = _fake_hipdnn(monkeypatch, loaded=(engine,))
-    monkeypatch.setattr(runtimes, "run_graph", lambda *a: _graph(a[0], [_passed()]))
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *a, **kw: _graph(a[0], [_passed()])
+    )
     if probe_fails:
 
         def probe():
@@ -952,7 +939,9 @@ def test_loaded_engine_passes_startup(tmp_path, monkeypatch) -> None:
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle) or "plan",
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: seen.append(args) or "ran")
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *args, **kw: seen.append(args) or "ran"
+    )
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "MIOPEN_ENGINE", "--plugin-path", str(tmp_path))
     )
@@ -1014,10 +1003,12 @@ def test_unavailable_reference_provider_fails_before_any_graph(
     tmp_path, monkeypatch
 ) -> None:
     _fake_hipdnn(monkeypatch)
-    unavailable = types.SimpleNamespace(is_available=lambda: False)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry, "get_provider", lambda name: unavailable
-    )
+
+    def unavailable(self, *, gpu, reference):
+        assert reference and not gpu
+        raise runtimes.WorkerError("--validate pytorch: reference runtime unavailable")
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", unavailable)
 
     def no_runtime(config):
         raise AssertionError("runtime started despite the unavailable provider")
@@ -1030,20 +1021,19 @@ def test_unavailable_reference_provider_fails_before_any_graph(
 
 def test_available_reference_provider_passes_startup(tmp_path, monkeypatch) -> None:
     _fake_hipdnn(monkeypatch)
-    asked = []
-    available = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry,
-        "get_provider",
-        lambda name: asked.append(name) or available,
-    )
+
+    def available(self, *, gpu, reference):
+        assert reference and not gpu
+        return False
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", available)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("--validate", "pytorch", "--plugin-path", str(tmp_path))
     )
-    assert callable(
-        runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
-    )
-    assert asked == ["pytorch"]
+    with ExitStack() as resources:
+        assert callable(
+            runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        )
 
 
 def test_cli_flags_reach_suite_config() -> None:
@@ -1095,18 +1085,11 @@ def test_final_write_survives_a_second_signal(
     assert all(signal.getsignal(s) is _sentinel_handler for s in _SIGNALS)
 
 
-@pytest.mark.parametrize(
-    "forced, warned", [(None, False), ("0", True)], ids=["unset", "env"]
-)
-def test_forced_benchmarking_warns_it_overrides_the_tuned_knob(
-    tmp_path, runtime, monkeypatch, forced, warned
-) -> None:
-    # Any value overrides the knob, "0" included: providers read it as a value.
-    if forced is not None:
-        monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", forced)
-    runtime(lambda path: _graph(path, [_passed()]))
-    _, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
-    assert ("overrides the global.benchmarking knob" in _warnings(text)) == warned
+def test_oracle_rejects_forced_hipdnn_baseline_tuning(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
+    code, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
+    assert code == 2
+    assert "HIPDNN_FORCE_BENCHMARKING" in text
 
 
 def test_empty_nodes_graph_is_a_graph_error(tmp_path, runtime) -> None:

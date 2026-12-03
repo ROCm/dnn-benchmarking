@@ -180,20 +180,17 @@ Rules that keep the design intact:
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
   OOTB build.
-- Run every tuned run in a child process: hipDNN in `cli/hipdnn_tuned_child.py`,
-  PyTorch in `cli/pytorch_tuned_child.py`, and cuDNN in `cli/cudnn_tuned_child.py`.
-  `execution/oracle.py` starts them. MIOpen reads `MIOPEN_USER_DB_PATH`
-  once per process, and PyTorch's conv algorithm cache is process-wide.
-  Each tuned run gets its own child: two MIOpen tuning searches in one
-  process can deadlock (seen on MI210), and `--oracle-timeout` then costs
-  one row, not the run.
+- hipDNN and PyTorch use separate tuned workers for `--oracle`. MIOpen
+  reads `MIOPEN_USER_DB_PATH` once per process, and PyTorch's algorithm
+  cache is process-wide. The request timeout limits a hang to one row.
+  cuDNN uses `cli/cudnn_tuned_child.py`.
 - `common/work_dir.py` owns the work-directory layout. `cli.main` sets
   `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` before GPU startup. The kept
   `ootb/` and `tuned/` states are separate by runtime and MIOpen Find policy.
-  `--fresh-state` replaces kept state for the command. Each untuned
-  `MIOPEN_ENGINE` row uses a child with empty selection state, even with
-  `--fast`. A profiling child uses the timed row's state and stops with
-  exit code 2 when either variable is missing.
+  `--fresh-state` replaces kept state for the command. When hipDNN and
+  PyTorch are co-scheduled, a separate worker owns the PyTorch state.
+  A profiling child uses the timed row's state and stops with exit code 2
+  when either selection variable is missing.
 
 ## Tests
 

@@ -25,6 +25,9 @@ from contextlib import ExitStack
 import json
 import sys
 from pathlib import Path
+
+import numpy as np
+
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import TimingPolicy
 from ..execution.buffer_manager import BufferManager, generate_input_data
@@ -82,7 +85,10 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
         executor.prepare(handle, engine_id=engine_id)
         # sequence lengths need valid integers, not uniform noise.
         recipe = getattr(args, "input_recipe", "centered")
-        if recipe == "centered":
+        if getattr(args, "internal_inputs", None) is not None:
+            with np.load(args.internal_inputs, allow_pickle=False) as arrays:
+                input_data = {int(uid): arrays[uid] for uid in arrays}
+        elif recipe == "centered":
             input_data = generate_input_data(tensor_infos, args.seed, graph_json)
         else:
             input_data = generate_input_data(

@@ -204,7 +204,9 @@ def fake(monkeypatch):
         child, "set_plugin_path", lambda hipdnn, path: f.plugin_paths.append(path)
     )
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", SimpleNamespace(Handle=SimpleNamespace)
+        sys.modules,
+        "hipdnn_frontend",
+        SimpleNamespace(Handle=SimpleNamespace, destroy_handle=lambda handle: None),
     )
     monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
     return f

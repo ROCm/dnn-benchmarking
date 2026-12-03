@@ -15,12 +15,9 @@ Layout of ``--benchmark-work-dir`` (default :func:`work_dir`)::
       graph-store/           local copy of each graph store prefix (-g s3://...),
         <bucket>/<prefix>/   kept: a sync downloads only new or changed objects
 
-Each untuned ``MIOPEN_ENGINE`` row starts a child with empty selection
-state, including with ``--fast``. Deterministic MIOpen and tuned hipDNN
-use a child when PyTorch also runs, so they do not read PyTorch's Find
-records. Compile caches remain shared.
-With ``--fresh-state``, the command uses temporary state instead of the kept
-state (:data:`FRESH_STATE_PREFIX`). ``cli.main`` sets the variables.
+Each runtime keeps its own selection state. With ``--fresh-state``, each
+process uses temporary state instead of kept state (:data:`FRESH_STATE_PREFIX`).
+Compile caches remain shared.
 """
 
 import getpass
@@ -31,8 +28,6 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Literal, Optional
-
-from .engine_ids import MIOPEN_DETERMINISTIC_ENGINE_ID, MIOPEN_ENGINE_ID
 
 SelectionRuntime = Literal["hipdnn", "pytorch"]
 MIOPEN_FIND_ENV = ("MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE")
@@ -46,9 +41,6 @@ COMPILE_CACHE_SUBDIRS: Dict[str, str] = {
 
 #: Prefix of the ``--fresh-state`` directory in the system temporary directory.
 FRESH_STATE_PREFIX = "dnn-bench-state-"
-
-#: Prefix of each isolated MIOPEN_ENGINE row's temporary directory.
-OOTB_ROW_STATE_PREFIX = "dnn-bench-miopen-ootb-"
 
 # hipDNN's documented truthy values. Notably, "0" leaves a switch off.
 _TRUTHY_ENV = {"1", "true", "on", "yes", "enable", "enabled"}
@@ -92,18 +84,6 @@ class SelectionState:
             "HIPDNN_CACHE_DIR": str(self.hipdnn_cache),
             "MIOPEN_USER_DB_PATH": str(self.miopen_user_db),
         }
-
-
-def isolates_miopen_row(engine_id: int, *, autotune: bool) -> bool:
-    """Only the untuned default MIOpen engine needs empty state every row."""
-    return engine_id == MIOPEN_ENGINE_ID and not benchmarks_kernels(autotune)
-
-
-def needs_miopen_child(engine_id: int, *, autotune: bool, uses_pytorch: bool) -> bool:
-    """Keep MIOpen writes out of the PyTorch process, even on old ROCm builds."""
-    return isolates_miopen_row(engine_id, autotune=autotune) or (
-        uses_pytorch and engine_id in (MIOPEN_ENGINE_ID, MIOPEN_DETERMINISTIC_ENGINE_ID)
-    )
 
 
 def work_dir(benchmark_work_dir: Optional[str]) -> Path:

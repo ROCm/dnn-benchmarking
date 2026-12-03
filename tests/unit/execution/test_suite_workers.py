@@ -1,0 +1,283 @@
+# Copyright © Advanced Micro Devices, Inc., or its affiliates.
+# SPDX-License-Identifier:  MIT
+
+"""Suite worker lifecycle tests with real processes and fake GPU kernels."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+from contextlib import ExitStack
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from dnn_benchmarking.cli import runtimes
+from dnn_benchmarking.cli.main import _configure_work_dir
+from dnn_benchmarking.cli.parser import create_parser
+from dnn_benchmarking.execution import suite_runner, worker_process
+from dnn_benchmarking.graph.loader import GraphLoader
+from dnn_benchmarking.reporting.reporter import Reporter
+from dnn_benchmarking.reporting.statistics import TimingInfo
+from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
+
+
+# Replace only GPU work. Keep both child dispatchers, transport and routing real.
+_CHILD = r"""
+import json, os, sys, time, types
+from pathlib import Path
+from dataclasses import asdict
+import numpy as np
+from dnn_benchmarking.cli import hipdnn_tuned_child as hip, pytorch_worker_child as pt
+from dnn_benchmarking.execution import suite_runner as runner
+from dnn_benchmarking.execution.timing import Measurement, StallFallbackError
+from dnn_benchmarking.execution.worker_process import serve
+from dnn_benchmarking.reporting.statistics import BenchmarkStats, TimingInfo
+from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
+from dnn_benchmarking.validation import ReferenceOutput
+
+state = Path(os.environ['MIOPEN_USER_DB_PATH'])
+mode = 'hipdnn' if sys.argv[1].endswith('hipdnn_tuned_child') else 'pytorch'
+tuned = os.environ.get('PYTORCH_TUNABLEOP_TUNING') == '1' or mode == 'hipdnn'
+sys.modules['torch'] = types.SimpleNamespace(backends=types.SimpleNamespace(cudnn=types.SimpleNamespace(benchmark=False)))
+sys.modules['dnn_benchmarking.execution.pytorch_ops'] = types.SimpleNamespace(get_unsupported_operations=lambda graph: [])
+pt.is_amdsmi_available = pt._check_torch_gpu = pt._check_reference_provider = lambda *a: None
+
+def sample(policy):
+    return Measurement(kernel_ms=[0.5] * policy.iters, host_ms=[0.1] * policy.iters,
+        mode='staged' if policy.stall_gate else 'events', timer='hip', cache_mode=policy.cache_mode,
+        warmup_iters=policy.warmup_iters, first_call_ms=7.5, fallback_reason=policy.stall_fallback_reason)
+
+solver_cache = {}
+
+def record(graph, policy, role):
+    record_file = state / 'gpu.ufdb.txt'
+    before = record_file.read_text() if record_file.exists() else None
+    perf_file = state / 'gpu.udb'
+    prior_perf = perf_file.read_text() if perf_file.exists() else None
+    assert prior_perf == before == solver_cache.get('same-problem')
+    with open(os.environ['TEST_WORKERS_LOG'], 'a') as f:
+        f.write(json.dumps([os.getpid(), mode, tuned, role, graph, str(state), before, asdict(policy)]) + '\n')
+    record_file.write_text(f'{mode}/{tuned}')
+    perf_file.write_text(f'{mode}/{tuned}')
+    solver_cache['same-problem'] = f'{mode}/{tuned}'
+    if graph == 'stall' and mode == 'hipdnn' and policy.stall_gate:
+        raise StallFallbackError('GPU watchdog')
+    return sample(policy)
+
+def pt_row(ctx, role):
+    assert sys.modules['torch'].backends.cudnn.benchmark == tuned
+    m = record(ctx.graph_path.stem, ctx.config.timing_policy, role)
+    row = ProviderEngineResult('pytorch', None, 'success', role=role)
+    row.ootb.timing = TimingInfo.from_measurement(m)
+    row.ootb.gpu_kernel_stats = BenchmarkStats.from_timings(m.kernel_ms)
+    return row, None
+
+def reference(ctx):
+    row, _ = pt_row(ctx, 'reference')
+    ctx.reference_outputs = {2: ReferenceOutput(np.ones(4), 2, precision='float64')}
+    return row
+
+def hip_row(args, handle):
+    m = record(args.graph.stem, args.timing_policy, 'engine')
+    if args.save_outputs:
+        np.save(hip.output_file(args.out_dir, 2), np.ones(4))
+    return dict(measurement=asdict(m), build_ms=2.5, workspace_bytes=256, tuning_available=True)
+
+runner._run_pytorch_row = pt_row
+runner._prepare_references = reference
+hip.initialize_pip_rocm_runtime = lambda: None
+hip._measure = hip_row
+sys.modules['hipdnn_frontend'] = types.SimpleNamespace(Handle=object, destroy_handle=lambda handle: None)
+serve(hip._request if mode == 'hipdnn' else pt._request)
+"""
+
+
+@pytest.mark.parametrize("validation", [False, True], ids=["timing", "validation"])
+@pytest.mark.parametrize("fresh", [False, True], ids=["kept", "fresh"])
+def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, fresh):
+    work = tmp_path / "work"
+    log = tmp_path / "requests.jsonl"
+    monkeypatch.setenv("TEST_WORKERS_LOG", str(log))
+    monkeypatch.setenv("MIOPEN_FIND_MODE", "5")
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
+    monkeypatch.setenv("PYTORCH_TUNABLEOP_TUNING", "0")
+    launches = []
+    launch = subprocess.Popen
+
+    def launch_worker(argv, **kwargs):
+        proc = launch([sys.executable, "-c", _CHILD, argv[2]], **kwargs)
+        launches.append(proc)
+        return proc
+
+    monkeypatch.setattr(worker_process.subprocess, "Popen", launch_worker)
+    ootb_solver_cache = {}
+
+    def fake_hipdnn_row(ctx, *args):
+        db = Path(os.environ["MIOPEN_USER_DB_PATH"])
+        assert os.environ.get("HIPDNN_FORCE_BENCHMARKING") != "1"
+        previous = ootb_solver_cache.get("same-problem")
+        for filename in ("gpu.ufdb.txt", "gpu.udb"):
+            record = db / filename
+            assert (record.read_text() if record.exists() else None) == previous
+            record.write_text("hipdnn/False")
+        ootb_solver_cache["same-problem"] = "hipdnn/False"
+        row = ProviderEngineResult("hipdnn", 1, "success")
+        row.ootb.timing = TimingInfo(
+            mode="staged" if ctx.config.timing_policy.stall_gate else "events",
+            timer="hip",
+            samples=3,
+            warmup_iters=2,
+            first_call_ms=4.0,
+        )
+        if validation:
+            assert suite_runner._hipdnn_buffer_device(ctx.reference_outputs) is None
+            row.ootb.correctness = suite_runner._tuned_validator(ctx)(
+                type("Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)})()
+            )
+        with log.open("a") as stream:
+            stream.write(
+                json.dumps(
+                    [
+                        os.getpid(),
+                        "hipdnn",
+                        False,
+                        "engine",
+                        ctx.graph_path.stem,
+                        str(db),
+                        previous,
+                        {"stall_gate": ctx.config.timing_policy.stall_gate},
+                    ]
+                )
+                + "\n"
+            )
+        return row
+
+    monkeypatch.setattr(runtimes, "_create_hipdnn_handle", lambda *a: object())
+    monkeypatch.setattr(
+        runtimes,
+        "_load_hipdnn_bindings",
+        lambda: (
+            type("Hip", (), {"destroy_handle": staticmethod(lambda handle: None)}),
+            None,
+        ),
+    )
+    monkeypatch.setattr(suite_runner, "_time_hipdnn_row", fake_hipdnn_row)
+    flags = ["--validate", "pytorch"] if validation else ["--runtime", "hipdnn,pytorch"]
+    args = create_parser().parse_args(
+        [
+            *flags,
+            "--oracle",
+            "-e",
+            "1",
+            "--warmup",
+            "2",
+            "--iters",
+            "3",
+            "--benchmark-work-dir",
+            str(work),
+            *(["--fresh-state"] if fresh else []),
+        ]
+    )
+    config = suite_runner.SuiteConfig.from_namespace(args)
+    for var in (
+        "HIPDNN_CACHE_DIR",
+        "MIOPEN_USER_DB_PATH",
+        "XDG_CACHE_HOME",
+        "MIOPEN_CUSTOM_CACHE_DIR",
+        "AMD_COMGR_CACHE_DIR",
+    ):
+        monkeypatch.setenv(var, os.environ.get(var, str(tmp_path / "inherited")))
+    loader = GraphLoader()
+    graph = {
+        "name": "g",
+        "nodes": [{"type": "PointwiseAttributes", "outputs": {"out": 2}}],
+        "tensors": [
+            {"uid": 2, "name": "y", "dims": [4], "strides": [1], "data_type": "float"}
+        ],
+    }
+    with ExitStack() as resources:
+        for directory in _configure_work_dir(args, tuned_child=False):
+            resources.callback(directory.cleanup)
+        parent_db = Path(os.environ["MIOPEN_USER_DB_PATH"])
+        run = runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        for name in ("first", "stall", "last"):
+            path = tmp_path / f"{name}.json"
+            path.write_text(json.dumps(graph))
+            result = run(path, graph, loader.extract_tensor_info(graph))
+            assert result.error is None
+            assert len(result.results) == 2
+            for row in result.results:
+                assert row.status == "success" and row.oracle_error is None, row
+                assert row.oracle.gpu_kernel_stats.median_ms == 0.5
+                assert row.oracle.timing.first_call_ms == 7.5
+                assert row.oracle.timing.samples == 3
+                assert row.oracle.timing.warmup_iters == 2
+                assert row.oracle.timing.mode == (
+                    "events" if name == "stall" else "staged"
+                )
+                if validation and row.runtime == "hipdnn":
+                    assert row.verdict == "passed" and row.oracle.correctness.passed
+        assert len(launches) == 3
+        assert all(proc.poll() is None for proc in launches)
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        assert [
+            (name, policy["stall_gate"], tuned)
+            for _, mode, tuned, _, name, _, _, policy in rows
+            if mode == "hipdnn"
+        ] == [
+            ("first", True, False),
+            ("first", True, True),
+            ("stall", True, False),
+            ("stall", True, True),
+            ("stall", False, False),
+            ("stall", False, True),
+            ("last", True, False),
+            ("last", True, True),
+        ]
+        rows = [row for row in rows if row[0] != os.getpid()]
+        by_mode = {(mode, tuned) for _, mode, tuned, *_ in rows}
+        assert by_mode == {("hipdnn", True), ("pytorch", True), ("pytorch", False)}
+        dbs = {Path(row[5]) for row in rows}
+        assert len(dbs) == 3 and parent_db not in dbs
+        for mode, tuned in by_mode:
+            group = [r for r in rows if r[1:3] == [mode, tuned]]
+            assert len({r[0] for r in group}) == 1
+            assert group[0][6] is None
+            assert all(r[6] == f"{mode}/{tuned}" for r in group[1:])
+            db = Path(group[0][5])
+            if not fresh:
+                assert db.parents[1] == work / ("tuned" if tuned else "ootb") / mode
+        assert (parent_db / "gpu.ufdb.txt").read_text() == "hipdnn/False"
+    assert all(proc.poll() == 0 for proc in launches)
+    assert all(db.exists() != fresh for db in {*dbs, parent_db})
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["crash", "timeout"])
+def test_failed_request_restarts_child(tmp_path, monkeypatch, timeout):
+    program = r"""
+import os, sys, time
+from dnn_benchmarking.execution.worker_process import serve
+def dispatch(req):
+    if req.get('fail'):
+        print('native failure', file=sys.stderr, flush=True)
+        if req['hang']:
+            time.sleep(60)
+        os._exit(17)
+    return {'pid': os.getpid()}
+serve(dispatch)
+"""
+    worker = worker_process.WorkerProcess(
+        "unused", "test worker", lambda root: dict(os.environ)
+    )
+    monkeypatch.setattr(worker, "_argv", [sys.executable, "-c", program])
+    try:
+        old = worker.request({}, 10)["pid"]
+        with pytest.raises(worker_process.WorkerError, match="native failure"):
+            worker.request({"fail": True, "hang": timeout}, 1)
+        assert worker.request({}, 10)["pid"] != old
+    finally:
+        worker.close()
+    assert not worker.root.exists()

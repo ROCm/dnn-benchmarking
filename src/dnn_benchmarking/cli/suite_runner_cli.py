@@ -19,7 +19,6 @@ from ..common.pytorch_tuning import apply_pytorch_environment
 from ..common.work_dir import (
     MIOPEN_FIND_ENV,
     env_switch_on,
-    isolates_miopen_row,
     kept_state,
     work_dir,
 )
@@ -125,6 +124,15 @@ def run_suite_cli(
     except ValueError as e:
         reporter.error(str(e))
         return 2
+    if (
+        config.oracle
+        and RuntimeName.HIPDNN in config.runtimes
+        and env_switch_on("HIPDNN_FORCE_BENCHMARKING")
+    ):
+        reporter.error(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
+        return 2
 
     output_path: Optional[Path] = args.output
     if output_path is not None:
@@ -151,18 +159,18 @@ def run_suite_cli(
     with ExitStack() as resources:
         _report_selection_state(config, reporter)
         if config.fast:
-            if isolates_miopen_row(config.engine_filter[0], autotune=config.autotune):
-                reporter.info(
-                    "--fast: untuned MIOPEN_ENGINE uses a fresh process per row"
-                )
-            else:
-                reporter.info("--fast: one process, one handle for every graph")
+            reporter.info("--fast: one process, one handle for every graph")
         _warn_ignored_options(config, reporter)
         _apply_pytorch_environment(config, reporter, tuned=tuned_child)
         if RuntimeName.HIPDNN in config.runtimes:
             _apply_tuning_environment(config, reporter)
             if config.oracle:
                 _warn_oracle(reporter)
+        for name in MIOPEN_FIND_ENV:
+            if name in os.environ:
+                reporter.warning(
+                    f"MIOpen Find policy: inherited {name}={os.environ[name]!r}"
+                )
 
         # Initialise amdsmi before start_runtime() imports torch: on ROCm,
         # importing torch first can load a bundled libamd_smi that makes
@@ -427,24 +435,11 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
 
 
 def _warn_oracle(reporter: Reporter) -> None:
-    """State what the tuned run does, and warn when the environment overrides
-    the knob. The OOTB plans run on the OOTB selection state, which no tuned
-    run writes, so no tuned ranking can reach them."""
+    """Describe the separate tuned worker and its benchmarking knob."""
     reporter.info(
-        "--oracle: each engine gets a tuned run in a child, built with "
-        "global.benchmarking=1 (kernel ingestor and MIOpen sample kernels; other "
-        "engines re-measure the OOTB plan), on the kept tuned state of the work "
-        "dir"
+        "--oracle: each successful hipDNN row is followed by a request to the tuned worker "
+        "with global.benchmarking=1"
     )
-    forced = os.environ.get("HIPDNN_FORCE_BENCHMARKING")
-    if forced is not None:
-        # Providers apply the variable as override.value_or(knob): it wins over
-        # the tuned plan's knob and also reaches the OOTB plan.
-        reporter.warning(
-            f"--oracle with HIPDNN_FORCE_BENCHMARKING={forced} in the environment: "
-            "it overrides the global.benchmarking knob for the OOTB and the tuned "
-            "plan, so the two may not differ"
-        )
 
 
 def _apply_pytorch_environment(

@@ -3,15 +3,10 @@
 
 """Oracle pass: time a tuned run next to a row's OOTB run.
 
-Every tuned run is a child process, so it can use the tuned selection state
-of the work dir (``common.work_dir``: hipDNN cache and MIOpen user database,
-kept across commands) without exposing it to the row's OOTB run. MIOpen
-reads ``MIOPEN_USER_DB_PATH`` once per process. A
-hipDNN row's tuned run builds the same engine with the
-``global.benchmarking`` knob in ``cli/hipdnn_tuned_child.py``
-(:func:`run_hipdnn_tuned`); a PyTorch row's tuned run is the normal CLI in
-``cli/pytorch_tuned_child.py`` (:func:`run_pytorch_tuned`). A failed tuned
-run sets ``row.oracle_error`` and never fails the row.
+The suite uses separate tuned hipDNN and PyTorch workers because MIOpen
+reads ``MIOPEN_USER_DB_PATH`` once per process. The workers keep their own
+tuned selection states and never run OOTB rows. Failed tuned runs set
+``row.oracle_error`` and do not fail the OOTB row.
 """
 
 import json
@@ -37,6 +32,8 @@ from ..reporting.suite_results import (
     ProviderEngineResult,
 )
 from ..validation import ReferenceOutput
+from .pytorch_worker import PyTorchWorker
+from .worker_process import WorkerProcess
 from .pytorch_dispatch import DISPATCH_NOT_RECORDED
 from .timing import (
     STALL_RERUN_REASON,
@@ -182,6 +179,14 @@ def _hipdnn_tuned_env(config: SuiteConfig, fresh_root: Path) -> Dict[str, str]:
     return env
 
 
+def hipdnn_tuned_worker(config: SuiteConfig) -> WorkerProcess:
+    return WorkerProcess(
+        "dnn_benchmarking.cli.hipdnn_tuned_child",
+        "tuned hipDNN worker",
+        lambda root: _hipdnn_tuned_env(config, root),
+    )
+
+
 def run_hipdnn_tuned(
     *,
     row: ProviderEngineResult,
@@ -192,6 +197,8 @@ def run_hipdnn_tuned(
     config: SuiteConfig,
     validate: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int = 1,
+    worker: Optional[WorkerProcess] = None,
+    inputs_path: Optional[Path] = None,
 ) -> None:
     """Time the engine's tuned plan in a child; attach it as ``row.oracle``.
 
@@ -214,6 +221,8 @@ def run_hipdnn_tuned(
             child_extra: Dict[str, Any] = {}
             if rotate_count > 1:
                 child_extra["rotate_count"] = rotate_count
+            if worker is not None:
+                child_extra.update(worker=worker, inputs_path=inputs_path)
             result = _run_hipdnn_tuned_child(
                 graph_path,
                 engine_id,
@@ -260,6 +269,8 @@ def _run_hipdnn_tuned_child(
     save_outputs: bool,
     *,
     rotate_count: int = 1,
+    worker: Optional[WorkerProcess] = None,
+    inputs_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run ``cli/hipdnn_tuned_child.py``; return its ``result.json``.
 
@@ -282,6 +293,10 @@ def _run_hipdnn_tuned_child(
         save_outputs,
         rotate_count=rotate_count,
     )
+    if worker is not None:
+        if inputs_path is not None:
+            argv += ["--inputs", str(inputs_path)]
+        return worker.request({"argv": argv[3:]}, config.oracle_timeout_s)
     try:
         proc = run_capped(argv, timeout_s, env=_hipdnn_tuned_env(config, out_dir))
     except subprocess.TimeoutExpired:
@@ -528,6 +543,9 @@ def run_pytorch_tuned(
     graph_name: str,
     config: SuiteConfig,
     rotate_count: Optional[int] = None,
+    worker: Optional[PyTorchWorker] = None,
+    inputs_path: Optional[Path] = None,
+    input_fingerprint: Optional[str] = None,
 ) -> None:
     """Attach a tuned PyTorch run as ``row.oracle``; never fails the row.
 
@@ -545,11 +563,36 @@ def run_pytorch_tuned(
             ``row.oracle_error``.
     """
     try:
-        child = _run_pytorch_tuned_child(graph_path, config, rotate_count=rotate_count)
-        plan = child["ootb"]
+        if worker is not None:
+            release_flush_buffers()
+            tuned = worker.run(
+                "engine",
+                graph_path,
+                config,
+                rotate_count=rotate_count,
+                inputs_path=inputs_path,
+                expected_fingerprint=input_fingerprint,
+            )["row"]
+            if tuned.status != "success":
+                raise RuntimeError(
+                    tuned.error_message or tuned.skip_reason or tuned.status
+                )
+            timing = tuned.ootb.timing
+            kernel, host = tuned.ootb.gpu_kernel_stats, tuned.ootb.host_stats
+            dispatch, warnings = tuned.ootb.dispatch, tuned.warnings or []
+        else:
+            child = _run_pytorch_tuned_child(
+                graph_path, config, rotate_count=rotate_count
+            )
+            plan = child["ootb"]
+            timing = TimingInfo(**plan["timing"])
+            kernel, host = _stats(plan["kernel"], timing.samples), _stats(
+                plan["host"], timing.samples
+            )
+            dispatch, warnings = plan["dispatch"], child["warnings"]
         if (
             config.timing_policy.stall_gate
-            and plan["timing"]["fallback_reason"] == STALL_RERUN_REASON
+            and timing.fallback_reason == STALL_RERUN_REASON
         ):
             raise StallFallbackError("stall gate failed in the tuned PyTorch child")
         oracle = OracleResult(
@@ -557,17 +600,15 @@ def run_pytorch_tuned(
                 node.get("type") in _PYTORCH_TUNABLE_OPS
                 for node in graph_json.get("nodes") or []
             ),
-            timing=(timing := TimingInfo(**plan["timing"])),
-            gpu_kernel_stats=_stats(plan["kernel"], timing.samples),
-            host_stats=_stats(plan["host"], timing.samples),
-            dispatch=plan["dispatch"],
+            timing=timing,
+            gpu_kernel_stats=kernel,
+            host_stats=host,
+            dispatch=dispatch,
         )
         _set_throughputs(oracle, row)
         row.oracle = oracle
         row.warnings = (row.warnings or []) + [
-            f"tuned run: {w}"
-            for w in child["warnings"]
-            if w.startswith(DISPATCH_NOT_RECORDED)
+            f"tuned run: {w}" for w in warnings if w.startswith(DISPATCH_NOT_RECORDED)
         ]
     except StallFallbackError:
         raise  # The suite runner remeasures the whole graph unstalled.

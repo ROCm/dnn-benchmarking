@@ -52,7 +52,8 @@ from ..execution.oracle import (
 )
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.suite_runner import set_plugin_path
-from ..execution.timing import StallFallbackError
+from ..execution.timing import StallFallbackError, release_flush_buffers
+from ..execution.worker_process import serve
 from ..graph.loader import GraphLoader
 from ..graph.varlen import resolve_varlen_layouts
 
@@ -74,6 +75,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--plugin-path", type=Path)
     parser.add_argument("--save-outputs", action="store_true")
     parser.add_argument("--rotate-count", type=int, default=1)
+    parser.add_argument("--inputs", type=Path)
     return parser.parse_args(argv)
 
 
@@ -81,7 +83,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Run the tuned plan once; return the exit code."""
     args = parse_args(argv)
     try:
-        _run(args)
+        result = _run(args)
+        (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
     except StallFallbackError as e:
         return _fail(args.out_dir, "stall", str(e))
     except Exception as e:
@@ -94,7 +97,7 @@ def _fail(out_dir: Path, kind: str, message: str) -> int:
     return 1
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> dict:
     wrong = [
         f"{name}={os.environ.get(name)!r}"
         for name, value in TUNED_CHILD_ENV.items()
@@ -111,6 +114,13 @@ def _run(args: argparse.Namespace) -> None:
 
     set_plugin_path(hipdnn, args.plugin_path)
     handle = hipdnn.Handle()
+    try:
+        return _measure(args, handle)
+    finally:
+        hipdnn.destroy_handle(handle)
+
+
+def _measure(args: argparse.Namespace, handle) -> dict:
     loader = GraphLoader()
     graph_json = loader.load_json(args.graph)
     loader.validate(graph_json)
@@ -127,7 +137,10 @@ def _run(args: argparse.Namespace) -> None:
     # hipDNN ignores a knob the engine does not expose; such a tuned run
     # re-measures the OOTB configuration.
     tuning_available = BENCHMARKING_KNOB in executor.engine_knob_ids(args.engine)
-    if args.input_recipe == "centered":
+    if args.inputs is not None:
+        with np.load(args.inputs, allow_pickle=False) as arrays:
+            input_data = {int(uid): arrays[uid] for uid in arrays}
+    elif args.input_recipe == "centered":
         input_data = generate_input_data(tensor_infos, args.seed, graph_json)
     else:
         input_data = generate_input_data(
@@ -163,14 +176,23 @@ def _run(args: argparse.Namespace) -> None:
                 data = bm.get_output_data(tensor_info.uid)
                 if data is not None:
                     np.save(output_file(args.out_dir, tensor_info.uid), data)
-    result = {
+    return {
         "measurement": asdict(m),
         "build_ms": executor.build_time_ms,
         "workspace_bytes": executor.workspace_size,
         "tuning_available": tuning_available,
     }
-    (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
+
+
+def _request(job: dict) -> dict:
+    try:
+        return _run(parse_args(job["argv"]))
+    finally:
+        release_flush_buffers()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if len(sys.argv) == 1:
+        serve(_request)
+    else:
+        sys.exit(main())

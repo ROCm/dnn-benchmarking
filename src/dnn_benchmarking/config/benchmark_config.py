@@ -465,12 +465,10 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit in seconds for each tuned child or isolated MIOpen row.
-    #: Zero disables the limit. A hung search normally costs one row.
+    #: Wall-clock limit per tuned or isolated PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
-    #: Benchmark one engine, with only its plugin library loaded. Share a
-    #: warm handle except for isolated untuned MIOPEN_ENGINE rows. Needs one
-    #: ``--engine`` and a ``--plugin-path`` that names its plugin library.
+    #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
+    #: ``--plugin-path`` that names its plugin library.
     fast: bool = False
     #: Summed device-time budget per timed loop (0 = fixed iteration count).
     min_time_ms: float = 0.0

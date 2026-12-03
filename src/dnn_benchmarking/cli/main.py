@@ -32,7 +32,6 @@ def _configure_cache_env(
     fresh: bool,
     replace_compile_caches: bool,
     runtime: SelectionRuntime = "hipdnn",
-    hipdnn_tuned: Optional[bool] = None,
 ) -> List[tempfile.TemporaryDirectory[str]]:
     """Point the caches and the selection state into the work directory.
 
@@ -46,8 +45,8 @@ def _configure_cache_env(
       it is kept across commands, separately by runtime and Find policy.
       The state replaces inherited values.
 
-    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. If PyTorch runs
-    in the suite process, that process owns the PyTorch database.
+    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. When hipDNN runs,
+    the suite process owns the hipDNN state and PyTorch gets its own worker.
     Keep the returned objects alive for the run, past the hipDNN handle;
     their finalizers remove the fresh state.
 
@@ -67,9 +66,6 @@ def _configure_cache_env(
             state = SelectionState.under(Path(run_dir.name)).create()
         else:
             state = kept_state(work, runtime, tuned=tuned)
-            if hipdnn_tuned is not None:
-                cache = kept_state(work, "hipdnn", tuned=hipdnn_tuned).hipdnn_cache
-                state = SelectionState(cache, state.miopen_user_db)
             state.create()
     except OSError as e:
         raise ValueError(f"benchmark work dir {work}: {e}") from e
@@ -106,17 +102,18 @@ def _configure_work_dir(
         _check_inherited_selection_state()
         return []
     runtimes = parse_runtimes(args.runtime)
+    hipdnn = RuntimeName.HIPDNN in runtimes
     uses_pytorch = RuntimeName.PYTORCH in runtimes or args.validate == "pytorch"
-    hipdnn_tuned = benchmarks_kernels(bool(args.autotune))
+    if getattr(args, "oracle", False) and hipdnn and benchmarks_kernels(False):
+        raise ValueError(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
     return _configure_cache_env(
         work,
-        tuned=hipdnn_tuned and not uses_pytorch,
+        tuned=benchmarks_kernels(bool(args.autotune)) and (hipdnn or not uses_pytorch),
         fresh=bool(args.fresh_state),
         replace_compile_caches=work_arg is not None,
-        runtime="pytorch" if uses_pytorch else "hipdnn",
-        hipdnn_tuned=(
-            hipdnn_tuned if uses_pytorch and RuntimeName.HIPDNN in runtimes else None
-        ),
+        runtime="pytorch" if uses_pytorch and not hipdnn else "hipdnn",
     )
 
 
@@ -215,10 +212,6 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
     # come from the config file), before any GPU runtime initialises.
     try:
         if args.internal_profiling_run:
-            if args.internal_selection_root is not None:
-                os.environ.update(
-                    SelectionState.under(args.internal_selection_root).env()
-                )
             _check_inherited_selection_state()
         else:
             _cache_lifetimes = _configure_work_dir(  # noqa: F841 - keeps dirs alive

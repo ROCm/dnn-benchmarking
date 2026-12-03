@@ -610,8 +610,7 @@ device once. It does not use the timed loop, for two reasons:
 - A profiler scopes its counters to a process. A new process gives a clean
   process tree and address space.
 
-The profiling child uses the timed row's selection state. For an isolated
-MIOpen row, that state stays alive until profiling ends.
+The profiling child uses the timed row's selection state.
 
 Before each child starts, the parent frees the engine buffers. The child thus
 has the same free VRAM as the timed run. Counter values come from this child,
@@ -625,10 +624,8 @@ name to find the engine kernel.
 
 ## Fast mode
 
-Untuned `MIOPEN_ENGINE` rows use a fresh process and selection state even
-with `--fast`. For other rows, `--fast` keeps the hipDNN handle, plugin, and
-selection state across graphs (see [usage.md](usage.md#fast-mode---fast)).
-For those rows, this changes what some numbers include:
+`--fast` keeps the hipDNN handle, plugin, and selection state across graphs
+(see [usage.md](usage.md#fast-mode---fast)). This changes what some numbers include:
 
 - `build_ms` is not the same build in the two modes. The prime builds the
   plan of the graph itself, untimed. A normal run primes before every graph,
@@ -659,11 +656,11 @@ took 475 s on an empty database and 46 s on the database of an earlier run.
 The work directory keeps separate selection state for hipDNN and PyTorch
 and for each set of MIOpen Find settings. See
 [Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
-Each untuned `MIOPEN_ENGINE` row starts from an empty user Find database
-and hipDNN cache in its own process, even with `--fast`. If MIOpen needs
-measured Find, it runs independently of other rows. Installed Find records
-and Find mode settings still apply. Row wall time includes child startup
-and data transfer.
+When hipDNN and PyTorch are co-scheduled, the suite runs PyTorch in a separate
+worker. hipDNN can reuse its own records, but never uses the PyTorch Find database.
+hipDNN and PyTorch each have a separate tuned worker for `--oracle`.
+Its in-memory tuning results can carry over between rows. First-call time
+includes search only on a cache miss.
 
 When a mode reuses state, the Find results and rankings of earlier commands
 can skip setup work. In such a warm run:
@@ -673,8 +670,8 @@ can skip setup work. In such a warm run:
 - `kernel_med` measures the kernel that the stored result selects. It
   compares with a cold run when both select the same kernel.
 
-Use `--fresh-state` for cold first-run numbers: the command then runs on a
-new, empty state that the tool removes when the command ends.
+Use `--fresh-state` for a cold start. The suite starts each runtime's OOTB
+and tuned states empty, but later rows in that suite can reuse compatible results.
 
 ## Dropout validation
 

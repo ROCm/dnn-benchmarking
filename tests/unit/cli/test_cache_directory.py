@@ -146,6 +146,16 @@ def test_benchmarking_forced_by_the_environment_runs_on_the_tuned_state(
     assert _state()[0].parent == tmp_path / root / "hipdnn"
 
 
+def test_oracle_rejects_forced_hipdnn_tuning_before_selecting_state(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
+    with pytest.raises(ValueError, match="HIPDNN_FORCE_BENCHMARKING"):
+        _configure_work_dir(_args(tmp_path, oracle=True), tuned_child=False)
+    assert not (tmp_path / "tuned").exists()
+    assert not (tmp_path / "ootb").exists()
+
+
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX uid fallback")
 def test_default_work_dir_without_a_user_name_uses_the_uid(
     tmp_path: Path, monkeypatch

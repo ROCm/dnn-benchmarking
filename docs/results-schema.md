@@ -72,7 +72,7 @@ the keys below.
 | `reference_precision` | string or null | `--reference-precision` (`float64` or `native`). `null` when validation is off. Each row's `correctness.reference_precision` gives the reference that the row met. |
 | `oracle` | bool | `--oracle`. |
 | `autotune` | bool | `--autotune`. |
-| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. It holds the compile caches and kept selection state (`ootb/` and `tuned/`). Untuned `MIOPEN_ENGINE` rows use independent temporary selection state, even with `--fast`. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
+| `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. It holds compile caches and selection state (`ootb/` and `tuned/`) by runtime and Find policy. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
 | `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
@@ -116,7 +116,7 @@ The CLI collects these values one time, at suite start.
 | `python_version` | string | Python version. |
 | `torch_version` | string | `__version__` of `torch/version.py`. |
 | `amdsmi_available` | bool | `true` when amdsmi loads, initializes and exposes at least one processor handle. Without amdsmi or a mapped handle, `gpu_hbm_gb`, `gpu_pcie_link`, `amdgpu_driver_version`, `gpu_power_cap_w`, `gpu_max_sclk_mhz`, `gpu_compute_partition` and all clock values are `null`. |
-| `selection_env` | object or null | Suite process kernel-selection environment variables: `HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`, `MIOPEN_FIND_MODE`, and `MIOPEN_FIND_ENFORCE`. Each value is a string or `null`. This object excludes paths used by isolated rows. Older results may have `null`. |
+| `selection_env` | object or null | Suite process kernel-selection environment variables: `HIPDNN_CACHE_DIR`, `MIOPEN_USER_DB_PATH`, `HIPDNN_FORCE_BENCHMARKING`, `HIPDNN_DISABLE_CACHE`, `HIPDNN_DISABLE_EXACT_ENGINE_CACHE`, `MIOPEN_CUSTOM_CACHE_DIR`, `MIOPEN_FIND_MODE`, and `MIOPEN_FIND_ENFORCE`. Each value is a string or `null`. This object excludes worker paths. Older results may have `null`. |
 
 ## summary
 

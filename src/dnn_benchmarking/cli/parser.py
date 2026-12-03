@@ -428,8 +428,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "benchmark one hipDNN engine with a warm handle when possible; untuned "
-        "MIOPEN_ENGINE rows still use fresh processes (requires one -e and "
+        "benchmark one hipDNN engine with a warm handle (requires one -e and "
         "--plugin-path naming the plugin library file)",
     ),
     _choice_option(
@@ -525,7 +524,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 0),
         default=_default(SuiteConfig, "oracle_timeout_s"),
         metavar="SECONDS",
-        help="timeout for each tuned child or isolated MIOpen row; 0 disables",
+        help="timeout per tuned or isolated PyTorch worker request; 0 disables",
         config_key="oracle_timeout",
         config_kind=ConfigKind.SCALAR,
         config_type=int,
@@ -764,7 +763,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
         default=False,
         help=argparse.SUPPRESS,
     )
-    parser.add_argument("--internal-selection-root", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--internal-inputs", type=Path, help=argparse.SUPPRESS)
     # Hidden: the --oracle tuned-PyTorch child of a graph that the parent
     # remeasured after a stall-gate failure times unstalled too.
     parser.add_argument(
