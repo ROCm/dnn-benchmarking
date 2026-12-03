@@ -139,7 +139,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
     monkeypatch.setattr(oracle, "run_capped", cap_hanging_row)
     ootb_solver_cache = {}
 
-    def fake_hipdnn_row(ctx, *args):
+    def fake_hipdnn_row(ctx, *args, **kwargs):
         db = Path(os.environ["MIOPEN_USER_DB_PATH"])
         assert os.environ.get("HIPDNN_FORCE_BENCHMARKING") != "1"
         previous = ootb_solver_cache.get("same-problem")
@@ -188,7 +188,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             None,
         ),
     )
-    monkeypatch.setattr(suite_runner, "_time_hipdnn_row", fake_hipdnn_row)
+    monkeypatch.setattr(suite_runner, "run_single_provider_engine", fake_hipdnn_row)
     flags = ["--validate", "pytorch"] if validation else ["--runtime", "hipdnn,pytorch"]
     args = create_parser().parse_args(
         [

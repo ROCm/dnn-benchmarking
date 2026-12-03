@@ -129,3 +129,39 @@ def test_cli_pytorch_runtime(torch_gpu, tmp_path: Path) -> None:
     ), row
     assert row["ootb"]["timing"]["samples"] == 3
     assert row["ootb"]["timing"]["timer"] == expected_timer()
+
+
+@pytest.mark.gpu
+def test_cli_unknown_knob_exits_2_with_incomplete_results(
+    hipdnn, plugin_path_cli_args: List[str], tmp_path: Path
+) -> None:
+    """Unknown --knob ID exits 2 through real hipDNN and marks run.complete false."""
+    output = tmp_path / "results.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dnn_benchmarking",
+            "--graph",
+            str(GRAPHS_DIR / "sample_conv_fwd.json"),
+            "--engine",
+            "MIOPEN_ENGINE",
+            "--knob",
+            "bogus.nonexistent=1",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "-o",
+            str(output),
+            *plugin_path_cli_args,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=PROJECT_ROOT,
+        timeout=600,
+    )
+    assert proc.returncode == 2, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "bogus.nonexistent" in proc.stderr, proc.stderr
+    data = json.loads(output.read_text())
+    assert data["run"]["complete"] is False
