@@ -121,8 +121,20 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
     monkeypatch.setenv("PYTORCH_TUNABLEOP_TUNING", "0")
     launches = []
     launch = subprocess.Popen
+    modules = {
+        "dnn_benchmarking.cli.hipdnn_tuned_child",
+        "dnn_benchmarking.cli.pytorch_tuned_child",
+        "dnn_benchmarking.cli.pytorch_worker_child",
+    }
 
     def launch_child(argv, **kwargs):
+        # Leave cleanup helpers, including Windows taskkill, on the real path.
+        if (
+            len(argv) < 3
+            or argv[:2] != [sys.executable, "-m"]
+            or argv[2] not in modules
+        ):
+            return launch(argv, **kwargs)
         proc = launch([sys.executable, "-c", _CHILD, *argv[2:]], **kwargs)
         launches.append((argv[2], proc))
         return proc
