@@ -86,7 +86,12 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(suite_runner_cli, "collect_environment_info", lambda: {})
     # Runs set these process-wide. setenv records the caller's value so teardown
     # restores it; delenv then gives every test an unset starting point.
-    for name in (*pytorch_tuning.ENV_NAMES, "HIPDNN_FORCE_BENCHMARKING"):
+    for name in (
+        *pytorch_tuning.ENV_NAMES,
+        "HIPDNN_FORCE_BENCHMARKING",
+        "MIOPEN_FIND_MODE",
+        "MIOPEN_FIND_ENFORCE",
+    ):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
 
@@ -577,7 +582,11 @@ def test_run_config_records_non_default_selection_and_validation(
     assert [config[k] for k in selection] == [True, True, str(work)]
 
 
-def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -> None:
+def test_selection_env_records_find_policy_on_ootb_and_tuned_runs(
+    tmp_path, runtime, monkeypatch
+) -> None:
+    monkeypatch.setenv("MIOPEN_FIND_MODE", "5")
+    monkeypatch.setenv("MIOPEN_FIND_ENFORCE", "1")
     runtime(lambda path: _graph(path, [_passed()]))
     plain, oracle = tmp_path / "plain.json", tmp_path / "oracle.json"
     tuned = tmp_path / "tuned.json"
@@ -585,10 +594,11 @@ def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -
     _run(_args("-o", str(oracle), "--oracle"), _graphs(tmp_path, 1))
     _run(_args("-o", str(tuned), "--autotune"), _graphs(tmp_path, 1))
 
-    assert SuiteResult.load(plain)["environment"]["selection_env"] is None
+    for path in (plain, oracle, tuned):
+        env = SuiteResult.load(path)["environment"]["selection_env"]
+        assert env["MIOPEN_FIND_MODE"] == "5"
+        assert env["MIOPEN_FIND_ENFORCE"] == "1"
     assert SuiteResult.load(oracle)["run"]["config"]["oracle"] is True
-    env = SuiteResult.load(oracle)["environment"]["selection_env"]
-    assert set(env) == set(suite_runner_cli._SELECTION_ENV)
     env = SuiteResult.load(tuned)["environment"]["selection_env"]
     assert env["HIPDNN_FORCE_BENCHMARKING"] == "1"
 
@@ -644,7 +654,7 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle),
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: None)
+    monkeypatch.setattr(runtimes, "run_graph", lambda *args, **kw: None)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "1,1", "--plugin-path", f"{a},{b}")
     )
@@ -653,7 +663,14 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         None, {}, []
     )
 
-    assert calls == [[a], "Handle", [b], "Handle"]
+    assert [call[0] if isinstance(call, tuple) else call for call in calls] == [
+        [a],
+        "Handle",
+        "destroy",
+        [b],
+        "Handle",
+        "destroy",
+    ]
     assert handles == [None]  # the runner creates one handle per pair
     selections = config.engine_selections_for(config.engine_filter)
     assert [str(s.plugin_path) for s in selections] == [a, b]
@@ -730,15 +747,14 @@ def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> N
 
 
 def _engine_main(tmp_path, n_graphs: int, *extra: str) -> int:
-    """Run ``dnn-benchmark -e MIOPEN_ENGINE`` on ``n_graphs`` copies of the
-    sample, with a plugin library file."""
+    """Run the deterministic MIOpen engine on copies of the sample graph."""
     plugin = tmp_path / "libmiopen_plugin.so"
     plugin.write_bytes(b"")
     graphs = _graphs(tmp_path, n_graphs)
     return cli_main(
         [
             *("--graph", *map(str, graphs)),
-            *("-e", "MIOPEN_ENGINE", "--plugin-path", str(plugin)),
+            *("-e", "MIOPEN_ENGINE_DETERMINISTIC", "--plugin-path", str(plugin)),
             *extra,
         ]
     )
@@ -781,7 +797,7 @@ def test_runs_keep_their_selection_state_across_commands(
     assert _engine_main(tmp_path, 1, *args) == 0
 
     (cache, db, first), (_, db2, second) = seen
-    root = work / state
+    root = work / state / "hipdnn"
     assert (cache, db) == (root / "hipdnn-cache", root / "miopen-user-db")
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     config = SuiteResult.load(out)["run"]["config"]
@@ -813,7 +829,7 @@ def test_fresh_state_is_new_empty_and_removed_after_the_command(
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     assert (db3 != db, third) == (True, [])  # the next command starts empty
     assert list(system_tmp.iterdir()) == []
-    assert not list(work.glob("*/miopen-user-db/*"))
+    assert not list(work.glob("**/miopen-user-db/*"))
 
 
 def _profiling_child(monkeypatch) -> list:
@@ -885,8 +901,11 @@ def test_handle_is_destroyed_while_the_ootb_state_exists(
 ) -> None:
     """The hipDNN handle (and its MIOpen handle) is destroyed before the
     command's OOTB state is removed, also when an error escapes the run."""
-    calls = _fake_hipdnn(monkeypatch, loaded=(0x15B46865C717A122,))
-    monkeypatch.setattr(runtimes, "run_graph", lambda *a: _graph(a[0], [_passed()]))
+    engine = create_parser().parse_args(["-e", "MIOPEN_ENGINE_DETERMINISTIC"]).engine[0]
+    calls = _fake_hipdnn(monkeypatch, loaded=(engine,))
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *a, **kw: _graph(a[0], [_passed()])
+    )
     if probe_fails:
 
         def probe():
@@ -922,7 +941,9 @@ def test_loaded_engine_passes_startup(tmp_path, monkeypatch) -> None:
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle) or "plan",
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: seen.append(args) or "ran")
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *args, **kw: seen.append(args) or "ran"
+    )
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "MIOPEN_ENGINE", "--plugin-path", str(tmp_path))
     )
@@ -984,10 +1005,12 @@ def test_unavailable_reference_provider_fails_before_any_graph(
     tmp_path, monkeypatch
 ) -> None:
     _fake_hipdnn(monkeypatch)
-    unavailable = types.SimpleNamespace(is_available=lambda: False)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry, "get_provider", lambda name: unavailable
-    )
+
+    def unavailable(self, *, gpu, reference):
+        assert reference and not gpu
+        raise runtimes.WorkerError("--validate pytorch: reference runtime unavailable")
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", unavailable)
 
     def no_runtime(config):
         raise AssertionError("runtime started despite the unavailable provider")
@@ -1000,20 +1023,19 @@ def test_unavailable_reference_provider_fails_before_any_graph(
 
 def test_available_reference_provider_passes_startup(tmp_path, monkeypatch) -> None:
     _fake_hipdnn(monkeypatch)
-    asked = []
-    available = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry,
-        "get_provider",
-        lambda name: asked.append(name) or available,
-    )
+
+    def available(self, *, gpu, reference):
+        assert reference and not gpu
+        return False
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", available)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("--validate", "pytorch", "--plugin-path", str(tmp_path))
     )
-    assert callable(
-        runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
-    )
-    assert asked == ["pytorch"]
+    with ExitStack() as resources:
+        assert callable(
+            runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        )
 
 
 def test_cli_flags_reach_suite_config() -> None:
@@ -1065,18 +1087,11 @@ def test_final_write_survives_a_second_signal(
     assert all(signal.getsignal(s) is _sentinel_handler for s in _SIGNALS)
 
 
-@pytest.mark.parametrize(
-    "forced, warned", [(None, False), ("0", True)], ids=["unset", "env"]
-)
-def test_forced_benchmarking_warns_it_overrides_the_tuned_knob(
-    tmp_path, runtime, monkeypatch, forced, warned
-) -> None:
-    # Any value overrides the knob, "0" included: providers read it as a value.
-    if forced is not None:
-        monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", forced)
-    runtime(lambda path: _graph(path, [_passed()]))
-    _, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
-    assert ("overrides the global.benchmarking knob" in _warnings(text)) == warned
+def test_oracle_rejects_forced_hipdnn_baseline_tuning(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
+    code, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
+    assert code == 2
+    assert "HIPDNN_FORCE_BENCHMARKING" in text
 
 
 def test_empty_nodes_graph_is_a_graph_error(tmp_path, runtime) -> None:

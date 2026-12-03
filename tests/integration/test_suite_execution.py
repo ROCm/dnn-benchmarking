@@ -5,9 +5,9 @@
 
 import io
 import json
-import os
 import re
 import sys
+from pathlib import Path
 
 import pytest
 from dnn_benchmarking.common.exceptions import InvalidKnobError
@@ -35,13 +35,18 @@ pytestmark = pytest.mark.gpu
 HEX_ID = re.compile(r"0x[0-9A-F]{16}")
 
 
-def _run_conv(hipdnn, **config):
+def _run_conv(hipdnn, plugin_paths, **config):
     path, graph_json, tensor_infos = load_graph("sample_conv_fwd.json")
     result = run_graph(
         path,
         graph_json,
         tensor_infos,
-        SuiteConfig(warmup_iters=1, benchmark_iters=3, **config),
+        SuiteConfig(
+            warmup_iters=1,
+            benchmark_iters=3,
+            plugin_paths=[Path(plugin_paths[0])],
+            **config,
+        ),
         Reporter(output=io.StringIO()),
         [hipdnn_planner(hipdnn.Handle())],
     )
@@ -51,9 +56,9 @@ def _run_conv(hipdnn, **config):
     return result, successes
 
 
-def test_rows_carry_timing_metrics_and_v3_schema(hipdnn) -> None:
+def test_rows_carry_timing_metrics_and_v3_schema(hipdnn, plugin_paths) -> None:
     """Default metrics on: timing, derived metrics, and a strict-JSON v3 row."""
-    result, successes = _run_conv(hipdnn)
+    result, successes = _run_conv(hipdnn, plugin_paths)
     assert result.status == "ok"
     assert re.fullmatch(r"[0-9a-f]{64}", result.graph_id)
 
@@ -79,9 +84,9 @@ def test_rows_carry_timing_metrics_and_v3_schema(hipdnn) -> None:
         assert row["oracle"] is None
 
 
-def test_no_metrics_suppresses_basic_fields(hipdnn) -> None:
+def test_no_metrics_suppresses_basic_fields(hipdnn, plugin_paths) -> None:
     """``--no-metrics`` skips the always-on probes; timing still runs."""
-    _, successes = _run_conv(hipdnn, metrics=MetricsConfig(basic=False))
+    _, successes = _run_conv(hipdnn, plugin_paths, metrics=MetricsConfig(basic=False))
     for r in successes:
         assert r.ootb.gpu_kernel_stats is not None
         assert r.ootb.workspace_bytes is None
@@ -91,7 +96,7 @@ def test_no_metrics_suppresses_basic_fields(hipdnn) -> None:
         assert r.clocks_after is None
 
 
-def test_engine_selection_runs_in_caller_order(hipdnn) -> None:
+def test_engine_selection_runs_in_caller_order(hipdnn, plugin_paths) -> None:
     """--engine is a selection kept in the caller's order, not a filter."""
     path, graph_json, _ = load_graph("sample_conv_fwd.json")
     ranked = Executor(json.dumps(graph_json), SuiteConfig().timing_policy)
@@ -100,7 +105,7 @@ def test_engine_selection_runs_in_caller_order(hipdnn) -> None:
         pytest.skip(f"need two engines for the conv graph, found {len(ids)}")
 
     selection = list(reversed(ids))
-    result, _ = _run_conv(hipdnn, engine_filter=selection)
+    result, _ = _run_conv(hipdnn, plugin_paths, engine_filter=selection)
     assert [r.engine_id for r in result.results] == selection
 
 
@@ -155,6 +160,56 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
     # The provider logs no tuning line for plain convolution plans, so the
     # knob is pinned by the unit test
     # test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy.
+
+
+def test_oracle_times_dgrad_and_fwd(hipdnn, plugin_path_cli_args, tmp_path):
+    """Both tuned rows must complete when the suite measures two convolutions."""
+    dgrad, fwd = (
+        load_graph(f"sample_conv_{direction}.json")[0] for direction in ("dgrad", "fwd")
+    )
+
+    def run(name, paths):
+        output = tmp_path / f"{name}.json"
+        proc = run_capped(
+            [
+                sys.executable,
+                "-m",
+                "dnn_benchmarking",
+                "--graph",
+                *map(str, paths),
+                "--engine",
+                "MIOPEN_ENGINE",
+                "--oracle",
+                "--fresh-state",
+                "--oracle-timeout",
+                "180",
+                "--warmup",
+                "1",
+                "--iters",
+                "3",
+                "--benchmark-work-dir",
+                str(tmp_path / "work"),
+                "--output",
+                str(output),
+                *plugin_path_cli_args,
+            ],
+            900,
+        )
+        assert proc.returncode == 0, proc.stderr[-4000:]
+        graphs = json.loads(output.read_text())["graphs"]
+        assert [Path(graph["graph_path"]).name for graph in graphs] == [
+            path.name for path in paths
+        ]
+        for graph in graphs:
+            [row] = graph["results"]
+            assert row["status"] == "success" and row["oracle_error"] is None, row
+            assert row["oracle"]["tuning_available"]
+            assert row["oracle"]["kernel"]["median_ms"] > 0
+            assert row["oracle"]["timing"]["samples"] == 3
+
+    run("dgrad-control", [dgrad])
+    run("fwd-control", [fwd])
+    run("mixed-suite", [dgrad, fwd])
 
 
 @pytest.mark.parametrize("graph_name", ["sample_conv_fwd.json", "sample_relu.json"])

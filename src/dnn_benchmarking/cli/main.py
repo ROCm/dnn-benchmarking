@@ -13,19 +13,25 @@ from ..common.exceptions import GraphLoadError
 from ..common.work_dir import (
     COMPILE_CACHE_SUBDIRS,
     FRESH_STATE_PREFIX,
+    SelectionRuntime,
     SelectionState,
     benchmarks_kernels,
     graph_store_cache,
-    ootb_state,
-    tuned_state,
+    kept_state,
     work_dir,
 )
+from ..config.benchmark_config import RuntimeName, parse_runtimes
 from .config_file import apply_config_file
 from .parser import create_parser
 
 
 def _configure_cache_env(
-    work: Path, *, tuned: bool, fresh: bool, replace_compile_caches: bool
+    work: Path,
+    *,
+    tuned: bool,
+    fresh: bool,
+    replace_compile_caches: bool,
+    runtime: SelectionRuntime = "hipdnn",
 ) -> List[tempfile.TemporaryDirectory[str]]:
     """Point the caches and the selection state into the work directory.
 
@@ -36,11 +42,11 @@ def _configure_cache_env(
       replace inherited values when ``replace_compile_caches``.
     - With ``fresh``, the selection state is a new, empty directory in the
       system temporary directory, removed when the command ends. Otherwise
-      it is ``<work>/tuned`` with ``tuned``, else ``<work>/ootb``; both are
-      kept across commands. The state replaces inherited values.
+      it is kept across commands, separately by runtime and Find policy.
+      The state replaces inherited values.
 
-    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process, so every graph of
-    the run shares the state. Must run before any GPU runtime initialises.
+    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. When hipDNN runs,
+    the suite process owns the hipDNN state and PyTorch gets its own worker.
     Keep the returned objects alive for the run, past the hipDNN handle;
     their finalizers remove the fresh state.
 
@@ -58,10 +64,9 @@ def _configure_cache_env(
             run_dir = tempfile.TemporaryDirectory(prefix=FRESH_STATE_PREFIX)
             lifetimes.append(run_dir)
             state = SelectionState.under(Path(run_dir.name)).create()
-        elif tuned:
-            state = tuned_state(work).create()
         else:
-            state = ootb_state(work).create()
+            state = kept_state(work, runtime, tuned=tuned)
+            state.create()
     except OSError as e:
         raise ValueError(f"benchmark work dir {work}: {e}") from e
     os.environ.update(state.env())
@@ -69,11 +74,10 @@ def _configure_cache_env(
 
 
 def _check_inherited_selection_state() -> None:
-    """A profiling child runs on its parent's selection state, unchanged.
+    """A child runs on the selection state its parent chose, unchanged.
 
-    A new state would make MIOpen search again inside the profiled process,
-    so the profilers would record the search kernels. The parent keeps its
-    state alive while it waits for the child.
+    Profilers reuse the timed row's selection state so they do not record
+    search kernels. The parent keeps that state alive for the child.
 
     Raises:
         ValueError: The parent did not set a variable of the state.
@@ -84,29 +88,32 @@ def _check_inherited_selection_state() -> None:
         if not os.environ.get(name)
     ]
     if missing:
-        raise ValueError(
-            f"--internal-profiling-run needs the parent's {', '.join(missing)}"
-        )
+        raise ValueError(f"child process needs the parent's {', '.join(missing)}")
 
 
 def _configure_work_dir(
     args, tuned_child: bool
 ) -> List[tempfile.TemporaryDirectory[str]]:
-    """Resolve the work directory once; point the caches and the state into it.
-
-    The resolved path replaces ``args.benchmark_work_dir``: the default reads
-    ``XDG_CACHE_HOME``, which :func:`_configure_cache_env` then changes. A
-    tuned child keeps the compile caches it inherits, because its parent has
-    already exported the values it resolved.
-    """
+    """Set command state before GPU startup, or preserve it in a tuned child."""
     work_arg = str(args.benchmark_work_dir) if args.benchmark_work_dir else None
     work = work_dir(work_arg)
     args.benchmark_work_dir = work
+    if tuned_child:
+        _check_inherited_selection_state()
+        return []
+    runtimes = parse_runtimes(args.runtime)
+    hipdnn = RuntimeName.HIPDNN in runtimes
+    uses_pytorch = RuntimeName.PYTORCH in runtimes or args.validate == "pytorch"
+    if getattr(args, "oracle", False) and hipdnn and benchmarks_kernels(False):
+        raise ValueError(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
     return _configure_cache_env(
         work,
-        tuned=tuned_child or benchmarks_kernels(bool(args.autotune)),
+        tuned=benchmarks_kernels(bool(args.autotune)) and (hipdnn or not uses_pytorch),
         fresh=bool(args.fresh_state),
-        replace_compile_caches=work_arg is not None and not tuned_child,
+        replace_compile_caches=work_arg is not None,
+        runtime="pytorch" if uses_pytorch and not hipdnn else "hipdnn",
     )
 
 

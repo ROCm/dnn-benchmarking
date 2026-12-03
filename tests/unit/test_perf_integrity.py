@@ -426,7 +426,7 @@ def test_fresh_state_isolates_oracle_tuned_state(tmp_path) -> None:
         oracle=True,
     )
     fresh_root = tmp_path / "child_tmp"
-    state = oracle._tuned_state(cfg, fresh_root)
+    state = oracle._tuned_state(cfg, "pytorch", fresh_root)
     assert fresh_root in state.hipdnn_cache.parents
     assert (tmp_path / "work" / "tuned") not in state.hipdnn_cache.parents
     argv = oracle._pytorch_tuned_argv(tmp_path / "g.json", cfg, tmp_path / "out.json")
@@ -515,7 +515,11 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
     import sys
 
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", types.SimpleNamespace(Handle=lambda: object())
+        sys.modules,
+        "hipdnn_frontend",
+        types.SimpleNamespace(
+            Handle=lambda: object(), destroy_handle=lambda handle: None
+        ),
     )
     monkeypatch.setattr(hipdnn_tuned_child, "Executor", FakeExec)
     monkeypatch.setattr(hipdnn_tuned_child, "BufferManager", FakeBM)
@@ -891,7 +895,11 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
             return {"pack": self.idx}
 
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", types.SimpleNamespace(Handle=lambda: object())
+        sys.modules,
+        "hipdnn_frontend",
+        types.SimpleNamespace(
+            Handle=lambda: object(), destroy_handle=lambda handle: None
+        ),
     )
     monkeypatch.setattr(hipdnn_tuned_child, "Executor", FakeExec)
     monkeypatch.setattr(hipdnn_tuned_child, "BufferManager", FakeBM)

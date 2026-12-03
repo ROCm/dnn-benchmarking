@@ -180,24 +180,16 @@ Rules that keep the design intact:
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
   OOTB build.
-- Run every tuned run in a child process: hipDNN in `cli/hipdnn_tuned_child.py`,
-  PyTorch in `cli/pytorch_tuned_child.py`, and cuDNN in `cli/cudnn_tuned_child.py`.
-  `execution/oracle.py` starts them. MIOpen reads `MIOPEN_USER_DB_PATH`
-  once per process, and PyTorch's conv algorithm cache is process-wide.
-  Each tuned run gets its own child: two MIOpen tuning searches in one
-  process can deadlock (seen on MI210), and `--oracle-timeout` then costs
-  one row, not the run.
+- Each `--oracle` tuned row gets a fresh child. Two MIOpen tuning searches
+  in one process can deadlock (seen on MI210). PyTorch also keeps convolution
+  and GEMM tuning results in memory. `--oracle-timeout` limits a hang to one row.
 - `common/work_dir.py` owns the work-directory layout. `cli.main` sets
-  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
-  a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
-  child use the kept `<work>/tuned` state; every other
-  run, `--fast` included, uses the kept `<work>/ootb` state. `--fresh-state`
-  replaces both with a new, empty state in the system temp dir, removed at
-  exit. A `--internal-profiling-run` child makes no state: it keeps the
-  inherited values and stops with exit code 2 when one is missing. The only
-  other setters build a tuned child's environment before it starts:
-  `execution/oracle._hipdnn_tuned_env` and
-  `common/pytorch_tuning.tuned_subprocess_env`. Do not add more.
+  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` before GPU startup. The kept
+  `ootb/` and `tuned/` states are separate by runtime and MIOpen Find policy.
+  `--fresh-state` replaces kept state for the command. When hipDNN and
+  PyTorch are co-scheduled, a separate worker owns the PyTorch state.
+  A profiling child uses the timed row's state and stops with exit code 2
+  when either selection variable is missing.
 
 ## Tests
 

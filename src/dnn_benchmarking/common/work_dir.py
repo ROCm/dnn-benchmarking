@@ -9,31 +9,28 @@ Layout of ``--benchmark-work-dir`` (default :func:`work_dir`)::
       cache/                 compile caches, kept: they only save time
         xdg/  miopen-kernels/  comgr/
       ootb/                  selection state of OOTB runs, kept across commands
-        hipdnn-cache/        HIPDNN_CACHE_DIR
-        miopen-user-db/      MIOPEN_USER_DB_PATH (MIOpen find results)
+        {hipdnn,pytorch}/    hipdnn-cache/ and miopen-user-db/
       tuned/                 selection state of tuned runs, kept across commands
-        hipdnn-cache/        (tuned rankings, ingestor winners)
-        miopen-user-db/
+        {hipdnn,pytorch}/    hipdnn-cache/ and miopen-user-db/
       graph-store/           local copy of each graph store prefix (-g s3://...),
         <bucket>/<prefix>/   kept: a sync downloads only new or changed objects
 
-OOTB state serves every run that does not tune, ``--fast`` included, and the
-OOTB plans of ``--oracle``. Only such runs write it, so a stored find result
-is the one the heuristic path selects. Tuned state serves ``--autotune`` runs,
-runs with a true ``HIPDNN_FORCE_BENCHMARKING`` in the environment
-(:func:`benchmarks_kernels`), and the tuned runs of ``--oracle`` (child
-processes, ``execution.oracle``).
-With ``--fresh-state``, the process instead gets a new, empty state in the
-system temporary directory (:data:`FRESH_STATE_PREFIX`), removed when the
-command ends. ``cli.main`` sets the variables.
+Each runtime keeps its own selection state. With ``--fresh-state``, each
+process uses temporary state instead of kept state (:data:`FRESH_STATE_PREFIX`).
+Compile caches remain shared.
 """
 
 import getpass
+import hashlib
+import json
 import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
+
+SelectionRuntime = Literal["hipdnn", "pytorch"]
+MIOPEN_FIND_ENV = ("MIOPEN_FIND_MODE", "MIOPEN_FIND_ENFORCE")
 
 #: Compile caches under ``<work>/cache``: variable -> subdirectory.
 COMPILE_CACHE_SUBDIRS: Dict[str, str] = {
@@ -122,14 +119,14 @@ def _user() -> str:
         raise
 
 
-def ootb_state(work: Path) -> SelectionState:
-    """The OOTB selection state, kept across commands."""
-    return SelectionState.under(work / "ootb")
-
-
-def tuned_state(work: Path) -> SelectionState:
-    """The tuned selection state, kept across commands."""
-    return SelectionState.under(work / "tuned")
+def kept_state(work: Path, runtime: SelectionRuntime, *, tuned: bool) -> SelectionState:
+    """Keep separate records for each runtime and Find policy."""
+    root = work / ("tuned" if tuned else "ootb") / runtime
+    policy = [os.environ.get(name) for name in MIOPEN_FIND_ENV]
+    if any(value is not None for value in policy):
+        digest = hashlib.sha256(json.dumps(policy).encode()).hexdigest()
+        root /= f"find-{digest}"
+    return SelectionState.under(root)
 
 
 def graph_store_cache(work: Path) -> Path:

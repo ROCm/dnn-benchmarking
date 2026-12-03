@@ -11,6 +11,10 @@ from typing import Any, Dict
 import numpy as np
 import pytest
 
+from dnn_benchmarking.common.engine_ids import (
+    MIOPEN_DETERMINISTIC_ENGINE_ID,
+    MIOPEN_ENGINE_ID,
+)
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config import (
     MetricsConfig,
@@ -36,11 +40,12 @@ from tests.integration.conftest import load_graph
 pytestmark = pytest.mark.gpu
 
 
-def _validate_config() -> SuiteConfig:
+def _validate_config(plugin_paths) -> SuiteConfig:
     return SuiteConfig(
         warmup_iters=1,
         benchmark_iters=2,
         validation=ValidationConfig(provider="pytorch"),
+        plugin_paths=[Path(plugin_paths[0])],
         metrics=MetricsConfig(basic=False),
     )
 
@@ -164,7 +169,7 @@ def test_compare_matches_pytorch_reference(
     ],
 )
 def test_engines_validate_against_pytorch(
-    hipdnn, torch_gpu, graph_name: str, require_engine: bool
+    hipdnn, torch_gpu, graph_name: str, require_engine: bool, plugin_paths
 ) -> None:
     """--validate pytorch: every engine that runs a sample graph passes."""
     path, graph_json, tensor_infos = load_graph(graph_name)
@@ -172,14 +177,16 @@ def test_engines_validate_against_pytorch(
         path,
         graph_json,
         tensor_infos,
-        _validate_config(),
+        _validate_config(plugin_paths),
         Reporter(output=io.StringIO()),
         [hipdnn_planner(hipdnn.Handle())],
     )
     _assert_engines_match_reference(result, require_engine)
 
 
-def test_sdpa_validation_grades_with_repeatable_math_on_gpu(hipdnn, torch_gpu) -> None:
+def test_sdpa_validation_grades_with_repeatable_math_on_gpu(
+    hipdnn, torch_gpu, plugin_paths
+) -> None:
     """Engines are graded against MATH, whether or not the timed row is strict."""
     from torch.profiler import ProfilerActivity, profile
 
@@ -191,7 +198,7 @@ def test_sdpa_validation_grades_with_repeatable_math_on_gpu(hipdnn, torch_gpu) -
     graph_json["nodes"][0]["attributes"]["causal_mask"] = True
     graph_json["nodes"][0]["attributes"]["attn_scale_value"] = 128**-0.5
     tensor_infos = GraphLoader().extract_tensor_info(graph_json)
-    config = _validate_config()
+    config = _validate_config(plugin_paths)
     with profile(activities=[ProfilerActivity.CPU]) as timed_trace:
         result = run_graph(
             path,
@@ -306,7 +313,7 @@ def test_paged_sdpa_sample_passes_hipdnn_graph_validation(hipdnn) -> None:
 
 
 def test_bfloat16_conv_validates_against_pytorch(
-    hipdnn, torch_gpu, sample_conv_fwd_json: Dict[str, Any]
+    hipdnn, torch_gpu, sample_conv_fwd_json: Dict[str, Any], plugin_paths
 ) -> None:
     """BF16 device buffers decode and validate against a BF16 reference."""
     graph_json = json.loads(json.dumps(sample_conv_fwd_json))
@@ -320,7 +327,7 @@ def test_bfloat16_conv_validates_against_pytorch(
         Path("graph_bfloat16.json"),
         graph_json,
         GraphLoader().extract_tensor_info(graph_json),
-        _validate_config(),
+        _validate_config(plugin_paths),
         Reporter(output=io.StringIO()),
         [hipdnn_planner(hipdnn.Handle())],
     )
@@ -332,8 +339,9 @@ def test_validation_compares_on_device(
     torch_gpu,
     sample_conv_fwd_json: Dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    plugin_paths,
 ) -> None:
-    """With a device reference, engine buffers live in torch and compare on GPU."""
+    """In-process rows use torch buffers and compare on the GPU."""
     compared = []
     real_compare = correctness.compare
 
@@ -350,13 +358,25 @@ def test_validation_compares_on_device(
         lambda refs: devices.append(pick(refs)) or devices[-1],
     )
 
+    handle = hipdnn.Handle()
+    config = _validate_config(plugin_paths)
+    engine_ids = Executor(
+        json.dumps(sample_conv_fwd_json), config.timing_policy
+    ).discover_engines(handle)
+    config.engine_filter = [
+        eid
+        for eid in engine_ids
+        if eid not in {MIOPEN_ENGINE_ID, MIOPEN_DETERMINISTIC_ENGINE_ID}
+    ]
+    if not config.engine_filter:
+        pytest.skip("No in-process hipDNN engine supports this convolution")
     result = run_graph(
         Path("graph.json"),
         sample_conv_fwd_json,
         GraphLoader().extract_tensor_info(sample_conv_fwd_json),
-        _validate_config(),
+        config,
         Reporter(output=io.StringIO()),
-        [hipdnn_planner(hipdnn.Handle())],
+        [hipdnn_planner(handle)],
     )
 
     _assert_engines_match_reference(result, require_engine=True)
