@@ -1,0 +1,81 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+name: check-graph-integrity
+
+on:
+  pull_request:
+    paths:
+      - 'graphs/**'
+      - 'src/dnn_benchmarking/graph/**'
+      - 'tools/check_graph_integrity.py'
+      - 'tools/upload_graphs.py'
+      - '.github/workflows/check-graph-integrity.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'graphs/**'
+      - 'src/dnn_benchmarking/graph/**'
+      - 'tools/check_graph_integrity.py'
+      - 'tools/upload_graphs.py'
+      - '.github/workflows/check-graph-integrity.yml'
+  schedule:
+    # Weekly audit of the public S3 graph store (Saturdays at 11:00 UTC).
+    - cron: '0 11 * * 6'
+  workflow_dispatch:
+    inputs:
+      store_url:
+        description: 'S3 graph store URL to audit'
+        required: false
+        default: 's3://therock-dvc/dnn-benchmarking-graphs/'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  repo-graphs:
+    name: Check repo graphs (duplicates & MIOpen DB keys)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: python -m pip install --no-deps -e .
+      - name: Check checked-in graphs
+        run: |
+          python tools/check_graph_integrity.py graphs \
+            --markdown-summary "$GITHUB_STEP_SUMMARY"
+
+  graph-store:
+    name: Audit S3 graph store (duplicates & MIOpen DB keys)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install
+        run: python -m pip install --no-deps -e .
+      - name: Audit S3 graph store
+        env:
+          STORE_URL: ${{ inputs.store_url || 's3://therock-dvc/dnn-benchmarking-graphs/' }}
+        run: |
+          python tools/check_graph_integrity.py "$STORE_URL" \
+            --markdown-summary "$GITHUB_STEP_SUMMARY"

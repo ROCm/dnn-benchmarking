@@ -15,6 +15,7 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from dnn_benchmarking.graph import store
+from dnn_benchmarking.graph.integrity import audit_graphs
 
 DEFAULT_STORE = "s3://therock-dvc/dnn-benchmarking-graphs/"
 
@@ -60,6 +61,12 @@ def load_inputs(paths: list[Path]) -> dict[str, dict]:
                 graphs[key] = graph
             except (OSError, TypeError, ValueError) as exc:
                 raise ValueError(f"{file}: {exc}") from exc
+    report = audit_graphs(list(graphs.items()))
+    if report.has_errors():
+        raise ValueError(
+            "incoming graphs contain canonical duplicates or MIOpen DB collisions:\n"
+            + report.format_report()
+        )
     return graphs
 
 

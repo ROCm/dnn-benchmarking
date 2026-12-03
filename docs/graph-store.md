@@ -106,6 +106,27 @@ before you retry. The script does not remove tags or delete objects.
 `tools/sdpa_fwd_to_bwd.py` writes tagged graph files into a local folder. Run
 `dnn-benchmark -g <folder>` to check those graphs before you upload them.
 
+### 5. Duplicate and MIOpen DB injectivity check
+
+Use [`tools/check_graph_integrity.py`](../tools/check_graph_integrity.py) to
+verify that a directory or store prefix contains no canonical graph duplicates
+(same structure under different tensor/node names, UIDs, or unused single-node
+`intermediate_data_type`) and no standalone MIOpen FindDb/BatchNorm key
+collisions:
+
+```bash
+# Check the checked-in sample graphs
+python tools/check_graph_integrity.py graphs
+
+# Audit the public S3 graph store
+python tools/check_graph_integrity.py s3://therock-dvc/dnn-benchmarking-graphs/
+```
+
+Standalone conv vs fused-graph overlaps (where the same conv key also appears
+inside a multi-node fused graph) are reported as informational; pass
+`--strict-fusion-overlap` to fail on them as well. `tools/upload_graphs.py`
+also runs this check on every incoming batch before uploading.
+
 ## Old `Workloads/` sets
 
 The `Workloads/` DVC tarballs became store objects in a one-time migration,
