@@ -342,3 +342,84 @@ def test_upload_graphs_rejects_batch_with_canonical_duplicates(tmp_path: Path) -
         ValueError, match="canonical duplicates or MIOpen DB collisions"
     ):
         load_inputs([fa, fb])
+
+
+def test_audit_and_cli_skip_tombstone_files(tmp_path: Path) -> None:
+    from dnn_benchmarking.graph import store
+
+    tomb = tmp_path / "retired.json"
+    real = tmp_path / "real.json"
+    tomb.write_bytes(store.TOMBSTONE_BYTES)
+    real.write_text(json.dumps(_conv_graph(name="real")))
+
+    report = audit_graphs(
+        [("retired.json", {"tombstone": True}), ("real.json", _conv_graph(name="real"))]
+    )
+    assert report.total_graphs == 1
+    assert not report.has_errors()
+
+    cli = runpy.run_path(str(_REPO / "tools/check_graph_integrity.py"))["main"]
+    assert cli([str(tmp_path)]) == 0
+
+
+def test_upload_graphs_refuses_to_overwrite_tombstoned_key() -> None:
+    boto3 = pytest.importorskip("boto3")
+    from io import BytesIO
+    from botocore.response import StreamingBody
+    from botocore.stub import Stubber
+    from dnn_benchmarking.graph import store
+
+    mod = runpy.run_path(str(_REPO / "tools/upload_graphs.py"))
+    upload_graph = mod["upload_graph"]
+
+    g = {
+        **_conv_graph(name="a"),
+        "metadata": {
+            "operation": ["convolution"],
+            "dtype": ["bfloat16"],
+            "workload": ["microbench"],
+            "notes": {},
+        },
+    }
+    key = store.geometry_key(g)
+    s3 = boto3.client(
+        "s3",
+        region_name="us-east-1",
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    )
+    with Stubber(s3) as stub:
+        stub.add_response(
+            "get_object",
+            {
+                "Body": StreamingBody(
+                    BytesIO(store.TOMBSTONE_BYTES), len(store.TOMBSTONE_BYTES)
+                ),
+                "ETag": '"tomb"',
+            },
+            {"Bucket": "therock-dvc", "Key": f"dnn-benchmarking-graphs/{key}"},
+        )
+        with pytest.raises(ValueError, match="tombstoned"):
+            upload_graph(s3, "therock-dvc", "dnn-benchmarking-graphs/", key, g, False)
+
+
+def test_cli_resolve_graphs_skips_local_tombstone_files(tmp_path: Path) -> None:
+    import argparse
+    import io
+    from dnn_benchmarking.cli.main import _resolve_graphs
+    from dnn_benchmarking.graph import store
+    from dnn_benchmarking.reporting.reporter import Reporter
+
+    real = tmp_path / "real.json"
+    tomb = tmp_path / "tomb.json"
+    real.write_text(json.dumps(_conv_graph(name="real")))
+    tomb.write_bytes(store.TOMBSTONE_BYTES)
+
+    args = argparse.Namespace(
+        graph=[str(tmp_path)],
+        tag=[],
+        benchmark_work_dir=str(tmp_path / "work"),
+    )
+    tmpdirs, files, _ = _resolve_graphs(args, Reporter(output=io.StringIO()))
+    assert tmpdirs == []
+    assert files == [str(real)]

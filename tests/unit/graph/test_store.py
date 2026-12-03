@@ -256,3 +256,56 @@ def test_an_unreachable_store_is_a_graph_load_error(
     with pytest.raises(GraphLoadError, match="Cannot list"):
         store.sync(URL, tmp_path)
     assert len(calls) == store.ATTEMPTS
+
+
+def test_tombstone_objects_are_skipped_cached_by_etag_and_remove_stale_files(
+    bucket: FakeBucket, tmp_path: Path
+) -> None:
+    kept = bucket.put(_graph(1))
+    retired = bucket.put(_graph(2))
+
+    first = store.sync(URL, tmp_path)
+    assert [p.name for p in first.paths] == sorted([kept, retired])
+    assert first.tombstoned == []
+    cache_dir = store.store_cache_dir(tmp_path, URL)
+    assert (cache_dir / retired).is_file()
+
+    # Overwrite the retired key with the canonical tombstone payload.
+    bucket.objects[f"graphs/{retired}"] = store.TOMBSTONE_BYTES
+    bucket.gets.clear()
+    second = store.sync(URL, tmp_path)
+
+    assert second.tombstoned == [retired]
+    assert second.rejected == []
+    assert second.removed == 1
+    assert [p.name for p in second.paths] == [kept]
+    assert not (cache_dir / retired).exists()
+    assert bucket.gets == [retired]
+
+    # Subsequent syncs must remember the tombstone ETag and issue zero GETs.
+    bucket.gets.clear()
+    third = store.sync(URL, tmp_path)
+    assert third.tombstoned == [retired]
+    assert third.rejected == []
+    assert third.removed == 0
+    assert [p.name for p in third.paths] == [kept]
+    assert bucket.gets == []
+
+
+def test_is_tombstone_and_select_by_tags_skip_tombstones(tmp_path: Path) -> None:
+    assert store.is_tombstone({"tombstone": True}) is True
+    assert store.is_tombstone({"tombstone": False}) is False
+    assert store.is_tombstone({"tombstone": True, "nodes": []}) is False
+    assert store.is_tombstone(_graph(1)) is False
+
+    valid = tmp_path / "valid.json"
+    tomb = tmp_path / "tomb.json"
+    valid.write_bytes(store.object_bytes(_graph(1, workload="headline")))
+    tomb.write_bytes(store.TOMBSTONE_BYTES)
+
+    assert store.is_tombstone_file(tomb) is True
+    assert store.is_tombstone_file(valid) is False
+    selected = store.select_by_tags(
+        [str(valid), str(tomb)], store.tag_query(["workload=headline"])
+    )
+    assert selected == [str(valid)]

@@ -28,6 +28,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .store import is_tombstone
+
 _CONV_DIRECTIONS: Dict[str, str] = {
     "ConvolutionFwdAttributes": "F",
     "ConvolutionBwdAttributes": "B",
@@ -601,7 +603,11 @@ def audit_graphs(
     all_conv_groups: Dict[str, List[Tuple[GraphEntry, ConvNodeKey]]] = defaultdict(list)
     bn_groups: Dict[str, List[GraphEntry]] = defaultdict(list)
 
+    audited = 0
     for source, graph in graphs:
+        if is_tombstone(graph):
+            continue
+        audited += 1
         node_types = tuple(str(n.get("type") or "") for n in (graph.get("nodes") or []))
         entry = GraphEntry(
             source=source,
@@ -689,7 +695,7 @@ def audit_graphs(
             )
 
     return IntegrityReport(
-        total_graphs=len(graphs),
+        total_graphs=audited,
         unique_canonical_keys=len(canonical_groups),
         standalone_conv_count=sum(len(v) for v in standalone_conv_groups.values()),
         unique_standalone_conv_keys=len(standalone_conv_groups),

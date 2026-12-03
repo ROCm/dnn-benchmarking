@@ -85,6 +85,8 @@ def upload_graph(
     else:
         with response["Body"] as body:
             current = parse_graph(body.read())
+        if store.is_tombstone(current):
+            raise ValueError(f"object {key} is tombstoned in the store")
         validate(key, current)
         graph = merge_tags(current, incoming)
         if graph == current:
