@@ -468,7 +468,7 @@ def test_per_engine_handle_is_destroyed_when_not_shared(
         reporter=Reporter(output=io.StringIO()),
         input_data={},
     )
-    row = suite_runner._run_engine_selection(
+    (row,) = suite_runner._run_engine_selection(
         ctx, None, suite_runner.EnginePrimer(), 1, tmp_path
     )
     assert row.status == "success"
