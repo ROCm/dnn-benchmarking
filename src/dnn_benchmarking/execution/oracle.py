@@ -202,11 +202,11 @@ def run_hipdnn_tuned(
 ) -> None:
     """Time the engine's tuned plan in a child; attach it as ``row.oracle``.
 
-    Call after the row's OOTB buffers and plans are released, so the child's
-    VRAM does not stack on them. With ``validate``, the child saves its
-    outputs and this process grades them with ``validate(outputs)``, where
-    ``outputs`` reads the saved files (:class:`_SavedOutputs`). The child's
-    first, untimed launch runs the search, so the search cost lands in
+    Do not overlap this measurement with other GPU timing or retain OOTB
+    buffers during it. With ``validate``, the child saves its outputs and
+    this process grades them with ``validate(outputs)``. The ``outputs``
+    object reads the saved files (:class:`_SavedOutputs`). On a cache miss,
+    the search runs during the first launch and contributes to
     ``timing.first_call_ms``.
 
     Raises:

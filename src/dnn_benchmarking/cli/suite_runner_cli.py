@@ -437,8 +437,7 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
 def _warn_oracle(reporter: Reporter) -> None:
     """Describe the separate tuned worker and its benchmarking knob."""
     reporter.info(
-        "--oracle: each successful hipDNN row is followed by a request to the tuned worker "
-        "with global.benchmarking=1"
+        "--oracle: a separate hipDNN worker measures tuned plans with global.benchmarking=1"
     )
 
 

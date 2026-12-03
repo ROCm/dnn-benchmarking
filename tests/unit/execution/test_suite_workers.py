@@ -18,6 +18,7 @@ from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import _configure_work_dir
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.execution import suite_runner, worker_process
+from dnn_benchmarking.execution.oracle import run_hipdnn_tuned
 from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.statistics import TimingInfo
@@ -165,6 +166,15 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
         ),
     )
     monkeypatch.setattr(suite_runner, "_time_hipdnn_row", fake_hipdnn_row)
+    tuned_workers = []
+    create_tuned_worker = runtimes.hipdnn_tuned_worker
+
+    def capture_tuned_worker(config):
+        worker = create_tuned_worker(config)
+        tuned_workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(runtimes, "hipdnn_tuned_worker", capture_tuned_worker)
     flags = ["--validate", "pytorch"] if validation else ["--runtime", "hipdnn,pytorch"]
     args = create_parser().parse_args(
         [
@@ -203,6 +213,29 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
             resources.callback(directory.cleanup)
         parent_db = Path(os.environ["MIOPEN_USER_DB_PATH"])
         run = runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        # Run the same problem in the tuned worker before any OOTB hipDNN
+        # pass. A path mix-up would seed both DBs in the suite process's state.
+        graph_path = tmp_path / "first.json"
+        graph_path.write_text(json.dumps(graph))
+        seed_row = ProviderEngineResult("hipdnn", 1, "success")
+        (tuned_worker,) = tuned_workers
+        run_hipdnn_tuned(
+            row=seed_row,
+            graph_path=graph_path,
+            graph_name="g",
+            engine_id=1,
+            plugin_path=None,
+            config=config,
+            validate=None,
+            worker=tuned_worker,
+        )
+        assert seed_row.oracle is not None and seed_row.oracle_error is None
+        pid, runtime, tuned, _, _, state, prior, _ = json.loads(log.read_text())
+        assert (runtime, tuned, prior) == ("hipdnn", True, None)
+        assert pid != os.getpid()
+        for filename in ("gpu.ufdb.txt", "gpu.udb"):
+            assert (Path(state) / filename).read_text() == "hipdnn/True"
+            assert not (parent_db / filename).exists()
         for name in ("first", "stall", "last"):
             path = tmp_path / f"{name}.json"
             path.write_text(json.dumps(graph))
@@ -223,20 +256,9 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
         assert len(launches) == 3
         assert all(proc.poll() is None for proc in launches)
         rows = [json.loads(line) for line in log.read_text().splitlines()]
-        assert [
-            (name, policy["stall_gate"], tuned)
-            for _, mode, tuned, _, name, _, _, policy in rows
-            if mode == "hipdnn"
-        ] == [
-            ("first", True, False),
-            ("first", True, True),
-            ("stall", True, False),
-            ("stall", True, True),
-            ("stall", False, False),
-            ("stall", False, True),
-            ("last", True, False),
-            ("last", True, True),
-        ]
+        ootb_hipdnn = [row for row in rows if row[1:3] == ["hipdnn", False]]
+        assert ootb_hipdnn[0][6] is None
+        assert all(row[6] == "hipdnn/False" for row in ootb_hipdnn[1:])
         rows = [row for row in rows if row[0] != os.getpid()]
         by_mode = {(mode, tuned) for _, mode, tuned, *_ in rows}
         assert by_mode == {("hipdnn", True), ("pytorch", True), ("pytorch", False)}

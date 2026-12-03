@@ -917,9 +917,9 @@ operation graph build and the workspace allocation are not timed.
    Without this build, those costs would go into the OOTB build time only.
    The untimed plan is never executed, so no provider tuning runs.
 2. The suite times and validates the OOTB plan on its hipDNN selection state.
-3. After each OOTB pass completes successfully, the tuned hipDNN worker
-   primes the engine, builds the tuned plan, and times it with the same
-   settings. It uses a separate tuned selection state.
+3. The tuned hipDNN worker primes, builds, and times the tuned plan with
+   the same timing settings. Its process and selection state are separate
+   from OOTB. Isolation does not depend on the order of the passes.
    Compatible searches and caches can carry over between rows in that worker.
    The tool validates tuned outputs against the same reference as the OOTB
    plan. For a Philox graph it uses the tuned plan's own `rng_dump` (see
