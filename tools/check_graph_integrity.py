@@ -22,8 +22,16 @@ import tempfile
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
+from dnn_benchmarking.common.exceptions import GraphLoadError
 from dnn_benchmarking.graph import store
 from dnn_benchmarking.graph.integrity import audit_graphs
+
+
+def _load_json_object(path: Path) -> Mapping[str, Any]:
+    parsed = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{path}: expected a JSON object, got {type(parsed).__name__}")
+    return parsed
 
 
 def _load_sources(
@@ -43,15 +51,21 @@ def _load_sources(
                 else:
                     root = cache_dir
                 synced = store.sync(item, root)
+                if synced.rejected:
+                    sample = ", ".join(synced.rejected[:5])
+                    raise ValueError(
+                        f"store {item} has {len(synced.rejected)} rejected object(s) "
+                        f"(hash mismatch or invalid JSON): {sample}"
+                    )
+                if not synced.paths and not synced.tombstoned:
+                    raise ValueError(f"no graph JSON objects found in store: {item}")
                 for path in sorted(synced.paths):
-                    entries.append((path.name, json.loads(path.read_text())))
+                    entries.append((path.name, _load_json_object(path)))
                 continue
 
             path = Path(item)
             if path.is_dir():
-                files = sorted(
-                    p for p in path.rglob("*.json") if p.name != "index.json"
-                )
+                files = sorted(path.rglob("*.json"))
             elif path.is_file():
                 files = [path]
             else:
@@ -66,7 +80,7 @@ def _load_sources(
                     if path.is_dir()
                     else str(file_path)
                 )
-                entries.append((label, json.loads(file_path.read_text())))
+                entries.append((label, _load_json_object(file_path)))
     finally:
         if temp_cache is not None:
             temp_cache.cleanup()
@@ -115,7 +129,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         entries = _load_sources(args.inputs, cache_dir=args.cache_dir)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, GraphLoadError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -129,8 +143,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
-
+        args.json_out.write_text(
+            json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8"
+        )
     if args.markdown_summary is not None:
         args.markdown_summary.parent.mkdir(parents=True, exist_ok=True)
         with args.markdown_summary.open("a", encoding="utf-8") as fh:

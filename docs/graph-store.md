@@ -132,7 +132,7 @@ also runs this check on every incoming batch before uploading.
 When write credentials do not allow `s3:DeleteObject`, a duplicate object can
 be retired after merging its tags into the canonical kept object by overwriting
 the duplicate key with `{"tombstone": true}`. `store.sync()` records the
-tombstone's ETag in `index.json` without caching a graph file or emitting a
+tombstone's ETag in `.etags` without caching a graph file or emitting a
 mismatch warning, `dnn-benchmark` skips tombstone files, and
 `tools/upload_graphs.py` refuses to overwrite a tombstoned key.
 

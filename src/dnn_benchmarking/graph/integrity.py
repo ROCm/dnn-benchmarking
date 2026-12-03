@@ -24,11 +24,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from .loader import tensor_data_type
 from .store import is_tombstone
+
+_NON_TENSOR_UID_KEYS = frozenset({"axis_tensor_uid"})
 
 _CONV_DIRECTIONS: Dict[str, str] = {
     "ConvolutionFwdAttributes": "F",
@@ -272,6 +276,10 @@ class IntegrityReport:
             for g in self.canonical_duplicates[:max_examples]:
                 members = ", ".join(f"`{e.source}` (`{e.name}`)" for e in g.entries)
                 lines.append(f"- `{' + '.join(g.node_types)}`: {members}")
+            if len(self.canonical_duplicates) > max_examples:
+                lines.append(
+                    f"- ... and {len(self.canonical_duplicates) - max_examples} more"
+                )
         if self.miopen_conv_collisions:
             lines.extend(["", "### Standalone Conv MIOpen FindDb collisions", ""])
             for c in self.miopen_conv_collisions[:max_examples]:
@@ -279,14 +287,25 @@ class IntegrityReport:
                 lines.append(
                     f"- `{c.miopen_key}` ({c.kind}: {', '.join(c.reasons)}): {members}"
                 )
+            if len(self.miopen_conv_collisions) > max_examples:
+                lines.append(
+                    f"- ... and {len(self.miopen_conv_collisions) - max_examples} more"
+                )
         if self.miopen_bn_collisions:
             lines.extend(["", "### BatchNorm MIOpen DB collisions", ""])
             for c in self.miopen_bn_collisions[:max_examples]:
                 members = ", ".join(f"`{e.source}` (`{e.name}`)" for e in c.entries)
-                lines.append(f"- `{c.miopen_key}` ({c.kind}): {members}")
+                lines.append(
+                    f"- `{c.miopen_key}` ({c.kind}: {', '.join(c.reasons)}): {members}"
+                )
+            if len(self.miopen_bn_collisions) > max_examples:
+                lines.append(
+                    f"- ... and {len(self.miopen_bn_collisions) - max_examples} more"
+                )
         if self.miopen_conv_fusion_overlaps:
+            tag = "FAILED" if strict_fusion_overlap else "informational"
             lines.extend(
-                ["", "### Standalone Conv vs Fused Graph overlaps (informational)", ""]
+                ["", f"### Standalone Conv vs Fused Graph overlaps ({tag})", ""]
             )
             for c in self.miopen_conv_fusion_overlaps[:max_examples]:
                 members = ", ".join(
@@ -294,55 +313,136 @@ class IntegrityReport:
                     for e in c.entries
                 )
                 lines.append(f"- `{c.miopen_key}`: {members}")
+            if len(self.miopen_conv_fusion_overlaps) > max_examples:
+                lines.append(
+                    f"- ... and {len(self.miopen_conv_fusion_overlaps) - max_examples} more"
+                )
         return "\n".join(lines) + "\n"
 
 
-def _expected_packed_strides(dims: Sequence[int], order: Sequence[int]) -> List[int]:
-    strides = [0] * len(dims)
-    running = 1
-    for axis in reversed(order):
-        strides[axis] = running
-        running *= int(dims[axis])
-    return strides
+_SUPPORTED_LAYOUTS_4D: Tuple[Tuple[str, Tuple[int, ...]], ...] = (
+    ("NCHW", (0, 1, 2, 3)),
+    ("NHWC", (0, 2, 3, 1)),
+    ("CHWN", (1, 2, 3, 0)),
+)
+_SUPPORTED_LAYOUTS_5D: Tuple[Tuple[str, Tuple[int, ...]], ...] = (
+    ("NCDHW", (0, 1, 2, 3, 4)),
+    ("NDHWC", (0, 2, 3, 4, 1)),
+)
+
+
+def _supported_layouts(rank: int) -> Tuple[Tuple[str, Tuple[int, ...]], ...]:
+    if rank == 4:
+        return _SUPPORTED_LAYOUTS_4D
+    if rank == 5:
+        return _SUPPORTED_LAYOUTS_5D
+    return ()
+
+
+def _is_packed(dims: Sequence[int], strides: Sequence[int]) -> bool:
+    """Match MIOpen's ``TensorDescriptor::IsPacked()`` (``GetElementSize() == GetElementSpace()``)."""
+    if not strides or len(strides) != len(dims):
+        return True
+    elem_size = math.prod(int(d) for d in dims)
+    if elem_size == 0:
+        return True
+    elem_space = 1 + sum((int(d) - 1) * int(s) for d, s in zip(dims, strides))
+    return elem_size == elem_space
+
+
+def _is_possible_layout(
+    dims: Sequence[int],
+    strides: Sequence[int],
+    order: Sequence[int],
+    *,
+    ignore_degenerate: bool,
+) -> bool:
+    """Match MIOpen's ``TensorDescriptor::IsPossibleLayout4D5D()``."""
+    if not strides or len(strides) != len(dims):
+        return order == tuple(range(len(dims)))
+    ordered = [
+        int(strides[axis])
+        for axis in order
+        if not (ignore_degenerate and int(dims[axis]) == 1)
+    ]
+    return all(ordered[i] >= ordered[i + 1] for i in range(len(ordered) - 1))
 
 
 def infer_miopen_layout(
     dims: Sequence[int], strides: Sequence[int]
 ) -> Tuple[str, bool]:
-    """Classify a tensor's layout and packedness as MIOpen's ``HeuristicUpdateLayouts`` does.
+    """Classify a single tensor's layout and packedness as MIOpen's ``TensorDescriptor`` does.
 
     Returns ``(layout_name, is_packed)``.
     """
     rank = len(dims)
-    if rank == 4:
-        candidates = (
-            ("NCHW", (0, 1, 2, 3)),
-            ("NHWC", (0, 2, 3, 1)),
-            ("CHWN", (1, 2, 3, 0)),
-        )
-    elif rank == 5:
-        candidates = (
-            ("NCDHW", (0, 1, 2, 3, 4)),
-            ("NDHWC", (0, 2, 3, 4, 1)),
-        )
-    else:
-        return (f"R{rank}", False)
+    candidates = _supported_layouts(rank)
+    if not candidates:
+        return (f"R{rank}", _is_packed(dims, strides))
 
+    packed = _is_packed(dims, strides)
     if not strides or len(strides) != rank:
         return (candidates[0][0], True)
 
-    stride_list = [int(s) for s in strides]
-    for name, order in candidates:
-        if stride_list == _expected_packed_strides(dims, order):
-            return (name, True)
+    # Match TensorDescriptor::GetLayout(base_storage_layout) via find_permutation:
+    # stable sort axes by (stride, length) descending.
+    base_names = "NCHW" if rank == 4 else "NCDHW"
+    perm = sorted(
+        range(rank),
+        key=lambda i: (int(strides[i]), int(dims[i])),
+        reverse=True,
+    )
+    return ("".join(base_names[i] for i in perm), packed)
 
-    # Non-packed tensor: pick first layout with non-increasing strides in layout order.
-    for name, order in candidates:
-        ordered = [stride_list[axis] for axis in order]
-        if all(ordered[i] >= ordered[i + 1] for i in range(rank - 1)):
-            return (name, False)
 
-    return ("CUSTOM", False)
+def _heuristic_conv_layouts(
+    in_dims: Sequence[int],
+    in_strides: Sequence[int],
+    wei_dims: Sequence[int],
+    wei_strides: Sequence[int],
+    out_dims: Sequence[int],
+    out_strides: Sequence[int],
+) -> Tuple[str, str, str]:
+    """Match MIOpen's ``ProblemDescription::HeuristicUpdateLayouts()``."""
+    li, _ = infer_miopen_layout(in_dims, in_strides)
+    lw, _ = infer_miopen_layout(wei_dims, wei_strides)
+    lo, _ = infer_miopen_layout(out_dims, out_strides)
+
+    rank = len(in_dims)
+    candidates = _supported_layouts(rank)
+    if not candidates or len(wei_dims) != rank or len(out_dims) != rank:
+        return (li, lw, lo)
+
+    supported_names = {name for name, _ in candidates}
+    if li == lw == lo and li in supported_names:
+        order = dict(candidates)[li]
+        if (
+            _is_possible_layout(in_dims, in_strides, order, ignore_degenerate=False)
+            and _is_possible_layout(
+                out_dims, out_strides, order, ignore_degenerate=False
+            )
+            and _is_possible_layout(
+                wei_dims, wei_strides, order, ignore_degenerate=False
+            )
+        ):
+            return (li, lw, lo)
+
+    for ignore_degenerate in (False, True):
+        for name, order in candidates:
+            if (
+                _is_possible_layout(
+                    in_dims, in_strides, order, ignore_degenerate=ignore_degenerate
+                )
+                and _is_possible_layout(
+                    out_dims, out_strides, order, ignore_degenerate=ignore_degenerate
+                )
+                and _is_possible_layout(
+                    wei_dims, wei_strides, order, ignore_degenerate=ignore_degenerate
+                )
+            ):
+                return (name, name, name)
+
+    return (li, lw, lo)
 
 
 def canonical_graph_key(graph: Mapping[str, Any]) -> str:
@@ -350,9 +450,15 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
 
     Strips top-level ``name`` and ``metadata``, strips tensor and node ``name``
     fields, remaps tensor UIDs positionally in deterministic node-traversal
-    order, and ignores top-level ``intermediate_data_type`` on single-node
-    graphs that have no virtual intermediate tensors.
+    order (including ``TensorAttributes.ragged_offset_tensor_uid`` while
+    leaving non-UID index fields like ``axis_tensor_uid`` untouched), and
+    ignores top-level ``intermediate_data_type`` on single-node graphs that
+    have no virtual intermediate tensors.
     """
+    tensors = [t for t in (graph.get("tensors") or []) if isinstance(t, Mapping)]
+    tensors_by_uid = {t.get("uid"): t for t in tensors}
+    nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, Mapping)]
+
     uid_map: Dict[Any, int] = {}
 
     def map_uid(value: Any) -> Any:
@@ -362,21 +468,24 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
             return [map_uid(item) for item in value]
         if value not in uid_map:
             uid_map[value] = len(uid_map) + 1
+            tensor = tensors_by_uid.get(value)
+            if tensor is not None:
+                ragged_uid = tensor.get("ragged_offset_tensor_uid")
+                if ragged_uid is not None:
+                    map_uid(ragged_uid)
         return uid_map[value]
-
-    tensors = graph.get("tensors") or []
-    tensors_by_uid = {t.get("uid"): t for t in tensors if isinstance(t, Mapping)}
-    nodes = graph.get("nodes") or []
 
     norm_nodes = []
     for node in nodes:
         inputs = node.get("inputs") or {}
         outputs = node.get("outputs") or {}
         mapped_in = {
-            k: map_uid(v) if "uid" in k else v for k, v in sorted(inputs.items())
+            k: map_uid(v) if ("uid" in k and k not in _NON_TENSOR_UID_KEYS) else v
+            for k, v in sorted(inputs.items())
         }
         mapped_out = {
-            k: map_uid(v) if "uid" in k else v for k, v in sorted(outputs.items())
+            k: map_uid(v) if ("uid" in k and k not in _NON_TENSOR_UID_KEYS) else v
+            for k, v in sorted(outputs.items())
         }
         node_copy = {
             k: v for k, v in node.items() if k not in ("name", "inputs", "outputs")
@@ -397,9 +506,13 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
         tensor = tensors_by_uid.get(old_uid, {})
         tensor_copy = {k: v for k, v in tensor.items() if k not in ("name", "uid")}
         tensor_copy["uid"] = new_uid
+        if tensor_copy.get("ragged_offset_tensor_uid") is not None:
+            tensor_copy["ragged_offset_tensor_uid"] = map_uid(
+                tensor_copy["ragged_offset_tensor_uid"]
+            )
         norm_tensors.append(tensor_copy)
 
-    has_virtual = any(bool(t.get("virtual")) for t in tensors if isinstance(t, Mapping))
+    has_virtual = any(bool(t.get("virtual")) for t in tensors)
     ignored_top = {"name", "metadata", "tensors", "nodes"}
     if len(nodes) <= 1 and not has_virtual:
         ignored_top.add("intermediate_data_type")
@@ -413,17 +526,44 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _resolve_tensor_dtype(
+    tensor: Optional[Mapping[str, Any]], graph: Mapping[str, Any]
+) -> Optional[str]:
+    if tensor is None:
+        return None
+    dtype = tensor_data_type(dict(tensor), dict(graph))
+    if dtype is None:
+        return graph.get("io_data_type")
+    return dtype
+
+
 def _miopen_dtype_tag(name: Optional[str]) -> str:
     if name is None:
         return "UNKNOWN"
     return _MIOPEN_DTYPE_NAMES.get(str(name).lower(), str(name).upper())
 
 
-def _encode_dtypes(dx: Optional[str], dw: Optional[str], dy: Optional[str]) -> str:
-    tx, tw, ty = _miopen_dtype_tag(dx), _miopen_dtype_tag(dw), _miopen_dtype_tag(dy)
-    if tx == tw == ty:
-        return tx
-    return f"{tx}_{tw}_{ty}"
+def _encode_dtypes(
+    d_in: Optional[str], d_wei: Optional[str], d_out: Optional[str]
+) -> str:
+    """Match MIOpen's ``EncodeDataTypesForKey``."""
+    ti, tw, to = (
+        _miopen_dtype_tag(d_in),
+        _miopen_dtype_tag(d_wei),
+        _miopen_dtype_tag(d_out),
+    )
+    if ti == tw == to:
+        return ti
+    return f"{ti}{tw}{to}"
+
+
+def _pad_1d_tensor(dims: List[int], strides: List[int]) -> Tuple[List[int], List[int]]:
+    """Pad a 1D conv tensor ``[N, C, L]`` to 4D ``[N, C, L, 1]`` as MIOpen plugin does."""
+    if len(dims) != 3:
+        return dims, strides
+    padded_dims = [*dims, 1]
+    padded_strides = [*strides, 1] if len(strides) == 3 else strides
+    return padded_dims, padded_strides
 
 
 def miopen_conv_db_key(
@@ -442,60 +582,89 @@ def miopen_conv_db_key(
     outputs = node.get("outputs") or {}
     params = node.get("parameters") or node.get("attributes") or {}
 
+    # Match MIOpen's MakeFwd/MakeBwd/MakeWrWCtxAndProblem (convolution_api.cpp):
+    #   F: in=x,  weights=w,  out=y
+    #   B: in=dy, weights=w,  out=dx
+    #   W: in=dy, weights=dw, out=x
     if direction == "F":
-        x = tensors.get(inputs.get("x_tensor_uid"))
-        w = tensors.get(inputs.get("w_tensor_uid"))
-        y = tensors.get(outputs.get("y_tensor_uid"))
+        in_t = tensors.get(inputs.get("x_tensor_uid"))
+        wei_t = tensors.get(inputs.get("w_tensor_uid"))
+        out_t = tensors.get(outputs.get("y_tensor_uid"))
     elif direction == "B":
-        y = tensors.get(inputs.get("dy_tensor_uid"))
-        w = tensors.get(inputs.get("w_tensor_uid"))
-        x = tensors.get(outputs.get("dx_tensor_uid"))
+        in_t = tensors.get(inputs.get("dy_tensor_uid"))
+        wei_t = tensors.get(inputs.get("w_tensor_uid"))
+        out_t = tensors.get(outputs.get("dx_tensor_uid"))
     else:  # "W"
-        x = tensors.get(inputs.get("x_tensor_uid"))
-        y = tensors.get(inputs.get("dy_tensor_uid"))
-        w = tensors.get(outputs.get("dw_tensor_uid"))
+        in_t = tensors.get(inputs.get("dy_tensor_uid"))
+        wei_t = tensors.get(outputs.get("dw_tensor_uid"))
+        out_t = tensors.get(inputs.get("x_tensor_uid"))
 
-    if x is None or w is None or y is None:
+    if in_t is None or wei_t is None or out_t is None:
         return None
 
-    x_dims = [int(d) for d in x.get("dims") or ()]
-    w_dims = [int(d) for d in w.get("dims") or ()]
-    y_dims = [int(d) for d in y.get("dims") or ()]
-    if len(x_dims) < 4 or len(w_dims) < 4 or len(y_dims) < 4:
+    in_dims = [int(d) for d in in_t.get("dims") or ()]
+    wei_dims = [int(d) for d in wei_t.get("dims") or ()]
+    out_dims = [int(d) for d in out_t.get("dims") or ()]
+    if len(in_dims) < 3 or len(wei_dims) < 3 or len(out_dims) < 3:
         return None
 
-    x_strides = [int(s) for s in x.get("strides") or ()]
-    w_strides = [int(s) for s in w.get("strides") or ()]
-    y_strides = [int(s) for s in y.get("strides") or ()]
+    in_strides = [int(s) for s in in_t.get("strides") or ()]
+    wei_strides = [int(s) for s in wei_t.get("strides") or ()]
+    out_strides = [int(s) for s in out_t.get("strides") or ()]
 
-    n_batch, c_in = x_dims[0], x_dims[1]
-    k_out, c_per_group = w_dims[0], w_dims[1]
-    groups = c_in // c_per_group if c_per_group > 0 else 1
+    is_1d = len(in_dims) == 3 and len(wei_dims) == 3 and len(out_dims) == 3
+    if is_1d:
+        in_dims, in_strides = _pad_1d_tensor(in_dims, in_strides)
+        wei_dims, wei_strides = _pad_1d_tensor(wei_dims, wei_strides)
+        out_dims, out_strides = _pad_1d_tensor(out_dims, out_strides)
+    elif len(in_dims) < 4 or len(wei_dims) < 4 or len(out_dims) < 4:
+        return None
+
+    n_batch, c_in = in_dims[0], in_dims[1]
+    c_out = out_dims[1]
+    # Group count uses activation (x/dx) channels divided by weights C-per-group.
+    x_channels = in_dims[1] if direction == "F" else out_dims[1]
+    c_per_group = wei_dims[1]
+    groups = x_channels // c_per_group if c_per_group > 0 else 1
 
     pre_pad = tuple(int(v) for v in (params.get("pre_padding") or ()))
     post_pad = tuple(int(v) for v in (params.get("post_padding") or ()))
     stride = tuple(int(v) for v in (params.get("stride") or ()))
     dilation = tuple(int(v) for v in (params.get("dilation") or ()))
+    if is_1d:
+        if len(pre_pad) == 1:
+            pre_pad = (*pre_pad, 0)
+        if len(post_pad) == 1:
+            post_pad = (*post_pad, 0)
+        if len(stride) == 1:
+            stride = (*stride, 1)
+        if len(dilation) == 1:
+            dilation = (*dilation, 1)
 
-    lx, x_packed = infer_miopen_layout(x_dims, x_strides)
-    lw, w_packed = infer_miopen_layout(w_dims, w_strides)
-    ly, y_packed = infer_miopen_layout(y_dims, y_strides)
+    li, lw, lo = _heuristic_conv_layouts(
+        in_dims, in_strides, wei_dims, wei_strides, out_dims, out_strides
+    )
+    in_packed = _is_packed(in_dims, in_strides)
+    wei_packed = _is_packed(wei_dims, wei_strides)
+    out_packed = _is_packed(out_dims, out_strides)
 
-    if (lx == lw == ly == "NCHW") or (lx == lw == ly == "NCDHW"):
-        layout_part = lx
+    if (li == lw == lo == "NCHW") or (li == lw == lo == "NCDHW"):
+        layout_part = li
     else:
-        layout_part = f"{lx}-{lw}-{ly}"
+        layout_part = f"{li}-{lw}-{lo}"
 
     dtype_part = _encode_dtypes(
-        x.get("data_type"), w.get("data_type"), y.get("data_type")
+        _resolve_tensor_dtype(in_t, graph),
+        _resolve_tensor_dtype(wei_t, graph),
+        _resolve_tensor_dtype(out_t, graph),
     )
 
     parts = [
         str(c_in),
-        "-".join(str(d) for d in x_dims[2:]),
-        "x".join(str(d) for d in w_dims[2:]),
-        str(k_out),
-        "-".join(str(d) for d in y_dims[2:]),
+        "-".join(str(d) for d in in_dims[2:]),
+        "x".join(str(d) for d in wei_dims[2:]),
+        str(c_out),
+        "-".join(str(d) for d in out_dims[2:]),
         str(n_batch),
         "x".join(str(v) for v in pre_pad),
         "x".join(str(v) for v in stride),
@@ -510,16 +679,20 @@ def miopen_conv_db_key(
     optional = []
     if groups != 1:
         optional.append(f"_g{groups}")
-    if not x_packed and x_strides:
-        optional.append("_si_" + "-".join(str(s) for s in x_strides))
-    if not y_packed and y_strides:
-        optional.append("_so_" + "-".join(str(s) for s in y_strides))
-    if not w_packed and w_strides:
-        optional.append("_sw_" + "-".join(str(s) for s in w_strides))
+    if not in_packed and in_strides:
+        optional.append("_si_" + "-".join(str(s) for s in in_strides))
+    if not out_packed and out_strides:
+        optional.append("_so_" + "-".join(str(s) for s in out_strides))
+    if not wei_packed and wei_strides:
+        optional.append("_sw_" + "-".join(str(s) for s in wei_strides))
     if optional:
         key += "".join(optional)
 
-    node_types = tuple(str(n.get("type") or "") for n in (graph.get("nodes") or []))
+    node_types = tuple(
+        str(n.get("type") or "")
+        for n in (graph.get("nodes") or [])
+        if isinstance(n, Mapping)
+    )
     return ConvNodeKey(
         miopen_key=key,
         direction=direction,
@@ -532,10 +705,19 @@ def miopen_conv_db_key(
     )
 
 
+def _bn_tensor_layout_str(tensor: Optional[Mapping[str, Any]]) -> str:
+    if tensor is None:
+        return "NONE"
+    dims = [int(d) for d in tensor.get("dims") or ()]
+    strides = [int(s) for s in tensor.get("strides") or ()]
+    layout, packed = infer_miopen_layout(dims, strides)
+    return layout if packed else f"{layout}_s{'x'.join(str(s) for s in strides)}"
+
+
 def miopen_batchnorm_db_key(
     graph: Mapping[str, Any], node: Mapping[str, Any]
 ) -> Optional[str]:
-    """Return a MIOpen BatchNorm problem key for one BatchNorm node."""
+    """Return a MIOpen BatchNorm problem key matching ``MakeNetworkConfig()``."""
     node_type = str(node.get("type") or "")
     if node_type not in _BATCHNORM_NODE_TYPES:
         return None
@@ -543,18 +725,92 @@ def miopen_batchnorm_db_key(
         t.get("uid"): t for t in (graph.get("tensors") or []) if isinstance(t, Mapping)
     }
     inputs = node.get("inputs") or {}
+    outputs = node.get("outputs") or {}
     x = tensors.get(inputs.get("x_tensor_uid"))
-    scale = tensors.get(inputs.get("scale_tensor_uid"))
     if x is None:
         return None
     dims = [int(d) for d in x.get("dims") or ()]
-    strides = [int(s) for s in x.get("strides") or ()]
-    layout, packed = infer_miopen_layout(dims, strides)
-    layout_str = layout if packed else f"{layout}_s{'x'.join(str(s) for s in strides)}"
-    x_dt = _miopen_dtype_tag(x.get("data_type"))
-    scale_dt = _miopen_dtype_tag(scale.get("data_type") if scale is not None else None)
-    return (
-        f"{node_type}:{'x'.join(str(d) for d in dims)}:{layout_str}:{x_dt}:{scale_dt}"
+    scale = tensors.get(inputs.get("scale_tensor_uid"))
+    x_layout = _bn_tensor_layout_str(x)
+    x_dt = _miopen_dtype_tag(_resolve_tensor_dtype(x, graph))
+    scale_dt = _miopen_dtype_tag(_resolve_tensor_dtype(scale, graph))
+
+    if node_type == "BatchnormBackwardAttributes":
+        dy = tensors.get(inputs.get("dy_tensor_uid"))
+        dx = tensors.get(outputs.get("dx_tensor_uid"))
+        dbias = tensors.get(outputs.get("dbias_tensor_uid"))
+        smean = tensors.get(inputs.get("mean_tensor_uid"))
+        svar = tensors.get(inputs.get("inv_variance_tensor_uid"))
+        use_saved = int(
+            inputs.get("mean_tensor_uid") is not None
+            and inputs.get("inv_variance_tensor_uid") is not None
+        )
+        return ":".join(
+            [
+                node_type,
+                "x".join(str(d) for d in dims),
+                x_layout,
+                _bn_tensor_layout_str(dy),
+                _bn_tensor_layout_str(dx),
+                x_dt,
+                _miopen_dtype_tag(_resolve_tensor_dtype(dy, graph)),
+                scale_dt,
+                _miopen_dtype_tag(_resolve_tensor_dtype(dbias, graph)),
+                _miopen_dtype_tag(_resolve_tensor_dtype(smean, graph)),
+                _miopen_dtype_tag(_resolve_tensor_dtype(svar, graph)),
+                _miopen_dtype_tag(_resolve_tensor_dtype(dx, graph)),
+                f"saved={use_saved}",
+            ]
+        )
+
+    y = tensors.get(outputs.get("y_tensor_uid"))
+    bias = tensors.get(inputs.get("bias_tensor_uid"))
+    if node_type == "BatchnormAttributes":
+        smean = tensors.get(outputs.get("mean_tensor_uid")) or tensors.get(
+            inputs.get("prev_running_mean_tensor_uid")
+        )
+        svar = tensors.get(outputs.get("inv_variance_tensor_uid")) or tensors.get(
+            inputs.get("prev_running_variance_tensor_uid")
+        )
+        has_save = int(
+            outputs.get("mean_tensor_uid") is not None
+            and outputs.get("inv_variance_tensor_uid") is not None
+        )
+        has_running = int(
+            any(
+                d.get(k) is not None
+                for d, k in (
+                    (inputs, "prev_running_mean_tensor_uid"),
+                    (inputs, "prev_running_variance_tensor_uid"),
+                    (outputs, "next_running_mean_tensor_uid"),
+                    (outputs, "next_running_variance_tensor_uid"),
+                )
+            )
+        )
+        extra = f"save={has_save}:running={has_running}"
+    else:
+        smean = tensors.get(inputs.get("mean_tensor_uid"))
+        svar = tensors.get(
+            inputs.get("inv_variance_tensor_uid")
+            if node_type == "BatchnormInferenceAttributes"
+            else inputs.get("variance_tensor_uid")
+        )
+        extra = "InvVar" if node_type == "BatchnormInferenceAttributes" else "Var"
+
+    return ":".join(
+        [
+            node_type,
+            "x".join(str(d) for d in dims),
+            x_layout,
+            _bn_tensor_layout_str(y),
+            x_dt,
+            _miopen_dtype_tag(_resolve_tensor_dtype(y, graph)),
+            scale_dt,
+            _miopen_dtype_tag(_resolve_tensor_dtype(bias, graph)),
+            _miopen_dtype_tag(_resolve_tensor_dtype(smean, graph)),
+            _miopen_dtype_tag(_resolve_tensor_dtype(svar, graph)),
+            extra,
+        ]
     )
 
 
@@ -580,15 +836,19 @@ def _classify_conv_collision(
         reasons.append("different_conv_mode")
     if len(post_pads) > 1:
         reasons.append("different_post_padding")
-    if not reasons:
-        reasons.append("different_graph_attributes")
 
     if len(canonical_keys) == 1:
         kind = "canonical_duplicate"
-    elif all(r in {"standalone_vs_fused", "canonical_duplicate"} for r in reasons):
+    elif "standalone_vs_fused" in reasons and all(
+        r in {"standalone_vs_fused", "canonical_duplicate"} for r in reasons
+    ):
         kind = "standalone_vs_fused"
     else:
         kind = "semantic_collision"
+        if not any(
+            r not in {"canonical_duplicate", "standalone_vs_fused"} for r in reasons
+        ):
+            reasons.append("different_graph_attributes")
     return kind, tuple(reasons)
 
 

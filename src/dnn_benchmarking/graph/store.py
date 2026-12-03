@@ -416,7 +416,7 @@ class SyncResult:
     paths: List[Path]
     #: Objects fetched in this sync (new or changed ETag).
     downloaded: int = 0
-    #: Cached objects removed because the store no longer lists them.
+    #: Cached objects removed because the store no longer lists or tombstoned them.
     removed: int = 0
     #: Keys whose content is a tombstone record (``{"tombstone": true}``).
     tombstoned: List[str] = field(default_factory=list)

@@ -423,3 +423,403 @@ def test_cli_resolve_graphs_skips_local_tombstone_files(tmp_path: Path) -> None:
     tmpdirs, files, _ = _resolve_graphs(args, Reporter(output=io.StringIO()))
     assert tmpdirs == []
     assert files == [str(real)]
+
+
+def test_canonical_key_preserves_axis_tensor_uid_and_remaps_ragged_offset_uid() -> None:
+    def _gen_index(axis: int) -> dict:
+        return {
+            "name": f"gen_idx_{axis}",
+            "compute_data_type": "float",
+            "io_data_type": "float",
+            "tensors": [
+                {
+                    "uid": 1,
+                    "name": "in",
+                    "dims": [2, 4],
+                    "strides": [4, 1],
+                    "data_type": "float",
+                },
+                {
+                    "uid": 2,
+                    "name": "out",
+                    "dims": [2, 4],
+                    "strides": [4, 1],
+                    "data_type": "float",
+                },
+            ],
+            "nodes": [
+                {
+                    "name": "pw",
+                    "type": "PointwiseAttributes",
+                    "inputs": {"in_0_tensor_uid": 1, "axis_tensor_uid": axis},
+                    "outputs": {"out_0_tensor_uid": 2},
+                    "parameters": {"operation": "gen_index"},
+                }
+            ],
+        }
+
+    assert canonical_graph_key(_gen_index(0)) != canonical_graph_key(_gen_index(1))
+
+    def _ragged(uid_q: int, uid_off: int, uid_o: int) -> dict:
+        return {
+            "name": "ragged",
+            "compute_data_type": "float",
+            "io_data_type": "bfloat16",
+            "tensors": [
+                {
+                    "uid": uid_off,
+                    "name": "off",
+                    "dims": [3],
+                    "strides": [1],
+                    "data_type": "int32",
+                },
+                {
+                    "uid": uid_q,
+                    "name": "q",
+                    "dims": [2, 4, 8, 16],
+                    "strides": [512, 128, 16, 1],
+                    "data_type": "bfloat16",
+                    "ragged_offset_tensor_uid": uid_off,
+                },
+                {
+                    "uid": uid_o,
+                    "name": "o",
+                    "dims": [2, 4, 8, 16],
+                    "strides": [512, 128, 16, 1],
+                    "data_type": "bfloat16",
+                },
+            ],
+            "nodes": [
+                {
+                    "name": "op",
+                    "type": "PointwiseAttributes",
+                    "inputs": {"in_0_tensor_uid": uid_q},
+                    "outputs": {"out_0_tensor_uid": uid_o},
+                }
+            ],
+        }
+
+    assert canonical_graph_key(_ragged(10, 99, 20)) == canonical_graph_key(
+        _ragged(1, 2, 3)
+    )
+
+
+def test_miopen_conv_key_bwd_wrw_1d_unset_dtype_and_joint_layout() -> None:
+    # BwdData (B) with C=64 != K=128 and H_in=32 != H_out=16: MIOpen puts dy first, dx fourth.
+    bwd = {
+        "name": "bwd",
+        "compute_data_type": "float",
+        "io_data_type": "bfloat16",
+        "tensors": [
+            {
+                "uid": 1,
+                "dims": [4, 128, 16, 16],
+                "strides": [32768, 256, 16, 1],
+                "data_type": "bfloat16",
+            },
+            {
+                "uid": 2,
+                "dims": [128, 32, 3, 3],
+                "strides": [288, 9, 3, 1],
+                "data_type": "bfloat16",
+            },
+            {
+                "uid": 3,
+                "dims": [4, 64, 32, 32],
+                "strides": [65536, 1024, 32, 1],
+                "data_type": "float",
+            },
+        ],
+        "nodes": [
+            {
+                "name": "bwd",
+                "type": "ConvolutionBwdAttributes",
+                "inputs": {"dy_tensor_uid": 1, "w_tensor_uid": 2},
+                "outputs": {"dx_tensor_uid": 3},
+                "parameters": {
+                    "pre_padding": [1, 1],
+                    "post_padding": [1, 1],
+                    "stride": [2, 2],
+                    "dilation": [1, 1],
+                },
+            }
+        ],
+    }
+    bwd_key = miopen_conv_db_key(bwd, bwd["nodes"][0])
+    assert bwd_key is not None
+    assert (
+        bwd_key.miopen_key
+        == "128-16-16-3x3-64-32-32-4-1x1-2x2-1x1-0-NCHW-BF16BF16FP32-B_g2"
+    )
+
+    # WrW (W): MIOpen puts dy first, x fourth.
+    wrw = {
+        "name": "wrw",
+        "compute_data_type": "float",
+        "io_data_type": "bfloat16",
+        "tensors": [
+            {
+                "uid": 1,
+                "dims": [4, 64, 32, 32],
+                "strides": [65536, 1024, 32, 1],
+                "data_type": "unset",
+            },
+            {
+                "uid": 2,
+                "dims": [4, 128, 16, 16],
+                "strides": [32768, 256, 16, 1],
+                "data_type": "unset",
+            },
+            {
+                "uid": 3,
+                "dims": [128, 32, 3, 3],
+                "strides": [288, 9, 3, 1],
+                "data_type": "unset",
+            },
+        ],
+        "nodes": [
+            {
+                "name": "wrw",
+                "type": "ConvolutionWrwAttributes",
+                "inputs": {"x_tensor_uid": 1, "dy_tensor_uid": 2},
+                "outputs": {"dw_tensor_uid": 3},
+                "parameters": {
+                    "pre_padding": [1, 1],
+                    "post_padding": [1, 1],
+                    "stride": [2, 2],
+                    "dilation": [1, 1],
+                },
+            }
+        ],
+    }
+    wrw_key = miopen_conv_db_key(wrw, wrw["nodes"][0])
+    assert wrw_key is not None
+    assert wrw_key.miopen_key == "128-16-16-3x3-64-32-32-4-1x1-2x2-1x1-0-NCHW-BF16-W_g2"
+
+    # 1D convolution pads [N, C, L] -> [N, C, L, 1], pad->[p,0], stride/dil->[s,1].
+    conv1d = {
+        "name": "conv1d",
+        "compute_data_type": "float",
+        "io_data_type": "bfloat16",
+        "tensors": [
+            {
+                "uid": 1,
+                "dims": [2, 64, 32],
+                "strides": [2048, 32, 1],
+                "data_type": "bfloat16",
+            },
+            {
+                "uid": 2,
+                "dims": [128, 64, 3],
+                "strides": [192, 3, 1],
+                "data_type": "bfloat16",
+            },
+            {
+                "uid": 3,
+                "dims": [2, 128, 16],
+                "strides": [2048, 16, 1],
+                "data_type": "bfloat16",
+            },
+        ],
+        "nodes": [
+            {
+                "name": "conv1d",
+                "type": "ConvolutionFwdAttributes",
+                "inputs": {"x_tensor_uid": 1, "w_tensor_uid": 2},
+                "outputs": {"y_tensor_uid": 3},
+                "parameters": {
+                    "pre_padding": [1],
+                    "post_padding": [1],
+                    "stride": [2],
+                    "dilation": [1],
+                },
+            }
+        ],
+    }
+    k1d = miopen_conv_db_key(conv1d, conv1d["nodes"][0])
+    assert k1d is not None
+    assert k1d.miopen_key == "64-32-1-3x1-128-16-1-2-1x0-2x1-1x1-0-NCHW-BF16-F"
+
+    # Joint HeuristicUpdateLayouts on 1x1 NHWC weights: [C,1,1,1] vs [C,1,C,C] collide as NHWC.
+    def _nhwc_1x1(w_strides: list[int]) -> dict:
+        return {
+            "name": "nhwc_1x1",
+            "compute_data_type": "float",
+            "io_data_type": "half",
+            "tensors": [
+                {
+                    "uid": 1,
+                    "dims": [1, 64, 8, 8],
+                    "strides": [4096, 1, 512, 64],
+                    "data_type": "half",
+                },
+                {
+                    "uid": 2,
+                    "dims": [128, 64, 1, 1],
+                    "strides": w_strides,
+                    "data_type": "half",
+                },
+                {
+                    "uid": 3,
+                    "dims": [1, 128, 8, 8],
+                    "strides": [8192, 1, 1024, 128],
+                    "data_type": "half",
+                },
+            ],
+            "nodes": [
+                {
+                    "name": "c",
+                    "type": "ConvolutionFwdAttributes",
+                    "inputs": {"x_tensor_uid": 1, "w_tensor_uid": 2},
+                    "outputs": {"y_tensor_uid": 3},
+                    "parameters": {
+                        "pre_padding": [0, 0],
+                        "post_padding": [0, 0],
+                        "stride": [1, 1],
+                        "dilation": [1, 1],
+                    },
+                }
+            ],
+        }
+
+    ka = miopen_conv_db_key(
+        _nhwc_1x1([64, 1, 1, 1]), _nhwc_1x1([64, 1, 1, 1])["nodes"][0]
+    )
+    kb = miopen_conv_db_key(
+        _nhwc_1x1([64, 1, 64, 64]), _nhwc_1x1([64, 1, 64, 64])["nodes"][0]
+    )
+    assert ka is not None and kb is not None
+    assert ka.miopen_key == kb.miopen_key
+    assert "NHWC-NHWC-NHWC" in ka.miopen_key
+    assert "_s" not in ka.miopen_key
+
+
+def test_miopen_batchnorm_key_distinguishes_optional_tensors_and_output_dtypes() -> (
+    None
+):
+    bn_train_full = json.loads(
+        (_REPO / "graphs/sample_batchnorm_training.json").read_text()
+    )
+    bn_train_no_running = json.loads(json.dumps(bn_train_full))
+    for k in (
+        "prev_running_mean_tensor_uid",
+        "prev_running_variance_tensor_uid",
+        "momentum_tensor_uid",
+    ):
+        bn_train_no_running["nodes"][0]["inputs"].pop(k, None)
+    for k in ("next_running_mean_tensor_uid", "next_running_variance_tensor_uid"):
+        bn_train_no_running["nodes"][0]["outputs"].pop(k, None)
+
+    bn_train_no_save = json.loads(json.dumps(bn_train_full))
+    bn_train_no_save["nodes"][0]["outputs"].pop("mean_tensor_uid", None)
+    bn_train_no_save["nodes"][0]["outputs"].pop("inv_variance_tensor_uid", None)
+
+    bn_train_half_y = json.loads(json.dumps(bn_train_full))
+    y_uid = bn_train_half_y["nodes"][0]["outputs"]["y_tensor_uid"]
+    for t in bn_train_half_y["tensors"]:
+        if t["uid"] == y_uid:
+            t["data_type"] = "half"
+
+    bn_bwd_saved = json.loads(
+        (_REPO / "graphs/sample_batchnorm_backward.json").read_text()
+    )
+    bn_bwd_no_saved = json.loads(json.dumps(bn_bwd_saved))
+    bn_bwd_no_saved["nodes"][0]["inputs"].pop("mean_tensor_uid", None)
+    bn_bwd_no_saved["nodes"][0]["inputs"].pop("inv_variance_tensor_uid", None)
+
+    report = audit_graphs(
+        [
+            ("train_full.json", bn_train_full),
+            ("train_no_running.json", bn_train_no_running),
+            ("train_no_save.json", bn_train_no_save),
+            ("train_half_y.json", bn_train_half_y),
+            ("bwd_saved.json", bn_bwd_saved),
+            ("bwd_no_saved.json", bn_bwd_no_saved),
+        ]
+    )
+    assert not report.has_errors()
+    assert report.unique_batchnorm_keys == 6
+
+
+def test_classify_conv_collision_mixed_standalone_group_not_mislabeled_as_fused() -> (
+    None
+):
+    a = _conv_graph(name="a")
+    b = _conv_graph(name="b")
+    c = _conv_graph(name="c")
+    # Differ in a non-MIOpen-key graph attribute not in {compute_dtype, conv_mode, post_padding}.
+    c["extra_attr"] = "different"
+
+    report = audit_graphs([("a.json", a), ("b.json", b), ("c.json", c)])
+    assert len(report.miopen_conv_collisions) == 1
+    coll = report.miopen_conv_collisions[0]
+    assert coll.kind == "semantic_collision"
+    assert "canonical_duplicate" in coll.reasons
+    assert "different_graph_attributes" in coll.reasons
+
+
+def test_integrity_cli_exit_code_2_and_strict_markdown_heading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dnn_benchmarking.common.exceptions import GraphLoadError
+    from dnn_benchmarking.graph import store
+
+    cli = runpy.run_path(str(_REPO / "tools/check_graph_integrity.py"))["main"]
+
+    # Missing path -> exit 2
+    assert cli([str(tmp_path / "does_not_exist.json")]) == 2
+
+    # Invalid JSON -> exit 2
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not json", encoding="utf-8")
+    assert cli([str(bad_json)]) == 2
+
+    # Non-object JSON -> exit 2
+    arr_json = tmp_path / "arr.json"
+    arr_json.write_text("[1, 2, 3]", encoding="utf-8")
+    assert cli([str(arr_json)]) == 2
+
+    # Store GraphLoadError -> exit 2
+    monkeypatch.setattr(
+        store,
+        "sync",
+        lambda url, root: (_ for _ in ()).throw(GraphLoadError("offline")),
+    )
+    assert cli(["s3://bucket/prefix/"]) == 2
+
+    # Empty S3 prefix (no graphs and no tombstones) -> exit 2
+    monkeypatch.setattr(store, "sync", lambda url, root: store.SyncResult(paths=[]))
+    assert cli(["s3://bucket/prefix/"]) == 2
+
+    # S3 store with rejected objects -> exit 2
+    monkeypatch.setattr(
+        store,
+        "sync",
+        lambda url, root: store.SyncResult(paths=[], rejected=["bad_key.json"]),
+    )
+    assert cli(["s3://bucket/prefix/"]) == 2
+
+    # Strict fusion overlap markdown heading says (FAILED), not (informational)
+    fuse_dir = tmp_path / "fuse_md"
+    fuse_dir.mkdir()
+    (fuse_dir / "standalone.json").write_text(
+        json.dumps(_conv_graph(name="s", io_dtype="half")), encoding="utf-8"
+    )
+    (fuse_dir / "fused.json").write_text(
+        json.dumps(_fused_conv_bias_relu()), encoding="utf-8"
+    )
+    md_out = tmp_path / "strict.md"
+    assert (
+        cli(
+            [
+                str(fuse_dir),
+                "--strict-fusion-overlap",
+                "--markdown-summary",
+                str(md_out),
+            ]
+        )
+        == 1
+    )
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "(FAILED)" in md_text
+    assert "(informational)" not in md_text
