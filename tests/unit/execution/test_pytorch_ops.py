@@ -33,7 +33,7 @@ class TestPyTorchOpsErrorPaths:
             "nodes": [
                 {
                     "type": "ConvolutionFwdAttributes",
-                    "inputs": {"w_tensor_uid": 2},  # missing x_tensor_uid
+                    "inputs": {"w_tensor_uid": 2},
                     "outputs": {"y_tensor_uid": 0},
                     "parameters": {},
                 }
@@ -49,7 +49,7 @@ class TestPyTorchOpsErrorPaths:
             "nodes": [
                 {
                     "type": "ConvolutionFwdAttributes",
-                    "inputs": {"x_tensor_uid": 1},  # missing w_tensor_uid
+                    "inputs": {"x_tensor_uid": 1},
                     "outputs": {"y_tensor_uid": 0},
                     "parameters": {},
                 }
@@ -66,7 +66,7 @@ class TestPyTorchOpsErrorPaths:
                 {
                     "type": "ConvolutionFwdAttributes",
                     "inputs": {"x_tensor_uid": 1, "w_tensor_uid": 2},
-                    "outputs": {},  # missing y_tensor_uid
+                    "outputs": {},
                     "parameters": {},
                 }
             ]
@@ -83,7 +83,7 @@ class TestPyTorchOpsErrorPaths:
             "nodes": [
                 {
                     "type": "MatmulAttributes",
-                    "inputs": {"a_tensor_uid": 1},  # missing b_tensor_uid
+                    "inputs": {"a_tensor_uid": 1},
                     "outputs": {"c_tensor_uid": 3},
                 }
             ]
@@ -98,7 +98,7 @@ class TestPyTorchOpsErrorPaths:
             "nodes": [
                 {
                     "type": "PointwiseAttributes",
-                    "inputs": {"operation": "relu_fwd"},  # missing in_0_tensor_uid
+                    "inputs": {"operation": "relu_fwd"},
                     "outputs": {"out_0_tensor_uid": 2},
                 }
             ]
@@ -116,7 +116,6 @@ class TestPyTorchOpsErrorPaths:
                     "inputs": {
                         "operation": "add",
                         "in_0_tensor_uid": 1,
-                        # missing in_1_tensor_uid
                     },
                     "outputs": {"out_0_tensor_uid": 2},
                 }

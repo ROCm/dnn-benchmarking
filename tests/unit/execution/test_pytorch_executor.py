@@ -193,7 +193,7 @@ def torch_events_module(request, monkeypatch, fake_cuda):
         _install_fake_hip(monkeypatch, fake_cuda.log)
     else:
         monkeypatch.setattr(timing_module, "hipdnn", None)
-        monkeypatch.setitem(sys.modules, "hipdnn_frontend", None)  # not importable
+        monkeypatch.setitem(sys.modules, "hipdnn_frontend", None)
     yield from _load_executor_module(monkeypatch, fake_cuda, is_rocm=is_rocm)
 
 
@@ -264,7 +264,7 @@ def test_host_sync_during_priming_selects_events_mode(
 
     assert m.mode == "events"
     assert m.fallback_reason.startswith("host sync in enqueue")
-    assert fake_cuda.sync_mode == 0  # debug mode restored
+    assert fake_cuda.sync_mode == 0
     assert not any(e[0] == "arm" for e in fake_cuda.log if isinstance(e, tuple))
 
 

@@ -416,7 +416,7 @@ def test_host_sync_in_torch_enqueue_falls_back_to_events(monkeypatch) -> None:
     assert m.mode == "events"
     assert m.fallback_reason.startswith("host sync in enqueue: ")
     assert "arm" not in log
-    assert modes == ["error", 0]  # debug mode restored
+    assert modes == ["error", 0]
     assert len(m.kernel_ms) == 2
     # Priming, the failed checked call, and its unchecked rerun.
     assert m.warmup_iters == 3 == log.count("enqueue") - len(m.kernel_ms)
@@ -562,7 +562,7 @@ def test_gate_that_cannot_arm_requests_fallback(monkeypatch) -> None:
 
     with pytest.raises(StallFallbackError, match="could not arm"):
         timer.measure(_enqueue(log))
-    assert log == []  # nothing enqueued behind a gate that never armed
+    assert log == []
 
 
 def test_stall_failure_in_the_loop_propagates_from_measure(monkeypatch) -> None:
@@ -689,12 +689,12 @@ def test_cold_cache_rejects_block_timing() -> None:
 
 def test_timer_measures_the_with_block(monkeypatch) -> None:
     clock = FakeClock()
-    clock.advance_ms(100.0)  # elapsed is relative to entry, not the epoch
+    clock.advance_ms(100.0)
     monkeypatch.setattr(timing_module, "time", clock)
 
     with timing_module.Timer() as timer:
         clock.advance_ms(250.0)
-    clock.advance_ms(1000.0)  # after exit: not counted
+    clock.advance_ms(1000.0)
 
     assert timer.elapsed_ms == pytest.approx(250.0)
     assert timer.elapsed_s == pytest.approx(0.25)

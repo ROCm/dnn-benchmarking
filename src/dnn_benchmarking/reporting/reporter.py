@@ -200,8 +200,6 @@ class Reporter:
         self._pending: Optional[str] = None  # TTY line written without its newline
         self._legend_done = False
 
-    # Stream plumbing
-
     def _break(self) -> None:
         """Terminate a pending progress line so the next write starts clean."""
         if self._pending is not None:
@@ -240,8 +238,6 @@ class Reporter:
         else:
             self._print_err(f"{head} {outcome}")
 
-    # Messages
-
     def info(self, msg: str) -> None:
         """Progress-level note (suppressed by ``quiet``)."""
         if not self._quiet:
@@ -254,8 +250,6 @@ class Reporter:
     def error(self, msg: str) -> None:
         """Fatal or row-level error; always shown."""
         self._print_err(f"ERROR: {msg}")
-
-    # Progress
 
     def graph_start(self, index: int, total: int, name: str) -> None:
         """Announce a graph: ``[i/n] name``."""
@@ -302,8 +296,6 @@ class Reporter:
         if detail:
             parts.append(f"({', '.join(detail)})")
         return "  ".join(parts)
-
-    # Suite header and summaries
 
     def print_suite_header(
         self, env: Dict[str, Any], run_config: Dict[str, Any], n_graphs: int
@@ -399,8 +391,6 @@ class Reporter:
             f"Oracle: {len(speedups)} tuned row(s), geomean speedup "
             f"{geometric_mean(speedups):.2f}x{suffix}"
         )
-
-    # Per-graph table
 
     def print_graph_table(self, graph_result: GraphResult) -> None:
         """Print one row per engine; with ``verbose`` also the detail blocks."""
@@ -605,8 +595,6 @@ class Reporter:
             return ""
         more = f" (+{len(warnings) - 1})" if len(warnings) > 1 else ""
         return _one_line(warnings[0]) + more
-
-    # Verbose detail
 
     def print_graph_verbose(self, graph_result: GraphResult) -> None:
         """Print a compact detail block for every row of a graph."""

@@ -153,9 +153,6 @@ BUILD_RECORD = "dnn-bench-prefixes.json"
 ROCM_BUILD_RECORD = "dnn-bench-rocm-build.json"
 
 
-# --- Small process helpers -------------------------------------------------
-
-
 def warn(*lines: str) -> None:
     """Print a warning (possibly multi-line) to stderr."""
     print(f"WARNING: {lines[0]}", *lines[1:], sep="\n", file=sys.stderr)
@@ -235,9 +232,6 @@ def git_output(args) -> str:
     """Run git and return its stdout, stripped; raise on nonzero exit."""
     result = subprocess.run(["git", *args], capture_output=True, text=True, check=True)
     return result.stdout.strip()
-
-
-# --- ROCm nightly selection (Quartz) ----------------------------------------
 
 
 @dataclasses.dataclass(frozen=True)
@@ -823,7 +817,6 @@ def unify_rocprofiler_libs(core_lib: Path, devel_lib: Path) -> int:
     return relinked
 
 
-# --- Probes ----------------------------------------------------------------
 # These inspect the interpreter's own sys.prefix/sysconfig, so they must run in
 # the VENV interpreter, never the system one.
 #
@@ -977,9 +970,6 @@ for label, error in aiter_executor.prebuild():
     print(f"  {label}: {error}" if error else f"  {label}", flush=True)
 sys.exit(1 if failed else 0)
 """
-
-
-# --- CLI -------------------------------------------------------------------
 
 
 def _commit_sha(value: str) -> str:
@@ -1188,9 +1178,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# --- Orchestration ---------------------------------------------------------
-
-
 class Setup:
     """Holds resolved config and venv state for one setup run."""
 
@@ -1228,8 +1215,6 @@ class Setup:
         self.env["PYTHONPYCACHEPREFIX"] = str(self.workspace / "pycache")
         self.env["DNN_BENCH_WORKSPACE"] = str(self.workspace)
 
-    # -- interpreters -------------------------------------------------------
-
     @property
     def py(self) -> str:
         """The venv interpreter path (as str) for all post-venv subprocesses."""
@@ -1247,8 +1232,6 @@ class Setup:
             env=self.env,
         )
 
-    # -- python version -----------------------------------------------------
-
     @staticmethod
     def require_python_version() -> None:
         if sys.version_info < (3, 12):
@@ -1257,8 +1240,6 @@ class Setup:
                 f"setup_env.py requires Python >= 3.12, but the invoking "
                 f"interpreter is {version}. Run setup with a Python 3.12+ environment."
             )
-
-    # -- rocm-libraries checkout --------------------------------------------
 
     def _resolve_rocm_libraries_ref(
         self, *, required: bool = True
@@ -1457,8 +1438,6 @@ class Setup:
             )
             return branch
 
-    # -- AITER ----------------------------------------------------------------
-
     def ensure_aiter_checkout(self) -> None:
         """Fetch AITER at its pinned submodule commit if absent.
 
@@ -1560,8 +1539,6 @@ class Setup:
                 ]
             )
 
-    # -- venv lifecycle -----------------------------------------------------
-
     def setup_venv(self) -> None:
         """Reuse the workspace venv (and its torch), or create it.
 
@@ -1614,8 +1591,6 @@ class Setup:
                     "2>/dev/null || true\n"
                 )
 
-    # -- torch mode probe ---------------------------------------------------
-
     def get_torch_mode(self) -> str:
         result = self.probe(_GET_TORCH_MODE)
         if result.returncode != 0:
@@ -1631,8 +1606,6 @@ class Setup:
                 "Pass --clean to recreate the virtual environment, or use another "
                 "--workspace before changing PyTorch builds.",
             )
-
-    # -- GPU arch -----------------------------------------------------------
 
     @functools.cached_property
     def gpu_arch(self) -> str:
@@ -1705,8 +1678,6 @@ class Setup:
             if archs:
                 return tool, archs
         return "", []
-
-    # -- ROCm wheel prefix discovery ----------------------------------------
 
     def find_rocm_wheel_prefix(self, kind: str):
         """Return (prefix_or_None, status): 0 found, 1 none found, 2 error
@@ -1790,8 +1761,6 @@ class Setup:
             "rocm[devel] pins both at matching versions.",
         )
 
-    # -- amdsmi (powers the GPU SMI snapshot; optional) ---------------------
-
     def amdsmi_importable(self) -> bool:
         return self.probe(_AMDSMI_IMPORTABLE).returncode == 0
 
@@ -1863,8 +1832,6 @@ class Setup:
             "be disabled."
         )
 
-    # -- hipDNN prefix selection --------------------------------------------
-
     @staticmethod
     def hipdnn_config_path(prefix: str) -> Path:
         return Path(prefix) / "lib/cmake/hipdnn_frontend/hipdnn_frontendConfig.cmake"
@@ -1909,8 +1876,6 @@ class Setup:
             index_url = "" if self.reuse_artifacts else self.resolved_torch_index_url
             return self.ensure_rocm_wheel_devel_prefix(index_url)
         return self.resolve_installed_rocm_prefix()
-
-    # -- torch install ------------------------------------------------------
 
     def _require_gpu_arch(self) -> str:
         """The resolved --gpu-arch, or a fatal error naming what's missing."""
@@ -2141,8 +2106,6 @@ class Setup:
                     "Pass --clean to recreate the virtual environment, or use "
                     "another --workspace.",
                 )
-
-    # -- Source build -------------------------------------------------------
 
     def _windows_host_env(self) -> dict:
         vswhere = Path(
@@ -2605,8 +2568,6 @@ class Setup:
         )
         self.unify_wheel_rocprofiler_libs()
 
-    # -- confirmation prompt ------------------------------------------------
-
     def _confirm(self, action: str) -> None:
         """Return if the user agrees to `action`; exit otherwise.
 
@@ -2650,8 +2611,6 @@ class Setup:
         if actions:
             self._confirm(" and ".join(actions))
 
-    # -- verify -------------------------------------------------------------
-
     def verify(self) -> None:
         result = self.probe("import dnn_benchmarking; print('dnn_benchmarking OK')")
         sys.stdout.write(result.stdout)
@@ -2689,8 +2648,6 @@ class Setup:
                 result.stderr.strip(),
             )
         print(f"cuDNN Frontend {result.stdout.strip()}")
-
-    # -- top-level flow -----------------------------------------------------
 
     def unify_wheel_rocprofiler_libs(self) -> None:
         """Deduplicate the wheels' rocprofiler libraries (no-op elsewhere).

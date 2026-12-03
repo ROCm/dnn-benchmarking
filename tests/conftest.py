@@ -207,7 +207,6 @@ def _find_plugin_paths(pytestconfig) -> Optional[List[str]]:
 
     project_root = Path(__file__).parent.parent
     candidates = [
-        # Worktree/superbuild: relative to dnn-benchmarking tool
         project_root.parent.parent.parent.parent
         / "dnn-providers"
         / "miopen-provider"
@@ -216,7 +215,6 @@ def _find_plugin_paths(pytestconfig) -> Optional[List[str]]:
         / "hipdnn_plugins"
         / "engines",
         *_venv_rocm_sdk_plugin_dirs(),
-        # System install
         Path("/opt/rocm/lib/hipdnn_plugins/engines"),
     ]
     for path in candidates:

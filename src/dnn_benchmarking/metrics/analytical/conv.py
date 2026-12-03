@@ -55,12 +55,6 @@ def _conv_flops_impl(
     return 2 * n * c_per_group * weight_spatial * k * output_spatial
 
 
-# TODO: lift the string-keyed UID lookups in the per-direction handlers
-# below into a structural pass over the parsed graph once a Graph/Node
-# abstraction is available. Today every handler reaches into the raw
-# JSON and probes hipDNN-specific input/output names by string, which
-# couples us to the exact key strings emitted by hipDNN's frontend.
-#
 # Cannot use ``or`` chains for UID lookups: hipDNN tensor UIDs start at
 # 0 and ``0 or fallback`` evaluates to fallback, masking the real UID.
 

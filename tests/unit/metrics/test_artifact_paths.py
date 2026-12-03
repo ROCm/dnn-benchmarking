@@ -42,13 +42,11 @@ class TestFlattenHostnameDir:
         directly under ``out_dir`` and the hostname dir is gone."""
         host = tmp_path / "host-1"
         host.mkdir()
-        # rocprofv3-shaped filenames with the _results infix.
         (host / "results_results.db").write_bytes(b"sqlite")
         (host / "results_results.pftrace").write_bytes(b"trace")
 
         flatten_hostname_dir(tmp_path)
 
-        # Hoisted AND suffix-stripped.
         assert (tmp_path / "results.db").read_bytes() == b"sqlite"
         assert (tmp_path / "results.pftrace").read_bytes() == b"trace"
         assert not (tmp_path / "results_results.db").exists()
@@ -59,7 +57,6 @@ class TestFlattenHostnameDir:
         anything (binary missing, OSError on spawn). Calling on a
         non-existent dir must not raise."""
         flatten_hostname_dir(tmp_path / "does-not-exist")
-        # No assertion needed — must not raise.
 
     def test_strips_results_infix_from_top_level_files(self, tmp_path):
         """When rocprofv3 is given an explicit ``-o``, it writes
@@ -95,7 +92,6 @@ class TestFlattenHostnameDir:
 
         flatten_hostname_dir(tmp_path)
 
-        # File hoisted, but the non-empty hostname dir stays.
         assert (tmp_path / "results.db").read_bytes() == b"db"
         assert host.exists()
         assert (host / "extra" / "weird.txt").read_text() == "unexpected"

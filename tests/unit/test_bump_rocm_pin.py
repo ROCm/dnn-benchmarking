@@ -96,10 +96,8 @@ def test_bump_pins_advances_passing_archs_and_leaves_failing_untouched(
     assert res.bumped_archs == ("gfx950",)
     assert res.title == "chore(deps): bump ROCm pin (gfx950 -> 10.3.0a20261115)"
     saved = json.loads(pin_path.read_text(encoding="utf-8"))
-    # gfx942 had no passing nightly -> untouched
     assert saved["archs"]["gfx942"]["rocm_version"] == "10.3.0a20261114"
     assert saved["archs"]["gfx942"]["rocm_libraries_commit"] == "a" * 40
-    # gfx950 bumped to 20261115
     assert saved["archs"]["gfx950"]["rocm_version"] == "10.3.0a20261115"
     assert saved["archs"]["gfx950"]["rocm_libraries_commit"] == "f" * 40
     assert len(rl_calls) == 1
