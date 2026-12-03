@@ -6,8 +6,7 @@
 ``python -m dnn_benchmarking.cli.hipdnn_tuned_child --graph G --engine ID
 --seed S --timing-policy JSON --out-dir D [--plugin-path P] [--save-outputs]``
 
-The parent (``execution.oracle.run_hipdnn_tuned``) starts this script after
-the row's OOTB run. The tuned run needs its own process: MIOpen reads
+Each tuned row gets a fresh child process. MIOpen reads
 ``MIOPEN_USER_DB_PATH`` once per process. The parent sets the tuned state
 (``HIPDNN_CACHE_DIR`` and ``MIOPEN_USER_DB_PATH``) and the controls in
 ``execution.oracle.TUNED_CHILD_ENV``. This script checks them before hipDNN
@@ -52,8 +51,7 @@ from ..execution.oracle import (
 )
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.suite_runner import set_plugin_path
-from ..execution.timing import StallFallbackError, release_flush_buffers
-from ..execution.worker_process import serve
+from ..execution.timing import StallFallbackError
 from ..graph.loader import GraphLoader
 from ..graph.varlen import resolve_varlen_layouts
 
@@ -184,15 +182,5 @@ def _measure(args: argparse.Namespace, handle) -> dict:
     }
 
 
-def _request(job: dict) -> dict:
-    try:
-        return _run(parse_args(job["argv"]))
-    finally:
-        release_flush_buffers()
-
-
 if __name__ == "__main__":
-    if len(sys.argv) == 1:
-        serve(_request)
-    else:
-        sys.exit(main())
+    sys.exit(main())

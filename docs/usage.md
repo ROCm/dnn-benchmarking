@@ -347,7 +347,7 @@ maximum host RSS of the process grew by 0.06 GiB to 0.2 GiB.
 | Option | Default | Description |
 |---|---|---|
 | `--oracle`, `--no-oracle` | off | Also measure tuned hipDNN, PyTorch and cuDNN plans. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
-| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit per tuned or isolated PyTorch worker request. A tuned timeout sets `oracle_error`. The next request starts a replacement worker. `0` disables the limit. |
+| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit per tuned child or OOTB PyTorch worker request. A tuned timeout sets `oracle_error` for that row. `0` disables the limit. |
 
 ### Output
 
@@ -544,20 +544,19 @@ row and the `--validate pytorch` reference row) also gets a tuned run: MIOpen
 exhaustive conv search (`torch.backends.cudnn.benchmark=True`) and TunableOp
 GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 
-- The suite uses one separate tuned PyTorch worker. It never uses the OOTB
-  algorithm cache, which does not distinguish `cudnn.benchmark` settings.
-- The worker keeps its convolution algorithm cache and TunableOp results
-  across its rows. The TunableOp file is temporary and removed at suite exit.
-  MIOpen uses `<work>/tuned/pytorch`, separate from tuned hipDNN.
-- Each tuned request runs after the OOTB buffers are released. It uses the same
-  timing policy. A search on a cache miss runs in the untimed first launch.
+- Each tuned row runs in a fresh child process. PyTorch does not share its
+  convolution algorithm cache or TunableOp results between tuned rows.
+- Each child uses a temporary TunableOp file. MIOpen can reuse its own
+  records under `<work>/tuned/pytorch`, separate from tuned hipDNN.
+- The child uses the same timing policy as the OOTB row. On a cache miss,
+  the search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
   build, so `build_ms` is `null`.
 - `tuning_available` is `true` only when the graph has a convolution or
   matmul node. The child searches no other op, so for example SDPA and
   pointwise graphs report `no-search`.
-- `--oracle-timeout` bounds each request. A timeout gives `oracle_error`
-  and no tuned result. The next request starts a new worker.
+- `--oracle-timeout` bounds each child. A timeout sets `oracle_error` and
+  leaves the OOTB result intact.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
 The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. Both
@@ -788,8 +787,9 @@ The work directory holds the caches and the kernel-selection state:
   subdirectory under the runtime directory.
 - hipDNN can reuse its own Find records, including with `--fast`. Installed
   Find records and caller Find settings still apply. Compile caches are shared.
-- `--fresh-state` gives each runtime and mode a separate temporary selection
-  state. It starts empty, allows reuse within the suite, and is removed at exit.
+- `--fresh-state` starts the suite process and OOTB PyTorch worker with
+  separate empty selection states. Each tuned child gets its own empty
+  state. The tool removes each temporary state when its process exits.
 - A profiling child (see [Profiling](#profiling)) uses the timed row's
   selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
@@ -917,16 +917,16 @@ operation graph build and the workspace allocation are not timed.
    Without this build, those costs would go into the OOTB build time only.
    The untimed plan is never executed, so no provider tuning runs.
 2. The suite times and validates the OOTB plan on its hipDNN selection state.
-3. The tuned hipDNN worker primes, builds, and times the tuned plan with
-   the same timing settings. Its process and selection state are separate
-   from OOTB. Isolation does not depend on the order of the passes.
-   Compatible searches and caches can carry over between rows in that worker.
+3. A fresh hipDNN child primes, builds, and times each tuned plan with the
+   same timing settings. A fresh process avoids a known MIOpen deadlock on
+   consecutive tuning searches. The child never uses OOTB selection state.
+   Without `--fresh-state`, the child can reuse kept tuned records.
    The tool validates tuned outputs against the same reference as the OOTB
    plan. For a Philox graph it uses the tuned plan's own `rng_dump` (see
    [SDPA dropout](#sdpa-dropout)). With `--cache-mode cold`, the suite releases
-   its flush buffer before each tuned request.
-4. `--oracle-timeout` (default 1800 s) bounds each worker request. A timeout
-   sets `oracle_error` for that row. The next request starts a replacement.
+   its flush buffer before starting the child.
+4. `--oracle-timeout` (default 1800 s) bounds each tuned child. A timeout
+   sets `oracle_error` for that row and does not stop the suite.
    After Ctrl-C, the partial file keeps finished graphs and their tuned results.
 5. When a tuned run fails the stall gate, in the hipDNN or the PyTorch
    child, the tool measures every row of that graph again without the stall

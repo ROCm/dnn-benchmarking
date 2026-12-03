@@ -658,9 +658,9 @@ and for each set of MIOpen Find settings. See
 [Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
 When hipDNN and PyTorch are co-scheduled, the suite runs PyTorch in a separate
 worker. hipDNN can reuse its own records, but never uses the PyTorch Find database.
-hipDNN and PyTorch each have a separate tuned worker for `--oracle`.
-Its in-memory tuning results can carry over between rows. First-call time
-includes search only on a cache miss.
+Each `--oracle` tuned row runs in a fresh child process. Only kept tuned
+records can carry over between tuned rows. First-call time includes search
+only when the runtime needs it.
 
 When a mode reuses state, the Find results and rankings of earlier commands
 can skip setup work. In such a warm run:
@@ -670,8 +670,9 @@ can skip setup work. In such a warm run:
 - `kernel_med` measures the kernel that the stored result selects. It
   compares with a cold run when both select the same kernel.
 
-Use `--fresh-state` for a cold start. The suite starts each runtime's OOTB
-and tuned states empty, but later rows in that suite can reuse compatible results.
+Use `--fresh-state` for a cold start. Each OOTB runtime starts on empty
+state and can reuse its own records within the suite. Each tuned child gets
+a separate empty state.
 
 ## Dropout validation
 

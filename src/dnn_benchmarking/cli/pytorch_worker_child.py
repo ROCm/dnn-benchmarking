@@ -4,8 +4,7 @@
 """Execute PyTorch requests in a process with a fixed selection state."""
 
 import io
-import os
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -27,22 +26,8 @@ from ..reporting.reporter import Reporter
 from .runtimes import _check_reference_provider, _check_torch_gpu
 
 
-_TUNED = os.environ.get("DNN_BENCH_TUNED_WORKER") == "1"
-
-
-def _enable_tuning() -> None:
-    from ..common.pytorch_tuning import apply_pytorch_environment
-
-    apply_pytorch_environment(tuned=True)
-    import torch
-
-    torch.backends.cudnn.benchmark = True
-
-
 def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
     op = job["op"]
-    if _TUNED and op != "engine":
-        raise ValueError("tuned PyTorch worker accepts engine jobs only")
     is_amdsmi_available()
     if op == "check":
         if job["gpu"]:
@@ -54,8 +39,6 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
         return {"cuda": is_cuda_torch()}
 
     policy = TimingPolicy(**job["timing_policy"])
-    if job["rotate_count"] is not None:
-        policy = replace(policy, rotate_buffers=job["rotate_count"])
     config = SuiteConfig(
         cache_mode=policy.cache_mode,
         rotate_buffers=policy.rotate_buffers,
@@ -83,8 +66,6 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
     else:
         with np.load(job["inputs_path"], allow_pickle=False) as arrays:
             inputs = {int(uid): arrays[uid] for uid in arrays}
-    if _TUNED:
-        _enable_tuning()
     ctx = runner._graph_context(
         graph_path,
         graph,

@@ -11,7 +11,6 @@ from typing import Any, Callable, Dict, List, Optional
 from ..common import torch_support
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import ReferenceProviderName, RuntimeName, SuiteConfig
-from ..execution.oracle import hipdnn_tuned_worker
 from ..execution.pytorch_worker import PyTorchWorker, isolate_pytorch
 from ..execution.worker_process import WorkerError
 from ..execution.suite_runner import (
@@ -67,7 +66,7 @@ def start_runtime(
         hipdnn, load_error = _load_hipdnn_bindings()
     gpu = RuntimeName.PYTORCH in config.runtimes
     reference = config.validation.provider is ReferenceProviderName.PYTORCH
-    worker = tuned_pytorch = tuned_hipdnn = None
+    worker = None
     cuda_worker = False
     if isolate_pytorch(config.runtimes, gpu or reference):
         worker = PyTorchWorker(config)
@@ -78,13 +77,6 @@ def start_runtime(
             raise RuntimeStartupError(str(e)) from e
     else:
         _check_reference_provider(config)
-    if config.oracle:
-        if gpu or reference:
-            tuned_pytorch = PyTorchWorker(config, tuned=True)
-            resources.callback(tuned_pytorch.close)
-        if RuntimeName.HIPDNN in config.runtimes:
-            tuned_hipdnn = hipdnn_tuned_worker(config)
-            resources.callback(tuned_hipdnn.close)
     planners: List[GraphPlanner] = []
     for runtime in config.runtimes:
         if runtime is RuntimeName.HIPDNN:
@@ -106,8 +98,6 @@ def start_runtime(
         reporter,
         planners,
         pytorch_worker=worker,
-        tuned_pytorch=tuned_pytorch,
-        tuned_hipdnn=tuned_hipdnn,
         cuda_worker=cuda_worker,
     )
 

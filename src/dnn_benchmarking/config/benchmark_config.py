@@ -465,7 +465,7 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit per tuned or isolated PyTorch request. Zero disables it.
+    #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
     #: ``--plugin-path`` that names its plugin library.
@@ -488,6 +488,8 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
+    #: Exact SDPA backward inputs from the parent suite, when supplied.
+    tuned_child_inputs: Optional[Path] = field(default=None, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
     #: Every selected runtime, in run order (see :func:`parse_runtimes`).

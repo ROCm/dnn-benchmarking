@@ -17,7 +17,7 @@ import pytest
 from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import _configure_work_dir
 from dnn_benchmarking.cli.parser import create_parser
-from dnn_benchmarking.execution import suite_runner, worker_process
+from dnn_benchmarking.execution import oracle, suite_runner, worker_process
 from dnn_benchmarking.execution.oracle import run_hipdnn_tuned
 from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.reporting.reporter import Reporter
@@ -25,9 +25,9 @@ from dnn_benchmarking.reporting.statistics import TimingInfo
 from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
 
 
-# Replace only GPU work. Keep both child dispatchers, transport and routing real.
+# Replace GPU work only; launch the real worker and tuned child entry points.
 _CHILD = r"""
-import json, os, sys, time, types
+import json, os, runpy, sys, time, types
 from pathlib import Path
 from dataclasses import asdict
 import numpy as np
@@ -40,8 +40,9 @@ from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
 from dnn_benchmarking.validation import ReferenceOutput
 
 state = Path(os.environ['MIOPEN_USER_DB_PATH'])
-mode = 'hipdnn' if sys.argv[1].endswith('hipdnn_tuned_child') else 'pytorch'
-tuned = os.environ.get('PYTORCH_TUNABLEOP_TUNING') == '1' or mode == 'hipdnn'
+module = sys.argv[1]
+mode = 'hipdnn' if module.endswith('hipdnn_tuned_child') else 'pytorch'
+tuned = not module.endswith('pytorch_worker_child')
 sys.modules['torch'] = types.SimpleNamespace(backends=types.SimpleNamespace(cudnn=types.SimpleNamespace(benchmark=False)))
 sys.modules['dnn_benchmarking.execution.pytorch_ops'] = types.SimpleNamespace(get_unsupported_operations=lambda graph: [])
 pt.is_amdsmi_available = pt._check_torch_gpu = pt._check_reference_provider = lambda *a: None
@@ -58,7 +59,8 @@ def record(graph, policy, role):
     before = record_file.read_text() if record_file.exists() else None
     perf_file = state / 'gpu.udb'
     prior_perf = perf_file.read_text() if perf_file.exists() else None
-    assert prior_perf == before == solver_cache.get('same-problem')
+    assert prior_perf == before
+    assert solver_cache.get('same-problem') == (None if tuned else before)
     with open(os.environ['TEST_WORKERS_LOG'], 'a') as f:
         f.write(json.dumps([os.getpid(), mode, tuned, role, graph, str(state), before, asdict(policy)]) + '\n')
     record_file.write_text(f'{mode}/{tuned}')
@@ -66,6 +68,8 @@ def record(graph, policy, role):
     solver_cache['same-problem'] = f'{mode}/{tuned}'
     if graph == 'stall' and mode == 'hipdnn' and policy.stall_gate:
         raise StallFallbackError('GPU watchdog')
+    if graph == 'timeout' and tuned:
+        time.sleep(60)
     return sample(policy)
 
 def pt_row(ctx, role):
@@ -92,13 +96,23 @@ runner._prepare_references = reference
 hip.initialize_pip_rocm_runtime = lambda: None
 hip._measure = hip_row
 sys.modules['hipdnn_frontend'] = types.SimpleNamespace(Handle=object, destroy_handle=lambda handle: None)
-serve(hip._request if mode == 'hipdnn' else pt._request)
+if mode == 'hipdnn':
+    sys.exit(hip.main(sys.argv[2:]))
+elif tuned:
+    from dnn_benchmarking.cli import runtimes
+    runtimes._check_torch_gpu = lambda *a: None
+    sys.argv = sys.argv[1:]
+    runpy.run_module(module, run_name='__main__')
+else:
+    serve(pt._request)
 """
 
 
 @pytest.mark.parametrize("validation", [False, True], ids=["timing", "validation"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["kept", "fresh"])
-def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, fresh):
+def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
+    tmp_path, monkeypatch, validation, fresh
+):
     work = tmp_path / "work"
     log = tmp_path / "requests.jsonl"
     monkeypatch.setenv("TEST_WORKERS_LOG", str(log))
@@ -108,12 +122,21 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
     launches = []
     launch = subprocess.Popen
 
-    def launch_worker(argv, **kwargs):
-        proc = launch([sys.executable, "-c", _CHILD, argv[2]], **kwargs)
-        launches.append(proc)
+    def launch_child(argv, **kwargs):
+        proc = launch([sys.executable, "-c", _CHILD, *argv[2:]], **kwargs)
+        launches.append((argv[2], proc))
         return proc
 
-    monkeypatch.setattr(worker_process.subprocess, "Popen", launch_worker)
+    monkeypatch.setattr(worker_process.subprocess, "Popen", launch_child)
+    run_capped = oracle.run_capped
+
+    def cap_hanging_row(argv, timeout_s, **kwargs):
+        if Path(argv[argv.index("--graph") + 1]).stem == "timeout":
+            assert timeout_s == 1800
+            timeout_s = 2
+        return run_capped(argv, timeout_s, **kwargs)
+
+    monkeypatch.setattr(oracle, "run_capped", cap_hanging_row)
     ootb_solver_cache = {}
 
     def fake_hipdnn_row(ctx, *args):
@@ -166,15 +189,6 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
         ),
     )
     monkeypatch.setattr(suite_runner, "_time_hipdnn_row", fake_hipdnn_row)
-    tuned_workers = []
-    create_tuned_worker = runtimes.hipdnn_tuned_worker
-
-    def capture_tuned_worker(config):
-        worker = create_tuned_worker(config)
-        tuned_workers.append(worker)
-        return worker
-
-    monkeypatch.setattr(runtimes, "hipdnn_tuned_worker", capture_tuned_worker)
     flags = ["--validate", "pytorch"] if validation else ["--runtime", "hipdnn,pytorch"]
     args = create_parser().parse_args(
         [
@@ -213,12 +227,11 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
             resources.callback(directory.cleanup)
         parent_db = Path(os.environ["MIOPEN_USER_DB_PATH"])
         run = runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
-        # Run the same problem in the tuned worker before any OOTB hipDNN
+        # Run the same problem in a tuned child before any OOTB hipDNN
         # pass. A path mix-up would seed both DBs in the suite process's state.
         graph_path = tmp_path / "first.json"
         graph_path.write_text(json.dumps(graph))
         seed_row = ProviderEngineResult("hipdnn", 1, "success")
-        (tuned_worker,) = tuned_workers
         run_hipdnn_tuned(
             row=seed_row,
             graph_path=graph_path,
@@ -227,23 +240,29 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
             plugin_path=None,
             config=config,
             validate=None,
-            worker=tuned_worker,
         )
         assert seed_row.oracle is not None and seed_row.oracle_error is None
         pid, runtime, tuned, _, _, state, prior, _ = json.loads(log.read_text())
         assert (runtime, tuned, prior) == ("hipdnn", True, None)
         assert pid != os.getpid()
         for filename in ("gpu.ufdb.txt", "gpu.udb"):
-            assert (Path(state) / filename).read_text() == "hipdnn/True"
+            if not fresh:
+                assert (Path(state) / filename).read_text() == "hipdnn/True"
+            else:
+                assert not Path(state).exists()
             assert not (parent_db / filename).exists()
-        for name in ("first", "stall", "last"):
+        for name in ("first", "stall", "timeout", "last"):
             path = tmp_path / f"{name}.json"
             path.write_text(json.dumps(graph))
             result = run(path, graph, loader.extract_tensor_info(graph))
             assert result.error is None
             assert len(result.results) == 2
             for row in result.results:
-                assert row.status == "success" and row.oracle_error is None, row
+                assert row.status == "success", row
+                if name == "timeout":
+                    assert row.oracle is None and "timed out" in row.oracle_error
+                    continue
+                assert row.oracle_error is None, row
                 assert row.oracle.gpu_kernel_stats.median_ms == 0.5
                 assert row.oracle.timing.first_call_ms == 7.5
                 assert row.oracle.timing.samples == 3
@@ -253,8 +272,19 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
                 )
                 if validation and row.runtime == "hipdnn":
                     assert row.verdict == "passed" and row.oracle.correctness.passed
-        assert len(launches) == 3
-        assert all(proc.poll() is None for proc in launches)
+        ootb = [
+            proc for module, proc in launches if module.endswith("pytorch_worker_child")
+        ]
+        children = [
+            proc
+            for module, proc in launches
+            if not module.endswith("pytorch_worker_child")
+        ]
+        assert len(ootb) == 1 and ootb[0].poll() is None
+        # The tuned validation reference runs before the hipDNN stall. The
+        # whole-graph rerun then measures it again in a fresh child.
+        assert len(children) == (11 if validation else 10)
+        assert all(proc.poll() is not None for proc in children)
         rows = [json.loads(line) for line in log.read_text().splitlines()]
         ootb_hipdnn = [row for row in rows if row[1:3] == ["hipdnn", False]]
         assert ootb_hipdnn[0][6] is None
@@ -263,17 +293,27 @@ def test_mixed_suite_reuses_three_processes(tmp_path, monkeypatch, validation, f
         by_mode = {(mode, tuned) for _, mode, tuned, *_ in rows}
         assert by_mode == {("hipdnn", True), ("pytorch", True), ("pytorch", False)}
         dbs = {Path(row[5]) for row in rows}
-        assert len(dbs) == 3 and parent_db not in dbs
         for mode, tuned in by_mode:
             group = [r for r in rows if r[1:3] == [mode, tuned]]
-            assert len({r[0] for r in group}) == 1
+            if tuned:
+                assert len({r[0] for r in group}) == len(group)
+            else:
+                assert len({r[0] for r in group}) == 1
             assert group[0][6] is None
-            assert all(r[6] == f"{mode}/{tuned}" for r in group[1:])
-            db = Path(group[0][5])
+            if fresh and tuned:
+                assert len({r[5] for r in group}) == len(group)
+                assert all(r[6] is None for r in group)
+            else:
+                assert len({r[5] for r in group}) == 1
+                assert all(r[6] == f"{mode}/{tuned}" for r in group[1:])
             if not fresh:
-                assert db.parents[1] == work / ("tuned" if tuned else "ootb") / mode
+                assert (
+                    Path(group[0][5]).parents[1]
+                    == work / ("tuned" if tuned else "ootb") / mode
+                )
+        assert parent_db not in dbs
         assert (parent_db / "gpu.ufdb.txt").read_text() == "hipdnn/False"
-    assert all(proc.poll() == 0 for proc in launches)
+    assert ootb[0].poll() == 0
     assert all(db.exists() != fresh for db in {*dbs, parent_db})
 
 

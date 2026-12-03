@@ -11,7 +11,6 @@ from typing import Any
 
 import numpy as np
 
-from ..common.pytorch_tuning import tuned_subprocess_env
 from ..common.work_dir import SelectionState, kept_state, work_dir
 from ..config.benchmark_config import RuntimeName, SuiteConfig
 from ..reporting.statistics import BenchmarkStats, TimingInfo
@@ -28,11 +27,11 @@ def isolate_pytorch(runtimes: tuple[RuntimeName, ...], uses_pytorch: bool) -> bo
     return RuntimeName.HIPDNN in runtimes and uses_pytorch
 
 
-def pytorch_state(config: SuiteConfig, root: Path, *, tuned: bool) -> SelectionState:
+def _ootb_state(config: SuiteConfig, root: Path) -> SelectionState:
     if config.fresh_state:
         return SelectionState.under(root / "selection").create()
     return kept_state(
-        work_dir(config.benchmark_work_dir), "pytorch", tuned=tuned
+        work_dir(config.benchmark_work_dir), "pytorch", tuned=False
     ).create()
 
 
@@ -50,23 +49,16 @@ def row_from_worker(data: dict[str, Any]) -> ProviderEngineResult:
 
 
 class PyTorchWorker:
-    def __init__(self, config: SuiteConfig, *, tuned: bool = False):
+    def __init__(self, config: SuiteConfig):
         def env(root: Path) -> dict[str, str]:
-            state = pytorch_state(config, root, tuned=tuned)
-            if tuned:
-                return {
-                    **tuned_subprocess_env(str(root), state),
-                    "DNN_BENCH_TUNED_WORKER": "1",
-                }
-            return {**os.environ, **state.env(), "DNN_BENCH_TUNED_WORKER": "0"}
+            return {**os.environ, **_ootb_state(config, root).env()}
 
         self.process = WorkerProcess(
             "dnn_benchmarking.cli.pytorch_worker_child",
-            "tuned PyTorch worker" if tuned else "PyTorch worker",
+            "OOTB PyTorch worker",
             env,
         )
         self.timeout = config.oracle_timeout_s
-        self.tuned = tuned
 
     def check(self, *, gpu: bool, reference: bool) -> bool:
         response = self.process.request(
@@ -83,7 +75,6 @@ class PyTorchWorker:
         expected_fingerprint: str | None = None,
         inputs_path: Path | None = None,
         dump: Any = None,
-        rotate_count: int | None = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
         with tempfile.TemporaryDirectory(dir=self.process.root) as directory:
@@ -98,12 +89,11 @@ class PyTorchWorker:
                     "timing_policy": asdict(config.timing_policy),
                     "seed": config.seed,
                     "input_recipe": config.input_recipe,
-                    "basic": config.metrics.basic and not self.tuned,
+                    "basic": config.metrics.basic,
                     "validation": asdict(config.validation),
                     "sdpa_backend": config.pytorch_sdpa_backend.value,
                     "fa_library": config.pytorch_rocm_fa_library,
                     "dispatch": config.pytorch_dispatch,
-                    "rotate_count": rotate_count,
                     "expected_fingerprint": expected_fingerprint,
                     "inputs_path": (
                         str(inputs_path) if inputs_path is not None else None

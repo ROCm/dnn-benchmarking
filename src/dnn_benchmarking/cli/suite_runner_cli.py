@@ -124,6 +124,8 @@ def run_suite_cli(
     except ValueError as e:
         reporter.error(str(e))
         return 2
+    if tuned_child:
+        config.tuned_child_inputs = getattr(args, "internal_inputs", None)
     if (
         config.oracle
         and RuntimeName.HIPDNN in config.runtimes
@@ -435,9 +437,9 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
 
 
 def _warn_oracle(reporter: Reporter) -> None:
-    """Describe the separate tuned worker and its benchmarking knob."""
+    """Describe the fresh tuned child and its benchmarking knob."""
     reporter.info(
-        "--oracle: a separate hipDNN worker measures tuned plans with global.benchmarking=1"
+        "--oracle: each tuned hipDNN pass runs in a fresh process with global.benchmarking=1"
     )
 
 

@@ -141,8 +141,8 @@ The budget applies *per subprocess*, not per suite — a four-source
 `--pmc basic --trace --perf --roofline` invocation can
 spend up to 4 × the budget under the worst case.
 
-`--profiling-timeout` does not bound requests to tuned or isolated PyTorch workers.
-Use `--oracle-timeout SECONDS` for these runs (default `1800` per request).
+`--profiling-timeout` does not bound tuned children or OOTB PyTorch worker
+requests. Use `--oracle-timeout SECONDS` for these runs (default `1800`).
 
 ### Profiling VRAM headroom
 

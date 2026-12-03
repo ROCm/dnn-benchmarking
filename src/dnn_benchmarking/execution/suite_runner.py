@@ -84,7 +84,7 @@ from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
 from .pytorch_dispatch import DISPATCH_NOT_RECORDED
 from .pytorch_worker import PyTorchWorker
-from .worker_process import WorkerError, WorkerProcess
+from .worker_process import WorkerError
 from .rocke_sdpa import (
     Catalog,
     RockeKernel,
@@ -122,8 +122,6 @@ class _GraphContext:
     resources: ExitStack = field(default_factory=ExitStack)
     pytorch_worker: Optional[PyTorchWorker] = None
     inputs_path: Optional[Path] = None
-    tuned_pytorch: Optional[PyTorchWorker] = None
-    tuned_hipdnn: Optional[WorkerProcess] = None
 
 
 #: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
@@ -696,12 +694,8 @@ def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
     extra: Dict[str, Any] = {}
     if row.ootb.timing.rotated_buffers > 1:
         extra["rotate_count"] = row.ootb.timing.rotated_buffers
-    if ctx.tuned_pytorch is not None:
-        extra.update(
-            worker=ctx.tuned_pytorch,
-            inputs_path=ctx.inputs_path,
-            input_fingerprint=ctx.input_fingerprint,
-        )
+    if ctx.inputs_path is not None:
+        extra["inputs_path"] = ctx.inputs_path
     run_pytorch_tuned(
         row=row,
         graph_path=ctx.graph_path,
@@ -891,8 +885,8 @@ def _add_hipdnn_oracle(
         oracle_kwargs: Dict[str, Any] = {}
         if row.ootb.timing is not None and row.ootb.timing.rotated_buffers > 1:
             oracle_kwargs["rotate_count"] = row.ootb.timing.rotated_buffers
-        if ctx.tuned_hipdnn is not None:
-            oracle_kwargs.update(worker=ctx.tuned_hipdnn, inputs_path=ctx.inputs_path)
+        if ctx.inputs_path is not None:
+            oracle_kwargs["inputs_path"] = ctx.inputs_path
         run_hipdnn_tuned(
             row=row,
             graph_path=ctx.graph_path,
@@ -1445,6 +1439,13 @@ GraphPlanner = Callable[
 ]
 
 
+def _read_inputs(path: Path) -> Dict[int, Any]:
+    import numpy as np
+
+    with np.load(path, allow_pickle=False) as arrays:
+        return {int(uid): arrays[uid] for uid in arrays}
+
+
 def run_graph(
     graph_path: Path,
     graph_json: Dict[str, Any],
@@ -1454,8 +1455,6 @@ def run_graph(
     planners: Sequence[GraphPlanner],
     *,
     pytorch_worker: Optional[PyTorchWorker] = None,
-    tuned_pytorch: Optional[PyTorchWorker] = None,
-    tuned_hipdnn: Optional[WorkerProcess] = None,
     cuda_worker: bool = False,
 ) -> GraphResult:
     """Run one graph through every planner's runtime, in order.
@@ -1479,8 +1478,6 @@ def run_graph(
                 planners,
                 resources,
                 pytorch_worker,
-                tuned_pytorch,
-                tuned_hipdnn,
                 cuda_worker,
             )
 
@@ -1500,8 +1497,6 @@ def _run_graph(
     planners: Sequence[GraphPlanner],
     resources: ExitStack,
     pytorch_worker: Optional[PyTorchWorker],
-    tuned_pytorch: Optional[PyTorchWorker],
-    tuned_hipdnn: Optional[WorkerProcess],
     cuda_worker: bool,
 ) -> GraphResult:
     """One attempt of :func:`run_graph` with ``config``'s policy."""
@@ -1529,8 +1524,8 @@ def _run_graph(
     ctx: Optional[_GraphContext] = None
     if any(p.needs_inputs for p in plans):
         try:
-            inputs = None
-            inputs_path = None
+            inputs_path = config.tuned_child_inputs
+            inputs = _read_inputs(inputs_path) if inputs_path is not None else None
             if pytorch_worker is not None and any(
                 node.get("type") == "SdpaBackwardAttributes"
                 for node in graph_json.get("nodes") or []
@@ -1564,8 +1559,6 @@ def _run_graph(
         ctx.graph_json_str = json.dumps(graph_json)
         ctx.resources = resources
         ctx.pytorch_worker = pytorch_worker
-        ctx.tuned_pytorch = tuned_pytorch
-        ctx.tuned_hipdnn = tuned_hipdnn
         ctx.inputs_path = inputs_path
         graph.input_fingerprint = ctx.input_fingerprint
         if config.validation.enabled:
