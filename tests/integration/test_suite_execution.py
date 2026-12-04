@@ -53,7 +53,7 @@ def _run_conv(hipdnn, **config):
 
 def test_rows_carry_timing_metrics_and_v3_schema(hipdnn) -> None:
     """Default metrics on: timing, derived metrics, and a strict-JSON v3 row."""
-    result, successes = _run_conv(hipdnn)
+    result, successes = _run_conv(hipdnn, warmup_ms=0.0)
     assert result.status == "ok"
     assert re.fullmatch(r"[0-9a-f]{64}", result.graph_id)
 
