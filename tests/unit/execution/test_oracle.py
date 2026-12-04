@@ -287,8 +287,8 @@ def test_tuned_child_runs_benchmarking_on_the_shared_tuned_state(
 
     assert fake.child_env == {
         "HIPDNN_FORCE_BENCHMARKING": "1",
-        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn-cache"),
-        "MIOPEN_USER_DB_PATH": str(tuned / "miopen-user-db"),
+        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn" / "hipdnn-cache"),
+        "MIOPEN_USER_DB_PATH": str(tuned / "hipdnn" / "miopen-user-db"),
     }
     assert os.environ["HIPDNN_CACHE_DIR"] == str(tmp_path / "ootb-cache")
     assert os.environ["MIOPEN_USER_DB_PATH"] == str(tmp_path / "ootb-db")
@@ -298,7 +298,7 @@ def test_the_tuned_state_follows_the_work_dir(fake, tmp_path):
     _run(tmp_path, config=_config(benchmark_work_dir=str(tmp_path / "w")))
 
     assert fake.child_env["HIPDNN_CACHE_DIR"] == str(
-        tmp_path / "w" / "tuned" / "hipdnn-cache"
+        tmp_path / "w" / "tuned" / "hipdnn" / "hipdnn-cache"
     )
 
 
@@ -653,9 +653,9 @@ def test_pytorch_child_tunes_on_the_shared_state_and_a_deleted_state_dir(
     output = Path(child.argv[child.argv.index("--output") + 1])
     work = Path(child.argv[child.argv.index("--benchmark-work-dir") + 1])
     assert work / "tuned" == tuned
-    assert child.env["MIOPEN_USER_DB_PATH"] == str(tuned / "miopen-user-db")
-    assert child.env["HIPDNN_CACHE_DIR"] == str(tuned / "hipdnn-cache")
-    assert (tuned / "miopen-user-db").is_dir()
+    assert child.env["MIOPEN_USER_DB_PATH"] == str(tuned / "pytorch" / "miopen-user-db")
+    assert child.env["HIPDNN_CACHE_DIR"] == str(tuned / "pytorch" / "hipdnn-cache")
+    assert (tuned / "pytorch" / "miopen-user-db").is_dir()
     assert child.env["PYTORCH_TUNABLEOP_ENABLED"] == "1"
     assert not output.parent.exists()
 

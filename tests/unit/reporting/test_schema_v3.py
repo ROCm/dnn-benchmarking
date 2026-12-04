@@ -23,7 +23,8 @@ from dnn_benchmarking.reporting.suite_results import (
 TOP_KEYS = {"schema_version", "tool", "run", "environment", "summary", "graphs"}
 RUN_KEYS = {"started_at", "finished_at", "complete", "argv", "config"}
 CONFIG_KEYS = {
-    "runtime", "runtimes", "engine_filter", "plugin_paths", "warmup_iters", "iters",
+    "runtime", "runtimes", "engine_filter", "plugin_paths", "warmup_iters",
+    "warmup_ms", "iters",
     "min_time_ms", "cache_mode", "rotate_buffers", "timing_block", "seed",
     "input_recipe", "input_recipe_version", "knobs", "sweep_knobs", "validate",
     "rtol", "atol", "reference_precision", "oracle", "autotune",
@@ -72,7 +73,8 @@ DISPATCH_KEYS = {"sdpa_backend", "fa_library", "kernels"}
 STATS_KEYS = {"p25_ms", "median_ms", "p75_ms"}
 TIMING_KEYS = {
     "mode", "timer", "warmup_iters", "samples", "first_call_ms", "capped",
-    "fallback_reason", "launch_mode", "requested_warmup_iters", "flush_method",
+    "fallback_reason", "launch_mode", "requested_warmup_iters",
+    "requested_warmup_ms", "warmup_time_ms", "flush_method",
     "flush_bytes", "rotated_buffers", "timed_work_notes",
 }  # fmt: skip
 CORRECTNESS_KEYS = {
@@ -285,6 +287,8 @@ def test_full_row_values() -> None:
             "fallback_reason": None,
             "launch_mode": "raw",
             "requested_warmup_iters": None,
+            "requested_warmup_ms": None,
+            "warmup_time_ms": None,
             "flush_method": None,
             "flush_bytes": None,
             "rotated_buffers": 1,

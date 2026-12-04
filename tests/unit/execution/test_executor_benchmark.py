@@ -88,7 +88,7 @@ def _executor(log: List[Any], fail: str = "", **policy) -> executor_module.Execu
 
 
 def test_benchmark_times_on_the_handle_stream(hip_log) -> None:
-    executor = _executor(hip_log, warmup_iters=2, iters=3)
+    executor = _executor(hip_log, warmup_iters=2, warmup_ms=0.0, iters=3)
 
     m = executor.benchmark(_Handle(123), {})
 

@@ -518,6 +518,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "runtimes": ["hipdnn"],
         "engine_filter": None,
         "warmup_iters": 3,
+        "warmup_ms": 25.0,
         "iters": 11,
         "min_time_ms": 5.0,
         "cache_mode": "cold",
@@ -577,7 +578,7 @@ def test_run_config_records_non_default_selection_and_validation(
     assert [config[k] for k in selection] == [True, True, str(work)]
 
 
-def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -> None:
+def test_selection_env_recorded_always(tmp_path, runtime) -> None:
     runtime(lambda path: _graph(path, [_passed()]))
     plain, oracle = tmp_path / "plain.json", tmp_path / "oracle.json"
     tuned = tmp_path / "tuned.json"
@@ -585,7 +586,9 @@ def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -
     _run(_args("-o", str(oracle), "--oracle"), _graphs(tmp_path, 1))
     _run(_args("-o", str(tuned), "--autotune"), _graphs(tmp_path, 1))
 
-    assert SuiteResult.load(plain)["environment"]["selection_env"] is None
+    plain_env = SuiteResult.load(plain)["environment"]["selection_env"]
+    assert set(plain_env) == set(suite_runner_cli._SELECTION_ENV)
+    assert "MIOPEN_FIND_MODE" in plain_env and "MIOPEN_FIND_ENFORCE" in plain_env
     assert SuiteResult.load(oracle)["run"]["config"]["oracle"] is True
     env = SuiteResult.load(oracle)["environment"]["selection_env"]
     assert set(env) == set(suite_runner_cli._SELECTION_ENV)
@@ -781,7 +784,7 @@ def test_runs_keep_their_selection_state_across_commands(
     assert _engine_main(tmp_path, 1, *args) == 0
 
     (cache, db, first), (_, db2, second) = seen
-    root = work / state
+    root = work / state / "hipdnn"
     assert (cache, db) == (root / "hipdnn-cache", root / "miopen-user-db")
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     config = SuiteResult.load(out)["run"]["config"]
@@ -984,12 +987,22 @@ def test_unavailable_reference_provider_fails_before_any_graph(
     tmp_path, monkeypatch
 ) -> None:
     _fake_hipdnn(monkeypatch)
-    unavailable = types.SimpleNamespace(is_available=lambda: False)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry, "get_provider", lambda name: unavailable
-    )
 
-    def no_runtime(config):
+    class FailingWorker:
+        def __init__(self, config):
+            pass
+
+        def __enter__(self):
+            raise runtimes.PyTorchWorkerError(
+                "--validate pytorch: reference runtime unavailable", exit_code=1
+            )
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(runtimes, "PyTorchWorker", FailingWorker)
+
+    def no_runtime(config, hipdnn, load_error):
         raise AssertionError("runtime started despite the unavailable provider")
 
     monkeypatch.setattr(runtimes, "_create_hipdnn_handle", no_runtime)
@@ -1000,20 +1013,28 @@ def test_unavailable_reference_provider_fails_before_any_graph(
 
 def test_available_reference_provider_passes_startup(tmp_path, monkeypatch) -> None:
     _fake_hipdnn(monkeypatch)
-    asked = []
-    available = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry,
-        "get_provider",
-        lambda name: asked.append(name) or available,
-    )
+    started = []
+
+    class StubWorker:
+        def __init__(self, config):
+            self.config = config
+
+        def __enter__(self):
+            started.append("pytorch")
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(runtimes, "PyTorchWorker", StubWorker)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("--validate", "pytorch", "--plugin-path", str(tmp_path))
     )
-    assert callable(
-        runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
-    )
-    assert asked == ["pytorch"]
+    with ExitStack() as resources:
+        assert callable(
+            runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        )
+    assert started == ["pytorch"]
 
 
 def test_cli_flags_reach_suite_config() -> None:
@@ -1113,13 +1134,19 @@ def test_internal_flags_are_hidden_from_help() -> None:
 _PYTORCH_ENV = dict(pytorch_tuning._DEFAULT_ENV)
 
 
-@pytest.mark.parametrize(
-    "argv", [["--validate", "pytorch"], ["-r", "pytorch"]], ids=["validate", "runtime"]
-)
-def test_pytorch_runs_set_rocm_flags(tmp_path, runtime, argv) -> None:
+def test_pytorch_runs_set_rocm_flags(tmp_path, runtime) -> None:
     runtime(lambda path: _graph(path, [_passed()]))
-    _run(_args(*argv), _graphs(tmp_path, 1))
+    _run(_args("-r", "pytorch"), _graphs(tmp_path, 1))
     assert {n: os.environ.get(n) for n in _PYTORCH_ENV} == _PYTORCH_ENV
+
+
+def test_hipdnn_with_validate_pytorch_keeps_parent_env_clean(tmp_path, runtime) -> None:
+    """When PyTorch runs in an isolated worker alongside hipDNN, PyTorch-only
+    ROCm flags are applied inside the worker rather than mutating the parent."""
+    runtime(lambda path: _graph(path, [_passed()]))
+    _, text = _run(_args("--validate", "pytorch"), _graphs(tmp_path, 1))
+    assert not any(n in os.environ for n in _PYTORCH_ENV)
+    assert "isolated worker process" in text
 
 
 def test_shell_value_cannot_override_pytorch_flag(tmp_path, runtime, monkeypatch):

@@ -190,6 +190,8 @@ class TimingPolicy:
     """
 
     warmup_iters: int = 10
+    warmup_ms: float = 25.0
+    max_warmup_iters: int = 10_000
     iters: int = 100
     min_time_ms: float = 0.0
     max_iters: int = 10_000
@@ -203,6 +205,10 @@ class TimingPolicy:
         """Validate loop bounds and the cache mode; messages name CLI flags."""
         if self.warmup_iters < 0:
             raise ValueError("--warmup must be >= 0")
+        if self.warmup_ms < 0:
+            raise ValueError("--warmup-ms must be >= 0")
+        if self.max_warmup_iters < self.warmup_iters:
+            raise ValueError("max_warmup_iters must be >= warmup_iters")
         if self.iters <= 0:
             raise ValueError("--iters must be >= 1")
         if self.min_time_ms < 0:
@@ -443,6 +449,7 @@ class SuiteConfig:
     """
 
     warmup_iters: int = 10
+    warmup_ms: float = 25.0
     benchmark_iters: int = 100
     seed: int = 0
     engine_filter: Optional[List[int]] = None
@@ -531,6 +538,7 @@ class SuiteConfig:
             plugin_paths = default_hipdnn_plugin_paths()
         return cls(
             warmup_iters=args.warmup,
+            warmup_ms=getattr(args, "warmup_ms", SuiteConfig.warmup_ms),
             benchmark_iters=args.iters,
             min_time_ms=args.min_time_ms,
             cache_mode=args.cache_mode,
@@ -587,6 +595,8 @@ class SuiteConfig:
             self.knob_candidates = Path(self.knob_candidates)
         self.timing_policy = TimingPolicy(
             warmup_iters=self.warmup_iters,
+            warmup_ms=self.warmup_ms,
+            max_warmup_iters=max(TimingPolicy.max_warmup_iters, self.warmup_iters),
             iters=self.benchmark_iters,
             min_time_ms=self.min_time_ms,
             max_iters=max(TimingPolicy.max_iters, self.benchmark_iters),

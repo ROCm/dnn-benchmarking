@@ -81,8 +81,10 @@ def _assert_engines_match_reference(
 @pytest.mark.parametrize(
     "policy",
     [
-        TimingPolicy(warmup_iters=2, iters=5),
-        TimingPolicy(warmup_iters=1, iters=3, min_time_ms=0.5, cache_mode="cold"),
+        TimingPolicy(warmup_iters=2, warmup_ms=0.0, iters=5),
+        TimingPolicy(
+            warmup_iters=1, warmup_ms=0.0, iters=3, min_time_ms=0.5, cache_mode="cold"
+        ),
     ],
     ids=["warm", "cold-min-time"],
 )

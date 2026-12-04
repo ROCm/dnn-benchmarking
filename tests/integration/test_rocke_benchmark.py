@@ -4,6 +4,7 @@
 """rocKE runtime on a live gfx950: real rocKE launches, timed and validated."""
 
 import io
+import json
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -75,7 +76,9 @@ def test_rocke_rows_launch_hipdnn_kernels_and_match_pytorch(rocke_gfx950) -> Non
         assert row.ootb.gpu_kernel_stats.median_ms > 0
 
 
-def test_hipdnn_and_rocke_rows_share_one_graph_run(hipdnn, rocke_gfx950) -> None:
+def test_hipdnn_and_rocke_rows_share_one_graph_run(
+    hipdnn, rocke_gfx950, tmp_path: Path
+) -> None:
     """``--runtime hipdnn,rocke``: both row sets in one process and one result.
 
     ``hipdnn`` comes first in the signature so hipDNN binds HIP before torch
@@ -84,6 +87,8 @@ def test_hipdnn_and_rocke_rows_share_one_graph_run(hipdnn, rocke_gfx950) -> None
     from dnn_benchmarking.cli.runtimes import start_runtime
 
     graph = sdpa_graph(b=1, hq=32, hkv=8, s=512, d=128)
+    graph_path = tmp_path / "both.json"
+    graph_path.write_text(json.dumps(graph), encoding="utf-8")
     infos = GraphLoader().extract_tensor_info(graph)
     config = SuiteConfig(
         runtime="hipdnn,rocke",
@@ -95,7 +100,7 @@ def test_hipdnn_and_rocke_rows_share_one_graph_run(hipdnn, rocke_gfx950) -> None
 
     with ExitStack() as resources:
         result = start_runtime(config, Reporter(output=io.StringIO()), resources)(
-            Path("both.json"), graph, infos
+            graph_path, graph, infos
         )
 
     assert result.status == "ok", (result.error, result.message)

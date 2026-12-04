@@ -552,8 +552,13 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
   choices in a process-wide cache whose key ignores `cudnn.benchmark`, so a
   tuned run in the benchmark process would reuse or leak the OOTB choice.
 - The child keeps its TunableOp results file in a temporary directory, which
-  the tool deletes after the run. Its MIOpen conv search uses the kept tuned
-  state of the work directory (`<work>/tuned`), as the hipDNN tuned runs do.
+  the tool deletes after the run. Its MIOpen conv search uses PyTorch's kept
+  tuned state (`<work>/tuned/pytorch`), separate from hipDNN's tuned state
+  (`<work>/tuned/hipdnn`).
+- When PyTorch is co-scheduled with hipDNN (`--runtime hipdnn,pytorch` or
+  `--validate pytorch`), OOTB PyTorch runs in one persistent isolated worker
+  process per suite on `<work>/ootb/pytorch`, so PyTorch and hipDNN never share
+  a process or `MIOPEN_USER_DB_PATH`.
 - The child starts after the OOTB buffers are released. It uses the same
   warmup and sampling settings. Its search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
@@ -565,9 +570,10 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
   `oracle_error` and no tuned result.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
-The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. The hipDNN
-MIOpen plugin reads them too, so they would also change the hipDNN rows.
-
+The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. If you set
+either variable in the shell, the tool warns, records them in
+`environment.selection_env`, and isolates the run's selection state under a
+mode-specific subdirectory so default runs are unaffected.
 ## rocKE runtime
 
 `--runtime rocke` launches rocKE SDPA forward kernels directly, without
@@ -771,31 +777,45 @@ The work directory holds the caches and the kernel-selection state:
 
 ```text
 <work>/
-  cache/                 compile caches, kept: xdg/, miopen-kernels/, comgr/
-  ootb/                  OOTB selection state, kept across commands
-    hipdnn-cache/        HIPDNN_CACHE_DIR
-    miopen-user-db/      MIOPEN_USER_DB_PATH
-  tuned/                 tuned selection state, kept across commands
-    hipdnn-cache/
-    miopen-user-db/
-  graph-store/           local copy of each graph store prefix, kept
-    <bucket>/<prefix>/   (see Graph store)
+  cache/                        compile caches, kept: xdg/, miopen-kernels/, comgr/
+  ootb/                         OOTB selection state, split by runtime, kept across commands
+    hipdnn[/<mode>]/            HIPDNN_CACHE_DIR + MIOPEN_USER_DB_PATH for hipDNN
+      hipdnn-cache/
+      miopen-user-db/
+    pytorch[/<mode>]/           isolated MIOpen user DB for PyTorch
+      hipdnn-cache/
+      miopen-user-db/
+  tuned/                        tuned selection state, split by runtime, kept across commands
+    hipdnn[/<mode>]/            --autotune and --oracle hipDNN tuned runs
+      hipdnn-cache/
+      miopen-user-db/
+    pytorch[/<mode>]/           --oracle PyTorch tuned runs
+      hipdnn-cache/
+      miopen-user-db/
+  graph-store/                  local copy of each graph store prefix, kept
+    <bucket>/<prefix>/          (see Graph store)
 ```
 
 - `--autotune` runs, runs with `HIPDNN_FORCE_BENCHMARKING` set to a true
-  value in the environment, and the tuned runs of `--oracle` use `tuned/`. A
-  later command with the same work directory reuses the hipDNN rankings and
-  the MIOpen find results that earlier tuned runs saved.
+  value in the environment, and the tuned runs of `--oracle` use
+  `tuned/<runtime>/` (`tuned/hipdnn/` for hipDNN, `tuned/pytorch/` for
+  PyTorch). A later command with the same work directory reuses rankings and
+  find results saved by earlier tuned runs of the same runtime.
 - Every other run, `--fast` included, and the OOTB plans of `--oracle` use
-  `ootb/`. No tuned run writes to it, so no tuned ranking can change its
-  kernel selection. A later command reuses the MIOpen find results that
-  earlier OOTB runs saved there.
-- `--fresh-state` replaces `ootb/` and `tuned/` for one command: the command
-  gets a new, empty state in the system temporary directory (prefix
-  `dnn-bench-state-`), and the tool removes it when the command ends. All
-  graphs and rows of the command share it. The tuned runs of `--oracle`
-  still use `tuned/`. Use it for cold first-run numbers (`first_call_ms`,
-  wall time).
+  `ootb/<runtime>/`. No tuned run writes to it, and hipDNN and PyTorch never
+  share a database. When PyTorch is co-scheduled with hipDNN (`--runtime
+  hipdnn,pytorch` or `--validate pytorch`), PyTorch executes in a persistent
+  isolated worker process on `ootb/pytorch/` while hipDNN stays in-process on
+  `ootb/hipdnn/`.
+- If `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE` is set in the environment,
+  the tool appends a deterministic `<mode>` subdirectory (for example
+  `find-normal`) because MIOpen's user FindDb key does not include the find
+  mode.
+- `--fresh-state` replaces `ootb/` and `tuned/` for one command: the command,
+  any isolated PyTorch worker, and `--oracle` tuned children each get new,
+  empty states in the system temporary directory (prefix `dnn-bench-state-`),
+  removed at exit. Use it for cold first-run numbers (`first_call_ms`, wall
+  time).
 - A profiling child (see [Profiling](#profiling)) runs on the selection
   state of its parent, unchanged. It makes no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
@@ -805,8 +825,7 @@ The work directory holds the caches and the kernel-selection state:
 - A work directory that cannot be created stops the run with exit code 2.
 
 The tool states the selection state on stderr, for example
-`selection state: hipDNN cache <work>/ootb/hipdnn-cache, ...`.
-
+`selection state: hipDNN cache <work>/ootb/hipdnn/hipdnn-cache, ...`.
 ## Kernel selection (`--autotune`)
 
 A hipDNN engine selects a kernel in one of two ways:

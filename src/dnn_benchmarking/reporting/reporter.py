@@ -339,8 +339,14 @@ class Reporter:
             self._print(f"ROCm:    {env.get('rocm_version') or 'unknown'}")
         rc = run_config
         block = rc.get("timing_block") or 1
+        warmup_ms = rc.get("warmup_ms") or 0
+        warmup_label = (
+            f"warmup {rc['warmup_iters']} ({warmup_ms:g} ms)"
+            if warmup_ms > 0
+            else f"warmup {rc['warmup_iters']}"
+        )
         self._print(
-            f"Timing:  warmup {rc['warmup_iters']}, iters {rc['iters']} "
+            f"Timing:  {warmup_label}, iters {rc['iters']} "
             f"(min-time {rc['min_time_ms']:g} ms), cache {rc['cache_mode']}, "
             + (f"block {block} launches/sample, " if block > 1 else "")
             + f"seed {rc['seed']}, runtime {','.join(rc.get('runtimes') or [rc['runtime']])}"
@@ -648,6 +654,8 @@ class Reporter:
                 and t.requested_warmup_iters != t.warmup_iters
             ):
                 text += f" (requested {t.requested_warmup_iters})"
+            if t.warmup_time_ms is not None and (t.requested_warmup_ms or 0) > 0:
+                text += f" [{t.warmup_time_ms:.1f} ms]"
             if t.launch_mode != "raw":
                 text += f", launch {t.launch_mode}"
             if t.flush_method:
