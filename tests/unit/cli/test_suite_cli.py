@@ -701,7 +701,12 @@ def test_run_config_records_exclusions(tmp_path, runtime):
     out = tmp_path / "out.json"
     _run(
         _args(
-            "-o", str(out), "--exclude-engine", "MIOPEN_ENGINE,7", "--exclude-engine", "7"
+            "-o",
+            str(out),
+            "--exclude-engine",
+            "MIOPEN_ENGINE,7",
+            "--exclude-engine",
+            "7",
         ),
         _graphs(tmp_path, 1),
     )

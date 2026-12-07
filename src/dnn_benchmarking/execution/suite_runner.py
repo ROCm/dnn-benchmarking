@@ -1543,7 +1543,9 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                     "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
                 )
         excluded = set(config.excluded_engines or ())
-        engine_ids = [engine_id for engine_id in engine_ids if engine_id not in excluded]
+        engine_ids = [
+            engine_id for engine_id in engine_ids if engine_id not in excluded
+        ]
         selections = config.engine_selections_for(engine_ids)
         return RuntimePlan(
             "hipdnn",

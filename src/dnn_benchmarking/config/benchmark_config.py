@@ -606,7 +606,9 @@ class SuiteConfig:
         if self.engine_filter is not None and set(self.engine_filter) & set(
             self.excluded_engines or ()
         ):
-            raise ValueError("--engine and --exclude-engine cannot select the same engine")
+            raise ValueError(
+                "--engine and --exclude-engine cannot select the same engine"
+            )
         if self.plugin_paths is not None:
             if len(self.plugin_paths) == 0:
                 raise ValueError("--plugin-path must list at least one path")

@@ -1660,8 +1660,7 @@ def test_excluded_engines_never_run_or_start_oracle(fake, available, groups):
         for arg in ("--exclude-engine", ",".join(map(str, group)))
     ]
     canonical = (
-        ["--exclude-engine", ",".join(map(str, sorted(excluded)))]
-        if excluded else []
+        ["--exclude-engine", ",".join(map(str, sorted(excluded)))] if excluded else []
     )
     for argv, order in ((grouped, flattened), (canonical, sorted(excluded))):
         args = create_parser().parse_args(argv)

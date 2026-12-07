@@ -91,8 +91,12 @@ def test_exclusions_resolve_repeatable_cli_and_config_with_cli_precedence(tmp_pa
 
     args = _parse_with_config(
         [
-            "--config", str(config), "--exclude-engine", "7,0x8,7",
-            "--exclude-engine", "8,9",
+            "--config",
+            str(config),
+            "--exclude-engine",
+            "7,0x8,7",
+            "--exclude-engine",
+            "8,9",
         ]
     )
     assert SuiteConfig.from_namespace(args).excluded_engines == [7, 8, 9]
@@ -377,7 +381,6 @@ def test_sample_configs_parse() -> None:
         ]
     )
     assert basic_args.graph == [str(graph)]
-
 
 
 @pytest.fixture
