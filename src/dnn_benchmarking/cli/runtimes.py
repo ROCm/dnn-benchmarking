@@ -223,13 +223,17 @@ def _create_hipdnn_handle(
         if config.plugin_paths is not None and len(config.plugin_paths) > 1:
             # The runner creates one handle per engine/plugin pair; check each
             # pair now so a bad engine or directory fails before any graph.
+            handles = []
             for selection in config.engine_selections_for(config.engine_filter):
                 set_plugin_path(hipdnn, selection.plugin_path)
+                handle = hipdnn.Handle()
+                handles.append(handle)
                 _check_engines_loaded(
-                    hipdnn,
-                    hipdnn.Handle(),
-                    [selection.engine_id],
-                    selection.plugin_path,
+                    hipdnn, [handle], [selection.engine_id], selection.plugin_path
+                )
+            if config.excluded_engines:
+                _check_engines_loaded(
+                    hipdnn, handles, config.excluded_engines, option="--exclude-engine"
                 )
             return None
         set_plugin_path(hipdnn, config.plugin_path)
@@ -242,7 +246,11 @@ def _create_hipdnn_handle(
     except (OSError, RuntimeError) as e:
         raise RuntimeStartupError(f"hipDNN handle creation failed: {e}") from e
     if config.engine_filter is not None:
-        _check_engines_loaded(hipdnn, handle, config.engine_filter)
+        _check_engines_loaded(hipdnn, [handle], config.engine_filter)
+    if config.excluded_engines:
+        _check_engines_loaded(
+            hipdnn, [handle], config.excluded_engines, option="--exclude-engine"
+        )
     return handle
 
 
@@ -281,21 +289,28 @@ def _check_plugin_paths(config: SuiteConfig) -> None:
 
 
 def _check_engines_loaded(
-    hipdnn: Any, handle: Any, engine_ids: List[int], plugin_path: Optional[Path] = None
+    hipdnn: Any,
+    handles: List[Any],
+    engine_ids: List[int],
+    plugin_path: Optional[Path] = None,
+    option: str = "--engine",
 ) -> None:
-    """Reject explicit ``--engine`` IDs that no loaded plugin provides."""
-    get_info = getattr(handle, "get_engine_info", None)
-    if get_info is None:
-        return
     unknown = []
     for engine_id in dict.fromkeys(engine_ids):
-        try:
-            get_info(engine_id)
-        except Exception:
+        for handle in handles:
+            get_info = getattr(handle, "get_engine_info", None)
+            if get_info is None:
+                break
+            try:
+                get_info(engine_id)
+                break
+            except Exception:
+                continue
+        else:
             unknown.append(engine_id)
     if unknown:
         raise RuntimeStartupError(
-            "--engine: not provided by any "
+            f"{option}: not provided by any "
             + (f"plugin loaded from {plugin_path}" if plugin_path else "loaded plugin")
             + ": "
             + ", ".join(_engine_label(hipdnn, e) for e in unknown),

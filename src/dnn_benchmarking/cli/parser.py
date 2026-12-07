@@ -157,6 +157,12 @@ def _parse_engine_list(s: str) -> List[int]:
     return [parse_engine_id(p) for p in parts]
 
 
+def _parse_excluded_engine(token: str) -> int:
+    if not token.strip():
+        raise argparse.ArgumentTypeError("requires an engine name or ID")
+    return parse_engine_id(token)
+
+
 def _parse_plugin_path_list(s: str) -> List[Path]:
     """Parse --plugin-path as a comma list of plugin directories or library files."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
@@ -415,6 +421,18 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         metavar="ENGINES",
         help="comma list of engine names, decimal IDs or 0x hex IDs, run in order "
         "(default: all discovered)",
+    ),
+    CliOption(
+        flags=("--exclude-engine",),
+        dest="exclude_engine",
+        group="Runtime/Selection",
+        parser_type=_parse_excluded_engine,
+        action="append",
+        default=_default(SuiteConfig, "excluded_engines"),
+        metavar="NAME_OR_ID",
+        help="exclude a hipDNN engine name, decimal ID or 0x hex ID; repeatable",
+        config_key="exclude_engine",
+        config_kind=ConfigKind.STRING_LIST,
     ),
     CliOption(
         flags=("--knob",),

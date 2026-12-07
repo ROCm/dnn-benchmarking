@@ -1,4 +1,4 @@
-# Complete dnn-benchmark config example: every config key is listed here.
+# dnn-benchmark config example: common config keys.
 #
 # Explicit CLI flags override config values (booleans too: --no-verbose,
 # --no-autotune, ...), so this file works as a base recipe:

@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from dnn_benchmarking.common.exceptions import ExecutionError, UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import (
@@ -1635,6 +1636,48 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
     assert graph.engine_ids == [2, 9, 1]
     assert [r.engine_id for r in graph.results] == [2, 9, 1]
     assert "discover" not in fake.events
+
+
+@settings(
+    max_examples=50,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    available=st.sets(st.integers(min_value=1, max_value=20), max_size=8),
+    excluded=st.sets(st.integers(min_value=1, max_value=20), max_size=8),
+)
+def test_excluded_engines_never_run_or_start_oracle(fake, available, excluded):
+    fake.discovered = sorted(available)
+    fake.stall = excluded
+    fake.events.clear()
+    fake.tuned.clear()
+
+    graph, _ = _run(excluded_engines=sorted(excluded), oracle=True)
+
+    expected = sorted(available - excluded)
+    assert graph.engine_ids == expected
+    assert [row.engine_id for row in graph.results] == expected
+    assert [
+        event[1]
+        for event in fake.events
+        if isinstance(event, tuple) and event[0] == "benchmark"
+    ] == expected
+    assert [call["engine_id"] for call in fake.tuned] == expected
+    assert all(row.ootb.timing.mode == "staged" for row in graph.results)
+
+
+@given(
+    selected=st.sets(st.integers(min_value=1, max_value=20), min_size=1),
+    excluded=st.sets(st.integers(min_value=1, max_value=20)),
+)
+def test_explicit_engine_overlap_is_rejected(selected, excluded):
+    kwargs = dict(engine_filter=sorted(selected), excluded_engines=sorted(excluded))
+    if selected & excluded:
+        with pytest.raises(ValueError):
+            SuiteConfig(**kwargs)
+    else:
+        SuiteConfig(**kwargs)
 
 
 def test_stall_failure_remeasures_every_engine_of_the_graph_unstalled(fake):

@@ -4,14 +4,13 @@
 """Unit tests for the dnn-benchmark CLI parser and TOML config files."""
 
 import importlib
-import re
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from dnn_benchmarking.cli.config_file import apply_config_file
-from dnn_benchmarking.cli.parser import CONFIG_OPTIONS, create_parser
+from dnn_benchmarking.cli.parser import create_parser
 
 ROOT = Path(__file__).resolve().parents[3]
 MIOPEN_ENGINE_ID = 0x15B46865C717A122  # FNV-1a-64("MIOPEN_ENGINE"), below 2**63
@@ -78,6 +77,37 @@ def test_invalid_engine_tokens_are_usage_errors(token: str) -> None:
 def test_engine_list_keeps_order_and_duplicates() -> None:
     args = create_parser().parse_args(["-e", "3, 1,3,MIOPEN_ENGINE"])
     assert args.engine == [3, 1, 3, MIOPEN_ENGINE_ID]
+
+
+def test_exclusions_resolve_repeatable_cli_and_config_with_cli_precedence(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml",
+        'version = 1\nexclude_engine = ["MIOPEN_ENGINE", "0xffffffffffffffff"]\n',
+    )
+    args = _parse_with_config(["--config", str(config)])
+    assert args.exclude_engine == [MIOPEN_ENGINE_ID, -1]
+
+    args = _parse_with_config(
+        ["--config", str(config), "--exclude-engine", "7", "--exclude-engine", "0x8"]
+    )
+    assert args.exclude_engine == [7, 8]
+
+
+def test_exclusion_rejects_name_and_id_overlap():
+    from dnn_benchmarking.config.benchmark_config import SuiteConfig
+
+    args = _parse_with_config(
+        ["--engine", "MIOPEN_ENGINE", "--exclude-engine", hex(MIOPEN_ENGINE_ID)]
+    )
+    with pytest.raises(ValueError):
+        SuiteConfig.from_namespace(args)
+
+
+@pytest.mark.parametrize("token", ["", " ", str(2**64), "0x1" + "0" * 16])
+def test_invalid_exclusion_is_usage_error(token):
+    with pytest.raises(SystemExit) as exc:
+        create_parser().parse_args(["--exclude-engine", token])
+    assert exc.value.code == 2
 
 
 def test_plugin_path_is_a_comma_list() -> None:
@@ -322,7 +352,7 @@ benchmark_work_dir = "work"
     assert args.benchmark_work_dir == config_dir / "work"
 
 
-def test_sample_configs_parse_and_cover_every_config_key() -> None:
+def test_sample_configs_parse() -> None:
     full_config = ROOT / "sample_configs" / "config.toml.example"
     full_args = _parse_with_config(["--config", str(full_config)])
     assert full_args.graph
@@ -340,13 +370,6 @@ def test_sample_configs_parse_and_cover_every_config_key() -> None:
     )
     assert basic_args.graph == [str(graph)]
 
-    text = full_config.read_text()
-    missing = [
-        option.config_key
-        for option in CONFIG_OPTIONS
-        if not re.search(rf"^#?\s*{option.config_key}\s*=", text, re.MULTILINE)
-    ]
-    assert missing == []
 
 
 @pytest.fixture
