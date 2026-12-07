@@ -93,7 +93,7 @@ in the same way.
 |---|---|---|
 | `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. See [Several runtimes](#several-runtimes). |
 | `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
-| `--exclude-engine NAME_OR_ID` | none | Exclude a hipDNN engine from execution. Repeat for more engines. See [Engine selection](#engine-selection). |
+| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engines from execution. Repeat for more engines. See [Engine selection](#engine-selection). |
 | `--knob KEY=VAL[,...]` | none | Comma list of explicit hipDNN knob settings (requires `--engine`). Validated strictly against the engine's exposed knobs. |
 | `--sweep-knobs`, `--no-sweep-knobs` | off | Run the unpinned baseline plus every exact candidate knob tuple for each `--engine` (uses candidate enumeration or `--knob-candidates`). |
 | `--knob-candidates PATH` | none | JSON file listing exact candidate knob-tuple objects for `--sweep-knobs`. |
@@ -410,9 +410,10 @@ checks each engine against its own plugin path before the first graph.
 To list the engine names and IDs of a plugin directory, run
 `hipdnn_list_engines --plugin-dir <dir>`.
 
-`--exclude-engine` accepts the same name and ID forms. Repeat it to exclude
-more engines. An excluded engine is not built, timed, tuned or profiled. It
-adds no result row. Other runtimes are not affected. The run records the IDs in
+`--exclude-engine` accepts a comma list of the same name and ID forms.
+Repeat it to add more engines. Duplicate IDs are removed in first-seen order.
+An excluded engine is not built, timed, tuned or profiled. It adds no result
+row. Other runtimes are not affected. The run records the IDs in
 `run.config.excluded_engines`.
 
 The same engine cannot appear in both `--engine` and `--exclude-engine`,
@@ -1020,7 +1021,7 @@ differences:
 | `version` | none. Must be `1` when present. |
 | `graphs` (list of paths) | `--graph`. A `s3://` entry stays as written. |
 | `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
-| `exclude_engine` (list of engine name or ID strings) | `--exclude-engine` |
+| `exclude_engine` (list of engine name or ID strings, with optional commas) | `--exclude-engine` |
 | `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
 
 `sample_configs/config.toml.example` lists common keys. An unknown key, a

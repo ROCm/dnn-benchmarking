@@ -11,6 +11,7 @@ import pytest
 
 from dnn_benchmarking.cli.config_file import apply_config_file
 from dnn_benchmarking.cli.parser import create_parser
+from dnn_benchmarking.config.benchmark_config import SuiteConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 MIOPEN_ENGINE_ID = 0x15B46865C717A122  # FNV-1a-64("MIOPEN_ENGINE"), below 2**63
@@ -82,32 +83,39 @@ def test_engine_list_keeps_order_and_duplicates() -> None:
 def test_exclusions_resolve_repeatable_cli_and_config_with_cli_precedence(tmp_path):
     config = _write_config(
         tmp_path / "bench.toml",
-        'version = 1\nexclude_engine = ["MIOPEN_ENGINE", "0xffffffffffffffff"]\n',
+        'version = 1\nexclude_engine = ["MIOPEN_ENGINE,0xffffffffffffffff", '
+        '"MIOPEN_ENGINE"]\n',
     )
     args = _parse_with_config(["--config", str(config)])
-    assert args.exclude_engine == [MIOPEN_ENGINE_ID, -1]
+    assert SuiteConfig.from_namespace(args).excluded_engines == [MIOPEN_ENGINE_ID, -1]
 
     args = _parse_with_config(
-        ["--config", str(config), "--exclude-engine", "7", "--exclude-engine", "0x8"]
+        [
+            "--config", str(config), "--exclude-engine", "7,0x8,7",
+            "--exclude-engine", "8,9",
+        ]
     )
-    assert args.exclude_engine == [7, 8]
+    assert SuiteConfig.from_namespace(args).excluded_engines == [7, 8, 9]
 
 
 def test_exclusion_rejects_name_and_id_overlap():
-    from dnn_benchmarking.config.benchmark_config import SuiteConfig
-
     args = _parse_with_config(
-        ["--engine", "MIOPEN_ENGINE", "--exclude-engine", hex(MIOPEN_ENGINE_ID)]
+        ["--engine", "MIOPEN_ENGINE", "--exclude-engine", f"7,{hex(MIOPEN_ENGINE_ID)}"]
     )
     with pytest.raises(ValueError):
         SuiteConfig.from_namespace(args)
 
 
-@pytest.mark.parametrize("token", ["", " ", str(2**64), "0x1" + "0" * 16])
+@pytest.mark.parametrize("token", ["", " ", ",", str(2**64), "0x1" + "0" * 16])
 def test_invalid_exclusion_is_usage_error(token):
     with pytest.raises(SystemExit) as exc:
         create_parser().parse_args(["--exclude-engine", token])
     assert exc.value.code == 2
+
+
+def test_invalid_config_exclusion_list_is_rejected(tmp_path):
+    message = _config_error(tmp_path, 'exclude_engine = ["7", ","]')
+    assert "exclude_engine" in message
 
 
 def test_plugin_path_is_a_comma_list() -> None:

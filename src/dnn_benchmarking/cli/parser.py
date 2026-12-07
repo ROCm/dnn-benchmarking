@@ -150,17 +150,11 @@ def parse_engine_id(token: str) -> int:
 
 
 def _parse_engine_list(s: str) -> List[int]:
-    """Parse ``--engine`` as an ordered comma list; duplicates are kept."""
+    """Parse an ordered comma list of engines; duplicates are kept."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one engine")
     return [parse_engine_id(p) for p in parts]
-
-
-def _parse_excluded_engine(token: str) -> int:
-    if not token.strip():
-        raise argparse.ArgumentTypeError("requires an engine name or ID")
-    return parse_engine_id(token)
 
 
 def _parse_plugin_path_list(s: str) -> List[Path]:
@@ -426,11 +420,12 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         flags=("--exclude-engine",),
         dest="exclude_engine",
         group="Runtime/Selection",
-        parser_type=_parse_excluded_engine,
-        action="append",
+        parser_type=_parse_engine_list,
+        action="extend",
         default=_default(SuiteConfig, "excluded_engines"),
-        metavar="NAME_OR_ID",
-        help="exclude a hipDNN engine name, decimal ID or 0x hex ID; repeatable",
+        metavar="ENGINES",
+        help="comma list of engine names, decimal IDs or 0x hex IDs to exclude; "
+        "repeatable",
         config_key="exclude_engine",
         config_kind=ConfigKind.STRING_LIST,
     ),

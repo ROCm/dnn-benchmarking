@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
+from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common.exceptions import ExecutionError, UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import (
     MetricsConfig,
@@ -1645,26 +1646,44 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
 )
 @given(
     available=st.sets(st.integers(min_value=1, max_value=20), max_size=8),
-    excluded=st.sets(st.integers(min_value=1, max_value=20), max_size=8),
+    groups=st.lists(
+        st.lists(st.integers(min_value=1, max_value=20), min_size=1, max_size=4),
+        max_size=4,
+    ),
 )
-def test_excluded_engines_never_run_or_start_oracle(fake, available, excluded):
-    fake.discovered = sorted(available)
-    fake.stall = excluded
-    fake.events.clear()
-    fake.tuned.clear()
+def test_excluded_engines_never_run_or_start_oracle(fake, available, groups):
+    flattened = [engine for group in groups for engine in group]
+    excluded = set(flattened)
+    grouped = [
+        arg
+        for group in groups
+        for arg in ("--exclude-engine", ",".join(map(str, group)))
+    ]
+    canonical = (
+        ["--exclude-engine", ",".join(map(str, sorted(excluded)))]
+        if excluded else []
+    )
+    for argv, order in ((grouped, flattened), (canonical, sorted(excluded))):
+        args = create_parser().parse_args(argv)
+        config = SuiteConfig(excluded_engines=args.exclude_engine)
+        assert (config.excluded_engines or []) == list(dict.fromkeys(order))
+        fake.discovered = sorted(available)
+        fake.stall = excluded
+        fake.events.clear()
+        fake.tuned.clear()
 
-    graph, _ = _run(excluded_engines=sorted(excluded), oracle=True)
+        graph, _ = _run(excluded_engines=config.excluded_engines, oracle=True)
 
-    expected = sorted(available - excluded)
-    assert graph.engine_ids == expected
-    assert [row.engine_id for row in graph.results] == expected
-    assert [
-        event[1]
-        for event in fake.events
-        if isinstance(event, tuple) and event[0] == "benchmark"
-    ] == expected
-    assert [call["engine_id"] for call in fake.tuned] == expected
-    assert all(row.ootb.timing.mode == "staged" for row in graph.results)
+        expected = sorted(available - excluded)
+        assert graph.engine_ids == expected
+        assert [row.engine_id for row in graph.results] == expected
+        assert [
+            event[1]
+            for event in fake.events
+            if isinstance(event, tuple) and event[0] == "benchmark"
+        ] == expected
+        assert [call["engine_id"] for call in fake.tuned] == expected
+        assert all(row.ootb.timing.mode == "staged" for row in graph.results)
 
 
 @given(

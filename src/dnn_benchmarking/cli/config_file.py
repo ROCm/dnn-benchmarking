@@ -137,6 +137,10 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                     f"Config field '{key}' must be a non-empty list of strings"
                 )
             try:
+                if option.action == "extend":
+                    return [
+                        result for item in value for result in option.parser_type(item)
+                    ]
                 return [option.parser_type(item) for item in value]
             except argparse.ArgumentTypeError as e:
                 raise ValueError(f"Config field '{key}' {e}") from e

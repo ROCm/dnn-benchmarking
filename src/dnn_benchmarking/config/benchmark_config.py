@@ -601,6 +601,8 @@ class SuiteConfig:
         )
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
+        if self.excluded_engines is not None:
+            self.excluded_engines = list(dict.fromkeys(self.excluded_engines))
         if self.engine_filter is not None and set(self.engine_filter) & set(
             self.excluded_engines or ()
         ):
