@@ -333,7 +333,7 @@ def test_validation_compares_on_device(
     sample_conv_fwd_json: Dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With a device reference, engine buffers live in torch and compare on GPU."""
+    """In-process rows use torch buffers and compare on the GPU."""
     compared = []
     real_compare = correctness.compare
 
@@ -350,13 +350,15 @@ def test_validation_compares_on_device(
         lambda refs: devices.append(pick(refs)) or devices[-1],
     )
 
+    handle = hipdnn.Handle()
+    config = _validate_config()
     result = run_graph(
         Path("graph.json"),
         sample_conv_fwd_json,
         GraphLoader().extract_tensor_info(sample_conv_fwd_json),
-        _validate_config(),
+        config,
         Reporter(output=io.StringIO()),
-        [hipdnn_planner(hipdnn.Handle())],
+        [hipdnn_planner(handle)],
     )
 
     _assert_engines_match_reference(result, require_engine=True)

@@ -6,13 +6,11 @@
 ``python -m dnn_benchmarking.cli.hipdnn_tuned_child --graph G --engine ID
 --seed S --timing-policy JSON --out-dir D [--plugin-path P] [--save-outputs]``
 
-The parent (``execution.oracle.run_hipdnn_tuned``) starts this script after
-the row's OOTB run. The tuned run needs its own process: MIOpen reads
-``MIOPEN_USER_DB_PATH`` once per process, and the OOTB run uses the OOTB
-selection state while the tuned run uses the tuned one that every tuned run
-shares (``common.work_dir``). The parent sets ``HIPDNN_CACHE_DIR``,
-``MIOPEN_USER_DB_PATH`` and ``execution.oracle.TUNED_CHILD_ENV``; this
-script checks all of them before hipDNN loads.
+Each tuned row gets a fresh child process. MIOpen reads
+``MIOPEN_USER_DB_PATH`` once per process. The parent sets the tuned state
+(``HIPDNN_CACHE_DIR`` and ``MIOPEN_USER_DB_PATH``) and the controls in
+``execution.oracle.TUNED_CHILD_ENV``. This script checks them before hipDNN
+loads.
 
 The script primes the engine, builds its plan with ``global.benchmarking=1``,
 fills the inputs from the seed, and times the plan with the parent's timing
@@ -75,6 +73,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--plugin-path", type=Path)
     parser.add_argument("--save-outputs", action="store_true")
     parser.add_argument("--rotate-count", type=int, default=1)
+    parser.add_argument("--inputs", type=Path)
     parser.add_argument(
         "--knobs",
         type=lambda text: json.loads(text),
@@ -88,7 +87,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Run the tuned plan once; return the exit code."""
     args = parse_args(argv)
     try:
-        _run(args)
+        result = _run(args)
+        (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
     except StallFallbackError as e:
         return _fail(args.out_dir, "stall", str(e))
     except Exception as e:
@@ -101,7 +101,7 @@ def _fail(out_dir: Path, kind: str, message: str) -> int:
     return 1
 
 
-def _run(args: argparse.Namespace) -> None:
+def _run(args: argparse.Namespace) -> dict:
     wrong = [
         f"{name}={os.environ.get(name)!r}"
         for name, value in TUNED_CHILD_ENV.items()
@@ -118,6 +118,13 @@ def _run(args: argparse.Namespace) -> None:
 
     set_plugin_path(hipdnn, args.plugin_path)
     handle = hipdnn.Handle()
+    try:
+        return _measure(args, handle)
+    finally:
+        hipdnn.destroy_handle(handle)
+
+
+def _measure(args: argparse.Namespace, handle) -> dict:
     loader = GraphLoader()
     graph_json = loader.load_json(args.graph)
     loader.validate(graph_json)
@@ -135,7 +142,10 @@ def _run(args: argparse.Namespace) -> None:
     # hipDNN ignores a knob the engine does not expose; such a tuned run
     # re-measures the OOTB configuration.
     tuning_available = BENCHMARKING_KNOB in executor.engine_knob_ids(args.engine)
-    if args.input_recipe == "centered":
+    if args.inputs is not None:
+        with np.load(args.inputs, allow_pickle=False) as arrays:
+            input_data = {int(uid): arrays[uid] for uid in arrays}
+    elif args.input_recipe == "centered":
         input_data = generate_input_data(tensor_infos, args.seed, graph_json)
     else:
         input_data = generate_input_data(
@@ -171,13 +181,12 @@ def _run(args: argparse.Namespace) -> None:
                 data = bm.get_output_data(tensor_info.uid)
                 if data is not None:
                     np.save(output_file(args.out_dir, tensor_info.uid), data)
-    result = {
+    return {
         "measurement": asdict(m),
         "build_ms": executor.build_time_ms,
         "workspace_bytes": executor.workspace_size,
         "tuning_available": tuning_available,
     }
-    (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
 
 
 if __name__ == "__main__":

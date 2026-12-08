@@ -100,7 +100,7 @@ in the same way.
 | `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner in the tuned state of the work directory. See [Kernel selection](#kernel-selection---autotune). |
 | `--benchmark-work-dir PATH` | `$DNN_BENCH_WORKSPACE/work`, else `$XDG_CACHE_HOME/dnn-benchmark/work`, else `<system temp dir>/dnn-benchmark-<user>/work` | Work directory for the caches and the kernel-selection state. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.benchmark_work_dir`. |
 | `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
-| `--fast`, `--no-fast` | off | Run every graph through one hipDNN engine in this process, keeping handle and plugin state across graphs. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
+| `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
@@ -350,7 +350,7 @@ maximum host RSS of the process grew by 0.06 GiB to 0.2 GiB.
 | Option | Default | Description |
 |---|---|---|
 | `--oracle`, `--no-oracle` | off | Also measure tuned hipDNN, PyTorch and cuDNN plans. Cannot be combined with `--autotune`. See [Oracle](#oracle). |
-| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit for each tuned child process. A timeout sets `oracle_error` for that row. `0` disables the limit. |
+| `--oracle-timeout SECONDS` | 1800 | Wall-clock limit per tuned child or OOTB PyTorch worker request. A tuned timeout sets `oracle_error` for that row. `0` disables the limit. |
 
 ### Output
 
@@ -547,26 +547,24 @@ row and the `--validate pytorch` reference row) also gets a tuned run: MIOpen
 exhaustive conv search (`torch.backends.cudnn.benchmark=True`) and TunableOp
 GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 
-- The tuned run executes in a child process
-  (`python -m dnn_benchmarking.cli.pytorch_tuned_child`). PyTorch keeps conv algorithm
-  choices in a process-wide cache whose key ignores `cudnn.benchmark`, so a
-  tuned run in the benchmark process would reuse or leak the OOTB choice.
-- The child keeps its TunableOp results file in a temporary directory, which
-  the tool deletes after the run. Its MIOpen conv search uses the kept tuned
-  state of the work directory (`<work>/tuned`), as the hipDNN tuned runs do.
-- The child starts after the OOTB buffers are released. It uses the same
-  warmup and sampling settings. Its search runs in the untimed first launch.
+- Each tuned row runs in a fresh child process. PyTorch does not share its
+  convolution algorithm cache or TunableOp results between tuned rows.
+- Each child uses a temporary TunableOp file. MIOpen can reuse its own
+  records under `<work>/tuned/pytorch`, separate from tuned hipDNN.
+- The child uses the same timing policy as the OOTB row. On a cache miss,
+  the search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
   build, so `build_ms` is `null`.
 - `tuning_available` is `true` only when the graph has a convolution or
   matmul node. The child searches no other op, so for example SDPA and
   pointwise graphs report `no-search`.
-- `--oracle-timeout` bounds each child. A child that times out gives
-  `oracle_error` and no tuned result.
+- `--oracle-timeout` bounds each child. A timeout sets `oracle_error` and
+  leaves the OOTB result intact.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
-The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. The hipDNN
-MIOpen plugin reads them too, so they would also change the hipDNN rows.
+The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. Both
+runtimes read them. Results record both values, and kept state is separate
+for each pair of values.
 
 ## rocKE runtime
 
@@ -773,39 +771,38 @@ The work directory holds the caches and the kernel-selection state:
 <work>/
   cache/                 compile caches, kept: xdg/, miopen-kernels/, comgr/
   ootb/                  OOTB selection state, kept across commands
-    hipdnn-cache/        HIPDNN_CACHE_DIR
-    miopen-user-db/      MIOPEN_USER_DB_PATH
+    hipdnn/              hipdnn-cache/ and miopen-user-db/
+    pytorch/             hipdnn-cache/ and miopen-user-db/
   tuned/                 tuned selection state, kept across commands
-    hipdnn-cache/
-    miopen-user-db/
+    hipdnn/              hipdnn-cache/ and miopen-user-db/
+    pytorch/             hipdnn-cache/ and miopen-user-db/
   graph-store/           local copy of each graph store prefix, kept
     <bucket>/<prefix>/   (see Graph store)
 ```
 
-- `--autotune` runs, runs with `HIPDNN_FORCE_BENCHMARKING` set to a true
-  value in the environment, and the tuned runs of `--oracle` use `tuned/`. A
-  later command with the same work directory reuses the hipDNN rankings and
-  the MIOpen find results that earlier tuned runs saved.
-- Every other run, `--fast` included, and the OOTB plans of `--oracle` use
-  `ootb/`. No tuned run writes to it, so no tuned ranking can change its
-  kernel selection. A later command reuses the MIOpen find results that
-  earlier OOTB runs saved there.
-- `--fresh-state` replaces `ootb/` and `tuned/` for one command: the command
-  gets a new, empty state in the system temporary directory (prefix
-  `dnn-bench-state-`), and the tool removes it when the command ends. All
-  graphs and rows of the command share it. The tuned runs of `--oracle`
-  still use `tuned/`. Use it for cold first-run numbers (`first_call_ms`,
-  wall time).
-- A profiling child (see [Profiling](#profiling)) runs on the selection
-  state of its parent, unchanged. It makes no new state.
+- `--autotune` and a true `HIPDNN_FORCE_BENCHMARKING` select `tuned/hipdnn`
+  for hipDNN. The tuned runs of `--oracle` use the respective `tuned/` state.
+- When hipDNN runs with PyTorch timing or validation, the suite uses one
+  PyTorch worker. It sends validation outputs to the suite as host arrays.
+  hipDNN runs in the suite process on its own selection state.
+- The tool does not load the old shared databases directly under `ootb/`
+  and `tuned/`. Explicit Find settings select a separate `find-<hash>`
+  subdirectory under the runtime directory.
+- hipDNN can reuse its own Find records, including with `--fast`. Installed
+  Find records and caller Find settings still apply. Compile caches are shared.
+- `--fresh-state` starts the suite process and OOTB PyTorch worker with
+  separate empty selection states. Each tuned child gets its own empty
+  state. The tool removes each temporary state when its process exits.
+- A profiling child (see [Profiling](#profiling)) uses the timed row's
+  selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
   `MIOPEN_USER_DB_PATH` values. The compile caches only save time. They fill
   unset variables, and replace inherited values when you give
   `--benchmark-work-dir`.
 - A work directory that cannot be created stops the run with exit code 2.
 
-The tool states the selection state on stderr, for example
-`selection state: hipDNN cache <work>/ootb/hipdnn-cache, ...`.
+The tool reports the suite process's selection state on stderr, for example
+`selection state: hipDNN cache <work>/ootb/hipdnn/hipdnn-cache, ...`.
 
 ## Kernel selection (`--autotune`)
 
@@ -818,7 +815,7 @@ A hipDNN engine selects a kernel in one of two ways:
   the kernel set.
 
 With the hipDNN backend the tool states the path on stderr, for example
-`kernel selection: heuristic; cache: <work>/ootb/hipdnn-cache`.
+`kernel selection: heuristic; cache: <work>/ootb/hipdnn/hipdnn-cache`.
 This is an info line, so `-q` hides it.
 
 `--autotune` runs on the tuned state of the work directory, which outlives
@@ -835,16 +832,15 @@ value in the environment without `--autotune`.
 
 ## Fast mode (`--fast`)
 
-`--fast` runs every graph through one engine in the `dnn-benchmark` process
-and keeps the engine state between graphs. Use it to time a large set of
-graphs on one engine quickly.
+`--fast` benchmarks a single engine. It keeps the hipDNN handle and plugin
+loaded between graphs, including for `MIOPEN_ENGINE`.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
   --plugin-path "$ROCM_PATH/lib/hipdnn_plugins/engines/libmiopen_plugin.so"
 ```
 
-What the tool does:
+The tool does the following:
 
 1. It loads only the plugin library that `--plugin-path` names: the plugin
    that provides the selected engine. hipDNN loads no other plugin. A plugin
@@ -887,10 +883,9 @@ Requirements and limits:
   its winner.
 - The timing settings (`--warmup`, `--iters`, the stall gate) and the GPU
   clock samples stay as configured.
-- A crash in one graph ends the run. Only the last periodic result write
-  survives (at most every 10 s, after a graph ends), with
-  `run.complete = false`. Graphs that finished after that write, or every
-  graph of a run that crashes within its first 10 s, are not in the file.
+- A crash in the suite process ends the run. Only the last periodic result
+  write survives (at most every 10 s, after a graph ends), with
+  `run.complete = false`.
 - `run.config.fast` records `--fast`. A graph's numbers can depend on
   the graphs that ran before it in the same run (see
   [methodology.md](methodology.md#fast-mode)). Do not compare a `--fast`
@@ -902,6 +897,9 @@ Requirements and limits:
 [cuDNN runtime](#cudnn-runtime). For PyTorch, see
 [PyTorch kernel selection](#pytorch-kernel-selection). For hipDNN the steps
 below apply independently to every engine row.
+
+With hipDNN, `--oracle` rejects a true `HIPDNN_FORCE_BENCHMARKING`: it would
+tune the OOTB pass too.
 
 The tool builds the OOTB plan through one timed path:
 `create_execution_plan_ext(engine_id, knobs)`, then `check_support()`, then
@@ -921,23 +919,18 @@ operation graph build and the workspace allocation are not timed.
    setup and, on a cold page cache, the read of the plugin and kernel files.
    Without this build, those costs would go into the OOTB build time only.
    The untimed plan is never executed, so no provider tuning runs.
-2. The tool times and validates the OOTB plan in the `dnn-benchmark`
-   process, on the OOTB state of the command.
-3. Then a child process primes the engine, builds the tuned plan, times it
-   with the same timing settings and saves its outputs. Each row gets its
-   own child: two MIOpen tuning searches in one process can deadlock. The
-   child runs on the tuned state of the work directory (see
-   [Work directory](#work-directory---benchmark-work-dir)), so the tuned
-   search never reaches an OOTB plan. The tool validates the tuned outputs
-   against the same reference. For a Philox forward graph, it validates them
-   against a reference built from the child's own `rng_dump` (see
-   [SDPA dropout](#sdpa-dropout)). A failed child sets `oracle_error` and keeps
-   the row. With `--cache-mode cold`, the benchmark process frees its
-   per-architecture flush buffer before each child starts.
-4. `--oracle-timeout` (default 1800 s) bounds each child. A hung search thus
-   costs the tuned result of one row. After Ctrl-C, the partial result file
-   keeps every graph that finished, with its tuned results; the graph that
-   was running is not in it.
+2. The suite times and validates the OOTB plan on its hipDNN selection state.
+3. A fresh hipDNN child primes, builds, and times each tuned plan with the
+   same timing settings. A fresh process avoids a known MIOpen deadlock on
+   consecutive tuning searches. The child never uses OOTB selection state.
+   Without `--fresh-state`, the child can reuse kept tuned records.
+   The tool validates tuned outputs against the same reference as the OOTB
+   plan. For a Philox graph it uses the tuned plan's own `rng_dump` (see
+   [SDPA dropout](#sdpa-dropout)). With `--cache-mode cold`, the suite releases
+   its flush buffer before starting the child.
+4. `--oracle-timeout` (default 1800 s) bounds each tuned child. A timeout
+   sets `oracle_error` for that row and does not stop the suite.
+   After Ctrl-C, the partial file keeps finished graphs and their tuned results.
 5. When a tuned run fails the stall gate, in the hipDNN or the PyTorch
    child, the tool measures every row of that graph again without the stall
    gate, the tuned runs included. Both children then time without the stall
@@ -970,15 +963,11 @@ failed `correctness` on either side, rows with `tuning_available: false` and
 `reference` rows from averages. See
 [results-schema.md](results-schema.md#oracle).
 
-The tuned runs use the kept tuned state, and the OOTB plans use the OOTB
-state of the command. hipDNN keeps a tuned winner in memory only in the
-child, so a stall-gate fallback or a graph listed twice measures the OOTB
-plan again without the tuned kernel. Tuned runs of later commands reuse the
-rankings and find results of earlier ones; use a new `--benchmark-work-dir`
-for a tuned search from nothing. The tool shows a
-warning when `HIPDNN_FORCE_BENCHMARKING` is set in the environment: the
-providers apply that variable before the knob, so it reaches both plans.
-`--autotune` sets that variable, so the tool rejects `--oracle --autotune`.
+The tuned runs use the kept tuned state unless `--fresh-state` is set.
+The OOTB plans do not reuse the tuned children's in-memory winners.
+Later commands can reuse saved tuned results. Use `--fresh-state` for a
+fresh tuned search. The tool rejects `--oracle --autotune` because
+`--autotune` sets `HIPDNN_FORCE_BENCHMARKING`.
 `environment.selection_env` records the relevant variables.
 
 ```bash

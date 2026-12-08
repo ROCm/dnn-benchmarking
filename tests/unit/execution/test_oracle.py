@@ -204,7 +204,9 @@ def fake(monkeypatch):
         child, "set_plugin_path", lambda hipdnn, path: f.plugin_paths.append(path)
     )
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", SimpleNamespace(Handle=SimpleNamespace)
+        sys.modules,
+        "hipdnn_frontend",
+        SimpleNamespace(Handle=SimpleNamespace, destroy_handle=lambda handle: None),
     )
     monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
     return f
@@ -273,7 +275,7 @@ def test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy
     assert fake.plugin_paths == [tmp_path / "libmiopen_plugin.so"]
 
 
-def test_tuned_child_runs_benchmarking_on_the_shared_tuned_state(
+def test_tuned_hipdnn_child_keeps_its_own_selection_state(
     fake, tmp_path, monkeypatch, tuned
 ):
     """An inherited HIPDNN_FORCE_BENCHMARKING=0 would make the tuned run
@@ -287,8 +289,8 @@ def test_tuned_child_runs_benchmarking_on_the_shared_tuned_state(
 
     assert fake.child_env == {
         "HIPDNN_FORCE_BENCHMARKING": "1",
-        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn-cache"),
-        "MIOPEN_USER_DB_PATH": str(tuned / "miopen-user-db"),
+        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn" / "hipdnn-cache"),
+        "MIOPEN_USER_DB_PATH": str(tuned / "hipdnn" / "miopen-user-db"),
     }
     assert os.environ["HIPDNN_CACHE_DIR"] == str(tmp_path / "ootb-cache")
     assert os.environ["MIOPEN_USER_DB_PATH"] == str(tmp_path / "ootb-db")
@@ -298,7 +300,7 @@ def test_the_tuned_state_follows_the_work_dir(fake, tmp_path):
     _run(tmp_path, config=_config(benchmark_work_dir=str(tmp_path / "w")))
 
     assert fake.child_env["HIPDNN_CACHE_DIR"] == str(
-        tmp_path / "w" / "tuned" / "hipdnn-cache"
+        tmp_path / "w" / "tuned" / "hipdnn" / "hipdnn-cache"
     )
 
 
@@ -643,19 +645,22 @@ def test_cold_flush_buffer_is_freed_before_the_hipdnn_child_starts(
     assert seen == [{}]
 
 
-def test_pytorch_child_tunes_on_the_shared_state_and_a_deleted_state_dir(
+def test_pytorch_child_keeps_its_own_db_and_deletes_tunableop_results(
     child, tmp_path, tuned
 ):
-    """TunableOp results must not outlive the child; MIOpen's find results go
-    to the kept tuned state that every tuned run shares."""
+    """PyTorch tuning must not start with hipDNN's solver records."""
+    hipdnn_db = tuned / "hipdnn" / "miopen-user-db"
+    hipdnn_db.mkdir(parents=True)
+    (hipdnn_db / "gpu.ufdb.txt").write_text("hipDNN Find")
     _run_pytorch(tmp_path)
 
     output = Path(child.argv[child.argv.index("--output") + 1])
     work = Path(child.argv[child.argv.index("--benchmark-work-dir") + 1])
     assert work / "tuned" == tuned
-    assert child.env["MIOPEN_USER_DB_PATH"] == str(tuned / "miopen-user-db")
-    assert child.env["HIPDNN_CACHE_DIR"] == str(tuned / "hipdnn-cache")
-    assert (tuned / "miopen-user-db").is_dir()
+    pytorch_db = Path(child.env["MIOPEN_USER_DB_PATH"])
+    assert pytorch_db == tuned / "pytorch" / "miopen-user-db"
+    assert list(pytorch_db.iterdir()) == []
+    assert (hipdnn_db / "gpu.ufdb.txt").read_text() == "hipDNN Find"
     assert child.env["PYTORCH_TUNABLEOP_ENABLED"] == "1"
     assert not output.parent.exists()
 

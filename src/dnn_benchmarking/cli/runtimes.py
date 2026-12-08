@@ -10,13 +10,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..common import torch_support
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
-from ..config.benchmark_config import RuntimeName, SuiteConfig
+from ..config.benchmark_config import ReferenceProviderName, RuntimeName, SuiteConfig
+from ..execution.pytorch_worker import PyTorchWorker, isolate_pytorch
+from ..execution.worker_process import WorkerError
 from ..execution.suite_runner import (
     GraphPlanner,
     aiter_planner,
     aiter_session,
     cudnn_planner,
     hipdnn_planner,
+    isolated_pytorch_plan,
     pytorch_plan,
     rocke_planner,
     rocke_session,
@@ -61,7 +64,19 @@ def start_runtime(
     _check_plugin_paths(config)
     if RuntimeName.HIPDNN in config.runtimes:
         hipdnn, load_error = _load_hipdnn_bindings()
-    _check_reference_provider(config)
+    gpu = RuntimeName.PYTORCH in config.runtimes
+    reference = config.validation.provider is ReferenceProviderName.PYTORCH
+    worker = None
+    cuda_worker = False
+    if isolate_pytorch(config.runtimes, gpu or reference):
+        worker = PyTorchWorker(config)
+        resources.callback(worker.close)
+        try:
+            cuda_worker = worker.check(gpu=gpu, reference=reference)
+        except WorkerError as e:
+            raise RuntimeStartupError(str(e)) from e
+    else:
+        _check_reference_provider(config)
     planners: List[GraphPlanner] = []
     for runtime in config.runtimes:
         if runtime is RuntimeName.HIPDNN:
@@ -71,10 +86,19 @@ def start_runtime(
             planners.append(hipdnn_planner(handle, prime_once=config.fast))
         elif runtime is RuntimeName.CUDNN:
             planners.append(_start_cudnn(reporter, resources))
+        elif runtime is RuntimeName.PYTORCH and worker is not None:
+            planners.append(isolated_pytorch_plan)
         else:
             planners.append(_STARTERS[runtime](config, reporter))
     return lambda path, graph_json, infos: run_graph(
-        path, graph_json, infos, config, reporter, planners
+        path,
+        graph_json,
+        infos,
+        config,
+        reporter,
+        planners,
+        pytorch_worker=worker,
+        cuda_worker=cuda_worker,
     )
 
 
@@ -225,12 +249,13 @@ def _create_hipdnn_handle(
             # pair now so a bad engine or directory fails before any graph.
             for selection in config.engine_selections_for(config.engine_filter):
                 set_plugin_path(hipdnn, selection.plugin_path)
-                _check_engines_loaded(
-                    hipdnn,
-                    hipdnn.Handle(),
-                    [selection.engine_id],
-                    selection.plugin_path,
-                )
+                probe = hipdnn.Handle()
+                try:
+                    _check_engines_loaded(
+                        hipdnn, probe, [selection.engine_id], selection.plugin_path
+                    )
+                finally:
+                    hipdnn.destroy_handle(probe)
             return None
         set_plugin_path(hipdnn, config.plugin_path)
         handle = hipdnn.Handle()

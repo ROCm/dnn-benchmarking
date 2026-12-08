@@ -73,11 +73,8 @@ def tuned_subprocess_env(state_dir: str, tuned: SelectionState) -> Dict[str, str
 
     TunableOp tunes GEMMs on first use, into a results file in ``state_dir``
     that is deleted with it. MIOpen's exhaustive conv search uses the tuned
-    selection state that every tuned run shares (``common.work_dir``). The
-    child's CLI sets the same state again (``cli.pytorch_tuned_child``); it is
-    also set here, so nothing in the child reads an inherited path first.
-    These are forced, not defaulted: an inherited value would change what the
-    child tunes.
+    selection state for PyTorch. Set the state before the child imports torch.
+    These settings override inherited values.
     """
     env = dict(os.environ)
     env.update(
