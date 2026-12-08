@@ -63,7 +63,6 @@ from ..execution.timing import (
     is_cuda_torch,
     _detect_flush_bytes,
     query_free_vram_bytes,
-    release_flush_buffers,
 )
 from ..graph.tensor_info import TensorInfo
 from ..graph.varlen import resolve_varlen_layouts
@@ -713,7 +712,6 @@ def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
 
 
 def _pytorch_request(ctx: _GraphContext, op: str, **kwargs: Any) -> Dict[str, Any]:
-    release_flush_buffers()
     return ctx.pytorch_worker.run(
         op,
         ctx.graph_path,

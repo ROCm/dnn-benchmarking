@@ -12,8 +12,9 @@ from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from typing import Any
+from typing import Any, TextIO
 
+from ..common.exceptions import UnsupportedGraphError
 from ..metrics._subprocess import _kill_tree
 from .timing import StallFallbackError
 
@@ -26,10 +27,12 @@ class WorkerProcess:
     """Start on demand, and discard the child on transport failure or timeout."""
 
     def __init__(self, module: str, label: str, env: Callable[[Path], dict[str, str]]):
-        self._argv = [sys.executable, "-m", module]
+        self._argv = [sys.executable, "-m", "dnn_benchmarking.worker_entry", module]
         self._label = label
         self._env = env
-        self._root = tempfile.TemporaryDirectory(prefix="dnn-bench-worker-")
+        self._root = tempfile.TemporaryDirectory(
+            prefix="dnn-bench-worker-", ignore_cleanup_errors=True
+        )
         self.root = Path(self._root.name)
         self._log = self.root / "worker.log"
         self._proc: subprocess.Popen[str] | None = None
@@ -37,6 +40,8 @@ class WorkerProcess:
         self._responses: Queue[str] = Queue()
 
     def _start(self) -> subprocess.Popen[str]:
+        if self._proc is not None and self._proc.poll() is not None:
+            self._stop()
         if self._proc is None:
             with self._log.open("wb") as log:
                 proc = subprocess.Popen(
@@ -81,7 +86,7 @@ class WorkerProcess:
         message = json.dumps(payload) + "\n"
         # Requests carry metadata only. Large tensors travel in files so a
         # request cannot fill a pipe while the parent waits for a reply.
-        if len(message) > 4096:
+        if len(message.encode("utf-8")) > 4096:
             raise WorkerError(f"{self._label}: request metadata exceeds 4096 bytes")
         try:
             proc = self._start()
@@ -107,6 +112,8 @@ class WorkerProcess:
             raise
         if response.get("stall"):
             raise StallFallbackError(response["stall"])
+        if "unsupported" in response:
+            raise UnsupportedGraphError(response["unsupported"])
         if response.get("error"):
             raise WorkerError(response["error"])
         return response
@@ -115,17 +122,21 @@ class WorkerProcess:
         if self._proc is None:
             return
         proc, self._proc = self._proc, None
-        if kill:
-            _kill_tree(proc)
         try:
             proc.stdin.close()  # EOF tells an idle child to exit.
         except OSError:
             pass
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
+        if not kill:
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                kill = True
+        if kill:
             _kill_tree(proc)
-            proc.wait(timeout=5)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if self._reader is not None:
             self._reader.join(timeout=1)
             self._reader = None
@@ -137,17 +148,17 @@ class WorkerProcess:
             self._root.cleanup()
 
 
-def serve(dispatch: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
-    """Keep native and Python output off the request channel."""
-    with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8") as reply:
-        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        sys.stdin.reconfigure(encoding="utf-8")
-        for line in sys.stdin:
-            try:
-                response = dispatch(json.loads(line))
-            except StallFallbackError as e:
-                response = {"stall": str(e)}
-            except Exception as e:
-                response = {"error": f"{type(e).__name__}: {e}"}
-            reply.write(json.dumps(response) + "\n")
-            reply.flush()
+def serve(dispatch: Callable[[dict[str, Any]], dict[str, Any]], reply: TextIO) -> None:
+    """Read JSON lines from stdin and respond through the reserved stream."""
+    sys.stdin.reconfigure(encoding="utf-8")
+    for line in sys.stdin:
+        try:
+            encoded = json.dumps(dispatch(json.loads(line)))
+        except StallFallbackError as e:
+            encoded = json.dumps({"stall": str(e)})
+        except UnsupportedGraphError as e:
+            encoded = json.dumps({"unsupported": str(e)})
+        except Exception as e:
+            encoded = json.dumps({"error": f"{type(e).__name__}: {e}"})
+        reply.write(encoded + "\n")
+        reply.flush()

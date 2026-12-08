@@ -836,7 +836,7 @@ value in the environment without `--autotune`.
 loaded between graphs, including for `MIOPEN_ENGINE`.
 
 ```bash
-dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE_DETERMINISTIC \
+dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
   --plugin-path "$ROCM_PATH/lib/hipdnn_plugins/engines/libmiopen_plugin.so"
 ```
 
@@ -966,10 +966,8 @@ failed `correctness` on either side, rows with `tuning_available: false` and
 The tuned runs use the kept tuned state unless `--fresh-state` is set.
 The OOTB plans do not reuse the tuned children's in-memory winners.
 Later commands can reuse saved tuned results. Use `--fresh-state` for a
-fresh tuned search. The tool shows a
-warning when `HIPDNN_FORCE_BENCHMARKING` is set in the environment: the
-providers apply that variable before the knob, so it reaches both plans.
-`--autotune` sets that variable, so the tool rejects `--oracle --autotune`.
+fresh tuned search. The tool rejects `--oracle --autotune` because
+`--autotune` sets `HIPDNN_FORCE_BENCHMARKING`.
 `environment.selection_env` records the relevant variables.
 
 ```bash

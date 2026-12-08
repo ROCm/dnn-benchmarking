@@ -125,7 +125,7 @@ def kept_state(work: Path, runtime: SelectionRuntime, *, tuned: bool) -> Selecti
     policy = [os.environ.get(name) for name in MIOPEN_FIND_ENV]
     if any(value is not None for value in policy):
         digest = hashlib.sha256(json.dumps(policy).encode()).hexdigest()
-        root /= f"find-{digest}"
+        root /= f"find-{digest[:16]}"
     return SelectionState.under(root)
 
 

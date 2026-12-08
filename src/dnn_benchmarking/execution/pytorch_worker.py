@@ -20,6 +20,7 @@ from ..reporting.suite_results import (
     ProviderEngineResult,
 )
 from ..validation import ReferenceOutput
+from .timing import release_flush_buffers
 from .worker_process import WorkerProcess
 
 
@@ -77,6 +78,7 @@ class PyTorchWorker:
         dump: Any = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
+        release_flush_buffers()
         with tempfile.TemporaryDirectory(dir=self.process.root) as directory:
             root = Path(directory)
             if dump is not None:

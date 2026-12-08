@@ -35,7 +35,7 @@ pytestmark = pytest.mark.gpu
 HEX_ID = re.compile(r"0x[0-9A-F]{16}")
 
 
-def _run_conv(hipdnn, plugin_paths, **config):
+def _run_conv(hipdnn, **config):
     path, graph_json, tensor_infos = load_graph("sample_conv_fwd.json")
     result = run_graph(
         path,
@@ -44,7 +44,6 @@ def _run_conv(hipdnn, plugin_paths, **config):
         SuiteConfig(
             warmup_iters=1,
             benchmark_iters=3,
-            plugin_paths=[Path(plugin_paths[0])],
             **config,
         ),
         Reporter(output=io.StringIO()),
@@ -56,9 +55,9 @@ def _run_conv(hipdnn, plugin_paths, **config):
     return result, successes
 
 
-def test_rows_carry_timing_metrics_and_v3_schema(hipdnn, plugin_paths) -> None:
+def test_rows_carry_timing_metrics_and_v3_schema(hipdnn) -> None:
     """Default metrics on: timing, derived metrics, and a strict-JSON v3 row."""
-    result, successes = _run_conv(hipdnn, plugin_paths)
+    result, successes = _run_conv(hipdnn)
     assert result.status == "ok"
     assert re.fullmatch(r"[0-9a-f]{64}", result.graph_id)
 
@@ -84,9 +83,9 @@ def test_rows_carry_timing_metrics_and_v3_schema(hipdnn, plugin_paths) -> None:
         assert row["oracle"] is None
 
 
-def test_no_metrics_suppresses_basic_fields(hipdnn, plugin_paths) -> None:
+def test_no_metrics_suppresses_basic_fields(hipdnn) -> None:
     """``--no-metrics`` skips the always-on probes; timing still runs."""
-    _, successes = _run_conv(hipdnn, plugin_paths, metrics=MetricsConfig(basic=False))
+    _, successes = _run_conv(hipdnn, metrics=MetricsConfig(basic=False))
     for r in successes:
         assert r.ootb.gpu_kernel_stats is not None
         assert r.ootb.workspace_bytes is None
@@ -96,7 +95,7 @@ def test_no_metrics_suppresses_basic_fields(hipdnn, plugin_paths) -> None:
         assert r.clocks_after is None
 
 
-def test_engine_selection_runs_in_caller_order(hipdnn, plugin_paths) -> None:
+def test_engine_selection_runs_in_caller_order(hipdnn) -> None:
     """--engine is a selection kept in the caller's order, not a filter."""
     path, graph_json, _ = load_graph("sample_conv_fwd.json")
     ranked = Executor(json.dumps(graph_json), SuiteConfig().timing_policy)
@@ -105,7 +104,7 @@ def test_engine_selection_runs_in_caller_order(hipdnn, plugin_paths) -> None:
         pytest.skip(f"need two engines for the conv graph, found {len(ids)}")
 
     selection = list(reversed(ids))
-    result, _ = _run_conv(hipdnn, plugin_paths, engine_filter=selection)
+    result, _ = _run_conv(hipdnn, engine_filter=selection)
     assert [r.engine_id for r in result.results] == selection
 
 

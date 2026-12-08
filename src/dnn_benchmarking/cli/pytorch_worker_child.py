@@ -6,7 +6,7 @@
 import io
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 
@@ -107,9 +107,8 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
         provider, error = runner._reference_provider(config, graph)
         if provider is None:
             return {"failure": asdict(runner.mismatch(config, error))}
-        outputs, failure = runner._philox_reference(
-            ctx, provider, np.load(root / "dump.npy")
-        )
+        dump = np.load(root / "dump.npy", allow_pickle=False)
+        outputs, failure = runner._philox_reference(ctx, provider, dump)
         return {
             "references": _save_outputs(outputs, root),
             "failure": asdict(failure) if failure is not None else None,
@@ -133,5 +132,5 @@ def _request(job: dict[str, Any]) -> dict[str, Any]:
         runner._release_torch_cache()
 
 
-if __name__ == "__main__":
-    serve(_request)
+def main(reply: TextIO) -> None:
+    serve(_request, reply)

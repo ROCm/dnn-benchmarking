@@ -10,7 +10,3 @@ def engine_name_id(name: str) -> int:
     for byte in name.encode():
         value = ((value ^ byte) * 0x100000001B3) % (1 << 64)
     return value - (1 << 64) if value >= 1 << 63 else value
-
-
-MIOPEN_ENGINE_ID = engine_name_id("MIOPEN_ENGINE")
-MIOPEN_DETERMINISTIC_ENGINE_ID = engine_name_id("MIOPEN_ENGINE_DETERMINISTIC")

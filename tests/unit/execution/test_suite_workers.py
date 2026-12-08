@@ -10,6 +10,7 @@ import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -17,8 +18,12 @@ import pytest
 from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import _configure_work_dir
 from dnn_benchmarking.cli.parser import create_parser
+from dnn_benchmarking.common.exceptions import UnsupportedGraphError
+from dnn_benchmarking.config.benchmark_config import SuiteConfig
 from dnn_benchmarking.execution import oracle, suite_runner, worker_process
 from dnn_benchmarking.execution.oracle import run_hipdnn_tuned
+from dnn_benchmarking.execution.pytorch_worker import PyTorchWorker
+from dnn_benchmarking.execution.timing import _flush_buffers
 from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.statistics import TimingInfo
@@ -34,7 +39,6 @@ import numpy as np
 from dnn_benchmarking.cli import hipdnn_tuned_child as hip, pytorch_worker_child as pt
 from dnn_benchmarking.execution import suite_runner as runner
 from dnn_benchmarking.execution.timing import Measurement, StallFallbackError
-from dnn_benchmarking.execution.worker_process import serve
 from dnn_benchmarking.reporting.statistics import BenchmarkStats, TimingInfo
 from dnn_benchmarking.reporting.suite_results import ProviderEngineResult
 from dnn_benchmarking.validation import ReferenceOutput
@@ -95,7 +99,11 @@ runner._run_pytorch_row = pt_row
 runner._prepare_references = reference
 hip.initialize_pip_rocm_runtime = lambda: None
 hip._measure = hip_row
-sys.modules['hipdnn_frontend'] = types.SimpleNamespace(Handle=object, destroy_handle=lambda handle: None)
+sys.modules['hipdnn_frontend'] = types.SimpleNamespace(
+    Handle=object, destroy_handle=lambda handle: None,
+    set_engine_plugin_paths=lambda paths, mode: None,
+    PluginLoadingMode=types.SimpleNamespace(ABSOLUTE=0),
+)
 if mode == 'hipdnn':
     sys.exit(hip.main(sys.argv[2:]))
 elif tuned:
@@ -104,7 +112,7 @@ elif tuned:
     sys.argv = sys.argv[1:]
     runpy.run_module(module, run_name='__main__')
 else:
-    serve(pt._request)
+    pt.main(sys.stdout)
 """
 
 
@@ -114,6 +122,8 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
     tmp_path, monkeypatch, validation, fresh
 ):
     work = tmp_path / "work"
+    tuned_plugin = tmp_path / "plugins"
+    tuned_plugin.mkdir()
     log = tmp_path / "requests.jsonl"
     monkeypatch.setenv("TEST_WORKERS_LOG", str(log))
     monkeypatch.setenv("MIOPEN_FIND_MODE", "5")
@@ -128,15 +138,15 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
     }
 
     def launch_child(argv, **kwargs):
-        # Leave cleanup helpers, including Windows taskkill, on the real path.
-        if (
-            len(argv) < 3
-            or argv[:2] != [sys.executable, "-m"]
-            or argv[2] not in modules
-        ):
+        if len(argv) < 3 or argv[:2] != [sys.executable, "-m"]:
             return launch(argv, **kwargs)
-        proc = launch([sys.executable, "-c", _CHILD, *argv[2:]], **kwargs)
-        launches.append((argv[2], proc))
+        child_args = (
+            argv[3:] if argv[2] == "dnn_benchmarking.worker_entry" else argv[2:]
+        )
+        if child_args[0] not in modules:
+            return launch(argv, **kwargs)
+        proc = launch([sys.executable, "-c", _CHILD, *child_args], **kwargs)
+        launches.append((child_args[0], proc))
         return proc
 
     monkeypatch.setattr(worker_process.subprocess, "Popen", launch_child)
@@ -208,6 +218,8 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             "--oracle",
             "-e",
             "1",
+            "--plugin-path",
+            str(tuned_plugin),
             "--warmup",
             "2",
             "--iters",
@@ -249,7 +261,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             graph_path=graph_path,
             graph_name="g",
             engine_id=1,
-            plugin_path=None,
+            plugin_path=tuned_plugin,
             config=config,
             validate=None,
         )
@@ -341,7 +353,7 @@ def dispatch(req):
             time.sleep(60)
         os._exit(17)
     return {'pid': os.getpid()}
-serve(dispatch)
+serve(dispatch, sys.stdout)
 """
     worker = worker_process.WorkerProcess(
         "unused", "test worker", lambda root: dict(os.environ)
@@ -355,3 +367,243 @@ serve(dispatch)
     finally:
         worker.close()
     assert not worker.root.exists()
+
+
+@pytest.fixture
+def worker_module(tmp_path, monkeypatch):
+    pythonpath = [str(tmp_path)]
+    if os.environ.get("PYTHONPATH"):
+        pythonpath.append(os.environ["PYTHONPATH"])
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(pythonpath))
+
+    def install(source):
+        (tmp_path / "fake_worker.py").write_text(source, encoding="utf-8")
+        return "fake_worker"
+
+    return install
+
+
+def test_worker_redirects_startup_and_request_output(worker_module):
+    module = worker_module(
+        """
+import os
+import sys
+os.write(1, b'native startup\\n')
+print('python startup', flush=True)
+from dnn_benchmarking.execution.worker_process import serve
+
+def dispatch(req):
+    os.write(1, b'native dispatch\\n')
+    if req.get('unencodable'):
+        return {'result': object()}
+    return {'pid': os.getpid()}
+
+def main(reply):
+    serve(dispatch, reply)
+    print('clean EOF', flush=True)
+"""
+    )
+    worker = worker_process.WorkerProcess(
+        module, "test worker", lambda _: dict(os.environ)
+    )
+    try:
+        pid = worker.request({}, 10)["pid"]
+        with pytest.raises(worker_process.WorkerError, match="TypeError"):
+            worker.request({"unencodable": True}, 10)
+        assert worker.request({}, 10)["pid"] == pid
+        log = worker.root / "worker.log"
+        assert {"native startup", "python startup", "native dispatch"} <= set(
+            log.read_text().splitlines()
+        )
+        proc = worker._proc
+        worker._stop()
+        assert proc.returncode == 0
+        assert "clean EOF" in log.read_text().splitlines()
+    finally:
+        worker.close()
+
+
+def test_worker_restarts_after_idle_exit(worker_module):
+    module = worker_module(
+        """
+import os
+from dnn_benchmarking.execution.worker_process import serve
+
+def main(reply):
+    serve(lambda req: {'pid': os.getpid()}, reply)
+"""
+    )
+    worker = worker_process.WorkerProcess(
+        module, "test worker", lambda _: dict(os.environ)
+    )
+    try:
+        pid = worker.request({}, 10)["pid"]
+        worker._proc.kill()
+        worker._proc.wait(timeout=10)
+        assert worker.request({}, 10)["pid"] != pid
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("kill", [False, True], ids=["graceful", "timeout"])
+def test_worker_teardown_bounds_unresponsive_child(monkeypatch, kill):
+    worker = worker_process.WorkerProcess("unused", "test worker", lambda _: {})
+    proc = Mock()
+    proc.poll.return_value = None
+    proc.wait.side_effect = subprocess.TimeoutExpired("worker", 5)
+    monkeypatch.setattr(worker, "_proc", proc)
+    terminate = Mock()
+    monkeypatch.setattr(worker_process, "_kill_tree", terminate)
+
+    if kill:
+        with pytest.raises(worker_process.WorkerError, match="timed out"):
+            worker.request({}, 0.01)
+    worker.close()
+
+    assert [wait.kwargs["timeout"] for wait in proc.wait.call_args_list] == (
+        [5] if kill else [15, 5]
+    )
+    terminate.assert_called_once_with(proc)
+    assert not worker.root.exists()
+
+
+@pytest.fixture
+def pytorch_rpc(worker_module, tmp_path):
+    module = worker_module(
+        """
+import os
+import sys
+from types import SimpleNamespace
+
+import numpy as np
+from dnn_benchmarking.cli import pytorch_worker_child as child
+from dnn_benchmarking.common.exceptions import UnsupportedGraphError
+from dnn_benchmarking.reporting.statistics import BenchmarkStats
+from dnn_benchmarking.reporting.suite_results import CorrectnessResult, ProviderEngineResult
+from dnn_benchmarking.validation import ReferenceOutput
+
+def inputs(infos, seed, graph, recipe):
+    if graph['name'] == 'unsupported':
+        raise UnsupportedGraphError('Unsupported ragged layout')
+    return {7: np.arange(4, dtype=np.float32)}
+
+def philox(ctx, provider, dump):
+    if dump.size == 0:
+        return None, CorrectnessResult(False, 0.01, 0.001, error_message='Empty dump')
+    return {3: ReferenceOutput(dump + 2, 3, precision='native')}, None
+
+def row(ctx, role):
+    if ctx.graph_name == 'crash':
+        print('worker crashed', file=sys.stderr, flush=True)
+        os._exit(17)
+    result = ProviderEngineResult('pytorch', None, 'success', role=role)
+    result.ootb.host_stats = BenchmarkStats.from_timings([0.25, 0.5, 0.75])
+    result.ootb.correctness = CorrectnessResult(True, 0.01, 0.001, n_total=4)
+    result.ootb.dispatch = {'sdpa_backend': 'math', 'kernels': [{'name': 'sdpa'}]}
+    result.clocks_after = {'sclk_mhz': 1700}
+    return result, None
+
+child.generate_input_data = inputs
+child.is_amdsmi_available = lambda: False
+child.runner._philox_reference = philox
+child.runner._reference_provider = lambda config, graph: (object(), None)
+child.runner._run_pytorch_row = row
+sys.modules['dnn_benchmarking.execution.pytorch_ops'] = SimpleNamespace(
+    get_unsupported_operations=lambda graph: []
+)
+main = child.main
+"""
+    )
+    config = SuiteConfig(benchmark_work_dir=str(tmp_path), fresh_state=True)
+    worker = PyTorchWorker(config)
+    worker.process._argv[-1] = module
+    try:
+        yield worker, config
+    finally:
+        worker.close()
+
+
+def test_pytorch_worker_inputs_and_unsupported_graph(
+    tmp_path, monkeypatch, pytorch_rpc
+):
+    worker, config = pytorch_rpc
+    path = tmp_path / "backward.json"
+    graph = {"name": "supported", "nodes": [{"type": "SdpaBackwardAttributes"}]}
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    monkeypatch.setitem(_flush_buffers, "hip", object())
+
+    reply = worker.run("inputs", path, config, inputs_path=tmp_path / "inputs.npz")
+
+    assert "hip" not in _flush_buffers
+    assert set(reply["input_data"]) == {7}
+    np.testing.assert_array_equal(reply["input_data"][7], [0, 1, 2, 3])
+
+    graph["name"] = "unsupported"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    with pytest.raises(UnsupportedGraphError):
+        worker.run("inputs", path, config, inputs_path=tmp_path / "inputs.npz")
+    result = suite_runner.run_graph(
+        path,
+        graph,
+        [],
+        config,
+        Reporter(output=io.StringIO()),
+        [suite_runner.isolated_pytorch_plan],
+        pytorch_worker=worker,
+    )
+    assert result.status == "no_engines"
+    assert result.message == "Unsupported ragged layout"
+
+
+def test_pytorch_worker_philox_transfers_dump_and_result(tmp_path, pytorch_rpc):
+    worker, config = pytorch_rpc
+    path = tmp_path / "forward.json"
+    path.write_text("{}", encoding="utf-8")
+
+    reply = worker.run("philox", path, config, dump=np.array([0.5, -0.25]))
+    assert reply["failure"] is None
+    assert reply["outputs"][3].precision == "native"
+    np.testing.assert_array_equal(reply["outputs"][3].host_data(), [2.5, 1.75])
+
+    reply = worker.run("philox", path, config, dump=np.array([]))
+    assert reply["failure"].explicitly_failed
+    assert "outputs" not in reply
+
+
+def test_mixed_suite_preserves_worker_rows_after_mid_suite_crash(tmp_path, pytorch_rpc):
+    worker, config = pytorch_rpc
+    reporter = Reporter(output=io.StringIO())
+
+    def hipdnn_plan(*args):
+        return suite_runner.RuntimePlan(
+            "hipdnn",
+            [1],
+            rows=lambda ctx: [ProviderEngineResult("hipdnn", 1, "success")],
+        )
+
+    for name in ("first", "crash", "last"):
+        graph = {"name": name, "nodes": []}
+        path = tmp_path / f"{name}.json"
+        path.write_text(json.dumps(graph), encoding="utf-8")
+        result = suite_runner.run_graph(
+            path,
+            graph,
+            [],
+            config,
+            reporter,
+            [hipdnn_plan, suite_runner.isolated_pytorch_plan],
+            pytorch_worker=worker,
+        )
+        assert result.status == "ok"
+        hipdnn, pytorch = result.results
+        assert hipdnn.status == "success"
+        if name == "crash":
+            assert pytorch.status == "error"
+            assert "worker crashed" in pytorch.error_message
+            continue
+        row = pytorch.to_dict()
+        assert row["verdict"] == "passed"
+        assert row["ootb"]["host"]["median_ms"] == 0.5
+        assert row["ootb"]["correctness"]["n_total"] == 4
+        assert row["ootb"]["dispatch"]["kernels"] == [{"name": "sdpa"}]
+        assert row["metrics"]["clocks_after"] == {"sclk_mhz": 1700}

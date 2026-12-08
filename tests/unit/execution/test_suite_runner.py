@@ -1641,6 +1641,8 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
 @pytest.mark.parametrize(
     "engine_name, fast, autotune, force",
     [
+        ("MIOPEN_ENGINE", False, False, "0"),
+        ("MIOPEN_ENGINE", True, False, "0"),
         ("MIOPEN_ENGINE_DETERMINISTIC", False, False, "0"),
         ("MIOPEN_ENGINE_DETERMINISTIC", True, False, "0"),
         ("MIOPEN_ENGINE", True, True, "0"),
