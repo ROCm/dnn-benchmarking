@@ -445,19 +445,51 @@ def _heuristic_conv_layouts(
     return (li, lw, lo)
 
 
-def canonical_graph_key(graph: Mapping[str, Any]) -> str:
-    """Structural SHA-256 matching hipDNN's ``GraphContentKey``.
+_GRAPH_CACHE_IGNORE_KEYS = frozenset(
+    {
+        "name",
+        "metadata",
+        "tensors",
+        "nodes",
+        "compute_data_type",
+        "intermediate_data_type",
+        "io_data_type",
+        "preferred_engine_id",
+        "is_override_shape_enabled",
+        "min_required_engine_api_version",
+        "id",
+    }
+)
 
-    Strips top-level ``name`` and ``metadata``, strips tensor and node ``name``
-    fields, remaps tensor UIDs positionally in deterministic node-traversal
-    order (including ``TensorAttributes.ragged_offset_tensor_uid`` while
-    leaving non-UID index fields like ``axis_tensor_uid`` untouched), and
-    ignores top-level ``intermediate_data_type`` on single-node graphs that
-    have no virtual intermediate tensors.
+
+def _is_unset_dtype(value: Any) -> bool:
+    return value is None or str(value).lower() == "unset"
+
+
+def canonical_graph_key(graph: Mapping[str, Any]) -> str:
+    """Structural SHA-256 matching hipDNN's ``GraphContentKey`` field policy.
+
+    Resolves unset per-tensor ``data_type`` (from ``intermediate_data_type`` for
+    virtual tensors or ``io_data_type`` for physical tensors) and unset per-node
+    ``compute_data_type`` (from graph ``compute_data_type``) — matching
+    ``Attributes::fill_from_context()`` — then drops top-level ``(cache_ignore)``
+    fields and ``metadata``. Tensor and node ``name`` fields are stripped, and
+    tensor UIDs (including ``TensorAttributes.ragged_offset_tensor_uid``, while
+    leaving non-UID index fields like ``axis_tensor_uid`` untouched) are remapped
+    in deterministic node-traversal order.
+
+    Note: this key is intentionally slightly stricter on duplicate detection than
+    hipDNN's ``GraphContentKey`` in one respect — it normalizes tensor listing
+    order via node-traversal renumbering, whereas hipDNN compares ``tensors`` in
+    vector order.
     """
     tensors = [t for t in (graph.get("tensors") or []) if isinstance(t, Mapping)]
     tensors_by_uid = {t.get("uid"): t for t in tensors}
     nodes = [n for n in (graph.get("nodes") or []) if isinstance(n, Mapping)]
+
+    graph_compute_dt = graph.get("compute_data_type")
+    graph_interm_dt = graph.get("intermediate_data_type")
+    graph_io_dt = graph.get("io_data_type")
 
     uid_map: Dict[Any, int] = {}
 
@@ -490,6 +522,10 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
         node_copy = {
             k: v for k, v in node.items() if k not in ("name", "inputs", "outputs")
         }
+        if _is_unset_dtype(node_copy.get("compute_data_type")) and not _is_unset_dtype(
+            graph_compute_dt
+        ):
+            node_copy["compute_data_type"] = graph_compute_dt
         node_copy["inputs"] = mapped_in
         node_copy["outputs"] = mapped_out
         norm_nodes.append(node_copy)
@@ -506,18 +542,21 @@ def canonical_graph_key(graph: Mapping[str, Any]) -> str:
         tensor = tensors_by_uid.get(old_uid, {})
         tensor_copy = {k: v for k, v in tensor.items() if k not in ("name", "uid")}
         tensor_copy["uid"] = new_uid
+        if _is_unset_dtype(tensor_copy.get("data_type")):
+            fallback_dt = (
+                graph_interm_dt if bool(tensor_copy.get("virtual")) else graph_io_dt
+            )
+            if not _is_unset_dtype(fallback_dt):
+                tensor_copy["data_type"] = fallback_dt
         if tensor_copy.get("ragged_offset_tensor_uid") is not None:
             tensor_copy["ragged_offset_tensor_uid"] = map_uid(
                 tensor_copy["ragged_offset_tensor_uid"]
             )
         norm_tensors.append(tensor_copy)
 
-    has_virtual = any(bool(t.get("virtual")) for t in tensors)
-    ignored_top = {"name", "metadata", "tensors", "nodes"}
-    if len(nodes) <= 1 and not has_virtual:
-        ignored_top.add("intermediate_data_type")
-
-    body: Dict[str, Any] = {k: v for k, v in graph.items() if k not in ignored_top}
+    body: Dict[str, Any] = {
+        k: v for k, v in graph.items() if k not in _GRAPH_CACHE_IGNORE_KEYS
+    }
     body["nodes"] = norm_nodes
     body["tensors"] = norm_tensors
     canonical = json.dumps(
@@ -710,8 +749,35 @@ def _bn_tensor_layout_str(tensor: Optional[Mapping[str, Any]]) -> str:
         return "NONE"
     dims = [int(d) for d in tensor.get("dims") or ()]
     strides = [int(s) for s in tensor.get("strides") or ()]
-    layout, packed = infer_miopen_layout(dims, strides)
-    return layout if packed else f"{layout}_s{'x'.join(str(s) for s in strides)}"
+    layout, _ = infer_miopen_layout(dims, strides)
+    return layout
+
+
+def _bn_tensor_strides(
+    graph: Mapping[str, Any], node: Mapping[str, Any]
+) -> Tuple[Tuple[int, ...], ...]:
+    """Return ``(x, y/dy, dx)`` stride tuples for BatchNorm collision diagnostics."""
+    tensors = {
+        t.get("uid"): t for t in (graph.get("tensors") or []) if isinstance(t, Mapping)
+    }
+    inputs = node.get("inputs") or {}
+    outputs = node.get("outputs") or {}
+    node_type = str(node.get("type") or "")
+    if node_type == "BatchnormBackwardAttributes":
+        selected = (
+            tensors.get(inputs.get("x_tensor_uid")),
+            tensors.get(inputs.get("dy_tensor_uid")),
+            tensors.get(outputs.get("dx_tensor_uid")),
+        )
+    else:
+        selected = (
+            tensors.get(inputs.get("x_tensor_uid")),
+            tensors.get(outputs.get("y_tensor_uid")),
+        )
+    return tuple(
+        tuple(int(s) for s in (t.get("strides") or ())) if t is not None else ()
+        for t in selected
+    )
 
 
 def miopen_batchnorm_db_key(
@@ -861,8 +927,9 @@ def audit_graphs(
         defaultdict(list)
     )
     all_conv_groups: Dict[str, List[Tuple[GraphEntry, ConvNodeKey]]] = defaultdict(list)
-    bn_groups: Dict[str, List[GraphEntry]] = defaultdict(list)
-
+    bn_groups: Dict[str, List[Tuple[GraphEntry, Tuple[Tuple[int, ...], ...]]]] = (
+        defaultdict(list)
+    )
     audited = 0
     for source, graph in graphs:
         if is_tombstone(graph):
@@ -889,8 +956,7 @@ def audit_graphs(
                 continue
             bn_key = miopen_batchnorm_db_key(graph, node)
             if bn_key is not None and len(nodes) == 1:
-                bn_groups[bn_key].append(entry)
-
+                bn_groups[bn_key].append((entry, _bn_tensor_strides(graph, node)))
     canonical_dups = tuple(
         DuplicateGroup(
             canonical_key=key,
@@ -934,26 +1000,29 @@ def audit_graphs(
     bn_collisions: List[MiopenCollision] = []
     for key, group in sorted(bn_groups.items()):
         if len(group) > 1:
-            canonical_keys = {e.canonical_key for e in group}
-            kind = (
-                "canonical_duplicate"
-                if len(canonical_keys) == 1
-                else "semantic_collision"
-            )
-            reasons = (
-                ("canonical_duplicate",)
-                if kind == "canonical_duplicate"
-                else ("different_graph_attributes",)
-            )
+            canonical_keys = {e.canonical_key for e, _ in group}
+            stride_sigs = {strides for _, strides in group}
+            if len(canonical_keys) == 1:
+                kind = "canonical_duplicate"
+                reasons: Tuple[str, ...] = ("canonical_duplicate",)
+            else:
+                kind = "semantic_collision"
+                bn_reasons: List[str] = []
+                if len(canonical_keys) < len(group):
+                    bn_reasons.append("canonical_duplicate")
+                if len(stride_sigs) > 1:
+                    bn_reasons.append("different_strides")
+                if not any(r != "canonical_duplicate" for r in bn_reasons):
+                    bn_reasons.append("different_graph_attributes")
+                reasons = tuple(bn_reasons)
             bn_collisions.append(
                 MiopenCollision(
                     miopen_key=key,
                     kind=kind,
                     reasons=reasons,
-                    entries=tuple(group),
+                    entries=tuple(e for e, _ in group),
                 )
             )
-
     return IntegrityReport(
         total_graphs=audited,
         unique_canonical_keys=len(canonical_groups),

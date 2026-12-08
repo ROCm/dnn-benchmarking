@@ -190,12 +190,67 @@ def test_canonical_key_catches_name_uid_and_unused_single_node_interm_dtype() ->
     assert report.miopen_conv_collisions[0].kind == "canonical_duplicate"
 
 
-def test_multi_node_graphs_differing_in_intermediate_dtype_are_distinct() -> None:
-    a = _fused_conv_bias_relu()
-    b = copy.deepcopy(a)
-    b["intermediate_data_type"] = "float"
+def test_canonical_key_ignores_graph_level_defaults_when_elements_are_explicit() -> (
+    None
+):
+    # Multi-node graph with explicit tensor/node types: changing top-level
+    # (cache_ignore) defaults does not split the key.
+    fused_a = _fused_conv_bias_relu()
+    fused_b = copy.deepcopy(fused_a)
+    fused_b["intermediate_data_type"] = "float"
+    assert canonical_graph_key(fused_a) == canonical_graph_key(fused_b)
 
-    assert canonical_graph_key(a) != canonical_graph_key(b)
+    # When a virtual tensor leaves data_type unset, intermediate_data_type fills it.
+    fused_unset_a = copy.deepcopy(fused_a)
+    fused_unset_a["tensors"][2]["data_type"] = "unset"
+    fused_unset_b = copy.deepcopy(fused_unset_a)
+    fused_unset_b["intermediate_data_type"] = "float"
+    assert canonical_graph_key(fused_unset_a) != canonical_graph_key(fused_unset_b)
+
+    # Sample matmul with explicit float tensors/node: top-level defaults are cache_ignore.
+    mm_a = json.loads((_REPO / "graphs/sample_matmul.json").read_text(encoding="utf-8"))
+    mm_b = copy.deepcopy(mm_a)
+    mm_b["io_data_type"] = "half"
+    mm_b["compute_data_type"] = "half"
+    assert canonical_graph_key(mm_a) == canonical_graph_key(mm_b)
+
+    # Unset physical tensor or node compute_data_type inherits graph-level default.
+    mm_unset_a = copy.deepcopy(mm_a)
+    mm_unset_a["tensors"][0]["data_type"] = "unset"
+    mm_unset_b = copy.deepcopy(mm_unset_a)
+    mm_unset_b["io_data_type"] = "half"
+    assert canonical_graph_key(mm_unset_a) != canonical_graph_key(mm_unset_b)
+
+    mm_node_unset_a = copy.deepcopy(mm_a)
+    mm_node_unset_a["nodes"][0]["compute_data_type"] = "unset"
+    mm_node_unset_b = copy.deepcopy(mm_node_unset_a)
+    mm_node_unset_b["compute_data_type"] = "half"
+    assert canonical_graph_key(mm_node_unset_a) != canonical_graph_key(mm_node_unset_b)
+
+
+def test_batchnorm_non_packed_strides_collide_with_different_strides_reason() -> None:
+    bn_a = json.loads(
+        (_REPO / "graphs/sample_batchnorm_inference.json").read_text(encoding="utf-8")
+    )
+    bn_b = copy.deepcopy(bn_a)
+    x_uid = bn_a["nodes"][0]["inputs"]["x_tensor_uid"]
+    y_uid = bn_a["nodes"][0]["outputs"]["y_tensor_uid"]
+    for t in bn_a["tensors"]:
+        if t["uid"] in (x_uid, y_uid):
+            t["strides"] = [55, 16, 4, 1]
+    for t in bn_b["tensors"]:
+        if t["uid"] in (x_uid, y_uid):
+            t["strides"] = [103, 16, 4, 1]
+
+    assert miopen_batchnorm_db_key(bn_a, bn_a["nodes"][0]) == miopen_batchnorm_db_key(
+        bn_b, bn_b["nodes"][0]
+    )
+    report = audit_graphs([("bn_a.json", bn_a), ("bn_b.json", bn_b)])
+    assert report.has_errors()
+    assert len(report.miopen_bn_collisions) == 1
+    collision = report.miopen_bn_collisions[0]
+    assert collision.kind == "semantic_collision"
+    assert "different_strides" in collision.reasons
 
 
 def test_miopen_conv_semantic_collision_caught_even_when_canonical_keys_differ() -> (
