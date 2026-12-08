@@ -4,6 +4,7 @@
 """rocKE runtime on a live gfx950: real rocKE launches, timed and validated."""
 
 import io
+import json
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -75,15 +76,15 @@ def test_rocke_rows_launch_hipdnn_kernels_and_match_pytorch(rocke_gfx950) -> Non
         assert row.ootb.gpu_kernel_stats.median_ms > 0
 
 
-def test_hipdnn_and_rocke_rows_share_one_graph_run(hipdnn, rocke_gfx950) -> None:
-    """``--runtime hipdnn,rocke``: both row sets in one process and one result.
-
-    ``hipdnn`` comes first in the signature so hipDNN binds HIP before torch
-    loads, as ``start_runtime`` does.
-    """
+def test_hipdnn_and_rocke_rows_share_one_graph_run(
+    hipdnn, rocke_gfx950, tmp_path
+) -> None:
+    """Both runtimes emit rows in one result with a PyTorch reference."""
     from dnn_benchmarking.cli.runtimes import start_runtime
 
     graph = sdpa_graph(b=1, hq=32, hkv=8, s=512, d=128)
+    path = tmp_path / "both.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
     infos = GraphLoader().extract_tensor_info(graph)
     config = SuiteConfig(
         runtime="hipdnn,rocke",
@@ -95,12 +96,14 @@ def test_hipdnn_and_rocke_rows_share_one_graph_run(hipdnn, rocke_gfx950) -> None
 
     with ExitStack() as resources:
         result = start_runtime(config, Reporter(output=io.StringIO()), resources)(
-            Path("both.json"), graph, infos
+            path, graph, infos
         )
 
     assert result.status == "ok", (result.error, result.message)
     rows = [(r.runtime, r.role, r.engine_name, r.verdict) for r in result.results]
-    assert [r[:2] for r in rows].count(("pytorch", "reference")) == 1, rows
+    references = [r for r in result.results if r.role == "reference"]
+    assert len(references) == 1 and references[0].runtime == "pytorch", rows
+    assert references[0].status == "success", references[0].error_message
     assert ("hipdnn", "engine", "hipkernel:Gfx950AttentionDense", "passed") in rows
     rocke = [r for r in rows if r[0] == "rocke"]
     assert rocke and all(r[3] == "passed" for r in rocke), rocke

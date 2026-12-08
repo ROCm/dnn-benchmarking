@@ -1496,6 +1496,7 @@ def test_per_engine_handle_loads_only_that_rows_plugin(fake, monkeypatch):
             PluginLoadingMode=SimpleNamespace(ABSOLUTE="abs"),
             set_engine_plugin_paths=lambda paths, mode: calls.append((paths, mode)),
             Handle=make_handle,
+            destroy_handle=lambda handle: None,
         ),
     )
     a, b = Path("/a"), Path("/b")
@@ -1696,6 +1697,48 @@ def test_explicit_engine_overlap_is_rejected(selected, excluded):
             SuiteConfig(**kwargs)
     else:
         SuiteConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "engine_name, fast, autotune, force",
+    [
+        ("MIOPEN_ENGINE", False, False, "0"),
+        ("MIOPEN_ENGINE", True, False, "0"),
+        ("MIOPEN_ENGINE_DETERMINISTIC", False, False, "0"),
+        ("MIOPEN_ENGINE_DETERMINISTIC", True, False, "0"),
+        ("MIOPEN_ENGINE", True, True, "0"),
+        ("MIOPEN_ENGINE", False, False, "1"),
+    ],
+)
+def test_miopen_reuse_modes_keep_parent_find_db(
+    fake, tmp_path, monkeypatch, engine_name, fast, autotune, force
+):
+    from dnn_benchmarking.cli.parser import parse_engine_id
+
+    engine = parse_engine_id(engine_name)
+    db = tmp_path / "gpu.ufdb.txt"
+    db.write_text("saved find")
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path))
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", force)
+    build = suite_runner.Executor.prepare
+    seen = []
+
+    def prepare(self, *args, **kwargs):
+        seen.append((Path(os.environ["MIOPEN_USER_DB_PATH"]) / db.name).read_text())
+        return build(self, *args, **kwargs)
+
+    monkeypatch.setattr(suite_runner.Executor, "prepare", prepare)
+    plugin = tmp_path / "plugin.so"
+    plugin.touch()
+    graph, _ = _run(
+        handle=_Handle({engine: engine_name}),
+        engine_filter=[engine],
+        fast=fast,
+        autotune=autotune,
+        plugin_paths=[plugin],
+    )
+    assert [r.status for r in graph.results] == ["success"]
+    assert seen == ["saved find"]
 
 
 def test_stall_failure_remeasures_every_engine_of_the_graph_unstalled(fake):

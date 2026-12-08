@@ -2706,3 +2706,49 @@ def test_pull_provider_artifacts_includes_sibling_test_descriptors(
         prod.relative_to(rl).as_posix(),
         test_desc.relative_to(rl).as_posix(),
     }
+
+
+def test_resolve_hipdnn_bindings_layout_prefers_relocated(setup_env, tmp_path) -> None:
+    """The relocated RFC0019 layout is preferred when present."""
+    relocated = tmp_path / "bindings" / "python" / "hipdnn-frontend"
+    relocated.mkdir(parents=True)
+    (relocated / "CMakeLists.txt").write_text("")
+    legacy = tmp_path / "projects" / "hipdnn" / "python" / "frontend_bindings"
+    legacy.mkdir(parents=True)
+    (legacy / "CMakeLists.txt").write_text("")
+
+    source, build_root, pack_script = setup_env.Setup._resolve_hipdnn_bindings_layout(
+        tmp_path
+    )
+
+    assert source == relocated
+    assert build_root == relocated / "build"
+    assert pack_script == relocated / "pack_frontend_wheel.py"
+
+
+def test_resolve_hipdnn_bindings_layout_falls_back_to_legacy(
+    setup_env, tmp_path
+) -> None:
+    """Older rocm-libraries pins still resolve the legacy projects/hipdnn/python layout."""
+    legacy = tmp_path / "projects" / "hipdnn" / "python"
+    (legacy / "frontend_bindings").mkdir(parents=True)
+    (legacy / "frontend_bindings" / "CMakeLists.txt").write_text("")
+
+    source, build_root, pack_script = setup_env.Setup._resolve_hipdnn_bindings_layout(
+        tmp_path
+    )
+
+    assert source == legacy / "frontend_bindings"
+    assert build_root == legacy / "build"
+    assert pack_script == legacy / "frontend_wheel_package" / "pack_frontend_wheel.py"
+
+
+def test_resolve_hipdnn_bindings_layout_fails_when_missing(setup_env, tmp_path) -> None:
+    """Missing bindings fail cleanly and name both expected paths."""
+    with pytest.raises(SystemExit):
+        setup_env.Setup._resolve_hipdnn_bindings_layout(tmp_path)
+
+
+def test_rocm_libraries_sparse_dirs_includes_relocated_bindings(setup_env) -> None:
+    """Sparse checkouts fetch bindings/python/hipdnn-frontend."""
+    assert "bindings/python/hipdnn-frontend" in setup_env.ROCM_LIBRARIES_SPARSE_DIRS

@@ -16,7 +16,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
-from ..common.work_dir import env_switch_on, ootb_state, tuned_state, work_dir
+from ..common.work_dir import (
+    MIOPEN_FIND_ENV,
+    env_switch_on,
+    kept_state,
+    work_dir,
+)
 from ..config.benchmark_config import (
     INPUT_RECIPE_VERSION,
     RuntimeName,
@@ -43,14 +48,14 @@ WRITE_INTERVAL_S = 10.0
 
 #: Seconds a SIGTERM'd run gets to write its partial file before a forced exit.
 SIGTERM_GRACE_S = 30.0
-
-#: Variables that decide hipDNN kernel selection; recorded for oracle/autotune.
+#: Variables that control selection in the suite process.
 _SELECTION_ENV = (
     "HIPDNN_DISABLE_EXACT_ENGINE_CACHE",
     "HIPDNN_CACHE_DIR",
     "HIPDNN_DISABLE_CACHE",
     "HIPDNN_FORCE_BENCHMARKING",
     "MIOPEN_USER_DB_PATH",
+    *MIOPEN_FIND_ENV,
     "MIOPEN_CUSTOM_CACHE_DIR",
 )
 
@@ -119,6 +124,17 @@ def run_suite_cli(
     except ValueError as e:
         reporter.error(str(e))
         return 2
+    if tuned_child:
+        config.tuned_child_inputs = getattr(args, "internal_inputs", None)
+    if (
+        config.oracle
+        and RuntimeName.HIPDNN in config.runtimes
+        and env_switch_on("HIPDNN_FORCE_BENCHMARKING")
+    ):
+        reporter.error(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
+        return 2
 
     output_path: Optional[Path] = args.output
     if output_path is not None:
@@ -163,6 +179,11 @@ def run_suite_cli(
             _apply_tuning_environment(config, reporter)
             if config.oracle:
                 _warn_oracle(reporter)
+        for name in MIOPEN_FIND_ENV:
+            if name in os.environ:
+                reporter.warning(
+                    f"MIOpen Find policy: inherited {name}={os.environ[name]!r}"
+                )
 
         # Initialise amdsmi before start_runtime() imports torch: on ROCm,
         # importing torch first can load a bundled libamd_smi that makes
@@ -308,8 +329,7 @@ def _run_suite(
 ) -> int:
     """Run every graph, writing results as it goes; return the exit code."""
     environment = collect_environment_info()
-    if config.oracle or config.autotune:
-        environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
     run_config = _run_config(config)
     total = len(graph_paths)
     reporter.print_suite_header(environment, run_config, total)
@@ -439,24 +459,10 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
 
 
 def _warn_oracle(reporter: Reporter) -> None:
-    """State what the tuned run does, and warn when the environment overrides
-    the knob. The OOTB plans run on the OOTB selection state, which no tuned
-    run writes, so no tuned ranking can reach them."""
+    """Describe the fresh tuned child and its benchmarking knob."""
     reporter.info(
-        "--oracle: each engine gets a tuned run in a child, built with "
-        "global.benchmarking=1 (kernel ingestor and MIOpen sample kernels; other "
-        "engines re-measure the OOTB plan), on the kept tuned state of the work "
-        "dir"
+        "--oracle: each tuned hipDNN pass runs in a fresh process with global.benchmarking=1"
     )
-    forced = os.environ.get("HIPDNN_FORCE_BENCHMARKING")
-    if forced is not None:
-        # Providers apply the variable as override.value_or(knob): it wins over
-        # the tuned plan's knob and also reaches the OOTB plan.
-        reporter.warning(
-            f"--oracle with HIPDNN_FORCE_BENCHMARKING={forced} in the environment: "
-            "it overrides the global.benchmarking knob for the OOTB and the tuned "
-            "plan, so the two may not differ"
-        )
 
 
 def _apply_pytorch_environment(
@@ -484,25 +490,27 @@ def _apply_pytorch_environment(
 
 
 def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
-    """State where this run's hipDNN cache and MIOpen user database are (set by
-    ``cli.main``), and the tuned state that ``--oracle`` tuned runs use. The
-    label follows the paths in effect, so a tuned child reports them right."""
+    """Report the suite process's selection state and the oracle state."""
     work = work_dir(config.benchmark_work_dir)
-    tuned = tuned_state(work)
     cache = os.environ.get("HIPDNN_CACHE_DIR")
     user_db = os.environ.get("MIOPEN_USER_DB_PATH")
     kept = {
-        tuned.env()["HIPDNN_CACHE_DIR"]: "tuned, kept across commands",
-        ootb_state(work).env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
+        str(
+            kept_state(work, runtime, tuned=tuned).hipdnn_cache
+        ): f"{'tuned' if tuned else 'OOTB'} {runtime}, kept across commands"
+        for runtime in ("hipdnn", "pytorch")
+        for tuned in (False, True)
     }
     in_effect = kept.get(
         cache or "", "created empty for this command, removed after it"
     )
-    oracle = (
-        f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
-        if config.oracle
-        else ""
-    )
+    oracle = ""
+    if config.oracle:
+        oracle = (
+            "; --oracle tuned runs use fresh state"
+            if config.fresh_state
+            else f"; --oracle tuned runs use separate runtime state under {work / 'tuned'}"
+        )
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
         f"({in_effect}){oracle}"
