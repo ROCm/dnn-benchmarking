@@ -168,6 +168,8 @@ class TimingInfo:
     fallback_reason: Optional[str] = None
     launch_mode: str = "raw"
     requested_warmup_iters: Optional[int] = None
+    requested_warmup_ms: Optional[float] = None
+    warmup_time_ms: Optional[float] = None
     flush_method: Optional[str] = None
     flush_bytes: Optional[int] = None
     rotated_buffers: int = 1
@@ -187,6 +189,8 @@ class TimingInfo:
             fallback_reason=m.fallback_reason,
             launch_mode=getattr(m, "launch_mode", "raw"),
             requested_warmup_iters=getattr(m, "requested_warmup_iters", None),
+            requested_warmup_ms=getattr(m, "requested_warmup_ms", None),
+            warmup_time_ms=getattr(m, "warmup_time_ms", None),
             flush_method=getattr(m, "flush_method", None),
             flush_bytes=getattr(m, "flush_bytes", None),
             rotated_buffers=getattr(m, "rotated_buffers", 1),

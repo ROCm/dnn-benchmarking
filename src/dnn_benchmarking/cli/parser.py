@@ -305,6 +305,18 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_type=int,
     ),
     CliOption(
+        flags=("--warmup-ms",),
+        dest="warmup_ms",
+        group="Run",
+        parser_type=_at_least(float, 0),
+        default=_default(SuiteConfig, "warmup_ms"),
+        metavar="MS",
+        help="minimum device warmup time per engine in ms (0 = fixed --warmup count)",
+        config_key="warmup_ms",
+        config_kind=ConfigKind.SCALAR,
+        config_type=float,
+    ),
+    CliOption(
         flags=("--iters", "-i"),
         dest="iters",
         group="Run",

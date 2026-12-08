@@ -119,7 +119,11 @@ def test_zero_warmup_still_primes_before_first_gated_enqueue(monkeypatch) -> Non
     log: List[str] = []
     _install_fake_hip(monkeypatch, log)
 
-    m = measure(_enqueue(log), stream=7, policy=TimingPolicy(warmup_iters=0, iters=2))
+    m = measure(
+        _enqueue(log),
+        stream=7,
+        policy=TimingPolicy(warmup_iters=0, warmup_ms=0.0, iters=2),
+    )
 
     first_arm = log.index("arm")
     assert log.index("enqueue") < first_arm
@@ -139,7 +143,7 @@ def test_warmups_run_the_timed_path_and_are_discarded(monkeypatch) -> None:
     m = measure(
         _enqueue(log),
         stream=7,
-        policy=TimingPolicy(warmup_iters=3, iters=2, cache_mode="cold"),
+        policy=TimingPolicy(warmup_iters=3, warmup_ms=0.0, iters=2, cache_mode="cold"),
     )
 
     priming = log.index("enqueue")
@@ -227,7 +231,7 @@ def test_events_mode_times_exactly_one_enqueue(monkeypatch) -> None:
     m = measure(
         _enqueue(log, clock, ms=2.0),
         stream=7,
-        policy=TimingPolicy(warmup_iters=1, iters=3),
+        policy=TimingPolicy(warmup_iters=1, warmup_ms=0.0, iters=3),
     )
 
     assert m.mode == "events"
@@ -288,7 +292,7 @@ def test_cold_flushes_before_every_events_mode_iteration(monkeypatch, backend) -
     m = measure(
         _enqueue(log),
         stream=7,
-        policy=TimingPolicy(warmup_iters=3, iters=2, cache_mode="cold"),
+        policy=TimingPolicy(warmup_iters=3, warmup_ms=0.0, iters=2, cache_mode="cold"),
         timer=backend,
     )
 
@@ -324,7 +328,10 @@ def test_first_call_ms_covers_first_enqueue_and_its_sync(monkeypatch, backend) -
         monkeypatch.setattr(fake, "hip_device_synchronize", device_sync)
 
     m = measure(
-        enqueue, stream=7, policy=TimingPolicy(warmup_iters=2, iters=1), timer=backend
+        enqueue,
+        stream=7,
+        policy=TimingPolicy(warmup_iters=2, warmup_ms=0.0, iters=1),
+        timer=backend,
     )
 
     assert m.first_call_ms == pytest.approx(50.0)
@@ -409,7 +416,7 @@ def test_host_sync_in_torch_enqueue_falls_back_to_events(monkeypatch) -> None:
     m = measure(
         enqueue,
         stream=7,
-        policy=TimingPolicy(warmup_iters=0, iters=2),
+        policy=TimingPolicy(warmup_iters=0, warmup_ms=0.0, iters=2),
         torch_stream=object(),
     )
 
@@ -483,7 +490,7 @@ def test_async_torch_enqueue_stays_staged(monkeypatch) -> None:
     m = measure(
         _enqueue(log),
         stream=7,
-        policy=TimingPolicy(warmup_iters=0, iters=1),
+        policy=TimingPolicy(warmup_iters=0, warmup_ms=0.0, iters=1),
         torch_stream=object(),
     )
 
@@ -651,7 +658,7 @@ def test_block_timing_follows_rocke_protocol(monkeypatch) -> None:
     m = measure(
         _enqueue(log, clock, ms=0.5),
         stream=7,
-        policy=TimingPolicy(warmup_iters=2, iters=2, timing_block=4),
+        policy=TimingPolicy(warmup_iters=2, warmup_ms=0.0, iters=2, timing_block=4),
     )
 
     assert "arm" not in log

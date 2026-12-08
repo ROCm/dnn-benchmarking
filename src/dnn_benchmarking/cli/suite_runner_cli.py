@@ -15,8 +15,19 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
-from ..common.pytorch_tuning import apply_pytorch_environment
-from ..common.work_dir import env_switch_on, ootb_state, tuned_state, work_dir
+from ..common.pytorch_tuning import (
+    _DEFAULT_ENV as PYTORCH_OOTB_ENV,
+    apply_pytorch_environment,
+)
+from ..common.work_dir import (
+    env_switch_on,
+    miopen_mode_overrides,
+    miopen_selection_mode_tag,
+    ootb_state,
+    state_runtime_for,
+    tuned_state,
+    work_dir,
+)
 from ..config.benchmark_config import (
     INPUT_RECIPE_VERSION,
     RuntimeName,
@@ -24,6 +35,7 @@ from ..config.benchmark_config import (
     ReferenceProviderName,
     SuiteConfig,
 )
+from ..execution.pytorch_worker import needs_isolated_pytorch, worker_selection_state
 from ..graph.loader import GraphLoader
 from ..metrics.gpu_smi import is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
@@ -44,7 +56,7 @@ WRITE_INTERVAL_S = 10.0
 #: Seconds a SIGTERM'd run gets to write its partial file before a forced exit.
 SIGTERM_GRACE_S = 30.0
 
-#: Variables that decide hipDNN kernel selection; recorded for oracle/autotune.
+#: Variables that decide hipDNN/MIOpen kernel selection; always recorded.
 _SELECTION_ENV = (
     "HIPDNN_DISABLE_EXACT_ENGINE_CACHE",
     "HIPDNN_CACHE_DIR",
@@ -52,6 +64,8 @@ _SELECTION_ENV = (
     "HIPDNN_FORCE_BENCHMARKING",
     "MIOPEN_USER_DB_PATH",
     "MIOPEN_CUSTOM_CACHE_DIR",
+    "MIOPEN_FIND_MODE",
+    "MIOPEN_FIND_ENFORCE",
 )
 
 
@@ -155,6 +169,7 @@ def run_suite_cli(
     # exists.
     with ExitStack() as resources:
         _report_selection_state(config, reporter)
+        _warn_miopen_mode_overrides(config, reporter)
         if config.fast:
             reporter.info("--fast: one process, one handle for every graph")
         _warn_ignored_options(config, reporter)
@@ -163,7 +178,6 @@ def run_suite_cli(
             _apply_tuning_environment(config, reporter)
             if config.oracle:
                 _warn_oracle(reporter)
-
         # Initialise amdsmi before start_runtime() imports torch: on ROCm,
         # importing torch first can load a bundled libamd_smi that makes
         # amdsmi_get_processor_handles() return empty.
@@ -225,6 +239,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
             else None
         ),
         "warmup_iters": config.warmup_iters,
+        "warmup_ms": config.warmup_ms,
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
         "cache_mode": config.cache_mode,
@@ -307,8 +322,7 @@ def _run_suite(
 ) -> int:
     """Run every graph, writing results as it goes; return the exit code."""
     environment = collect_environment_info()
-    if config.oracle or config.autotune:
-        environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
     run_config = _run_config(config)
     total = len(graph_paths)
     reporter.print_suite_header(environment, run_config, total)
@@ -464,12 +478,31 @@ def _apply_pytorch_environment(
     """Set PyTorch's kernel-selection controls when PyTorch is timed or used.
 
     Must run before the first PyTorch conv or SDPA call. A replaced shell
-    value is a warning, so ``--quiet`` still shows it.
+    value is a warning, so ``--quiet`` still shows it. When PyTorch runs in an
+    isolated worker process, do not mutate the hipDNN parent's environment.
     """
     if not (
         RuntimeName.PYTORCH in config.runtimes
         or config.validation.provider is ReferenceProviderName.PYTORCH
     ):
+        return
+    if needs_isolated_pytorch(config) and not tuned:
+        effective = dict(PYTORCH_OOTB_ENV)
+        replaced = {
+            name: os.environ[name]
+            for name, value in effective.items()
+            if os.environ.get(name, value) != value
+        }
+        for name, old in replaced.items():
+            reporter.warning(
+                f"PyTorch kernel selection: {name}={old!r} from the environment is "
+                f"replaced with {name}={effective[name]!r} in the isolated worker"
+            )
+        settings = ", ".join(f"{k}={v}" for k, v in effective.items())
+        notes = ["isolated worker process"]
+        if config.oracle:
+            notes.append("tuned runs use an isolated subprocess")
+        reporter.info(f"PyTorch kernel selection: {settings}; {'; '.join(notes)}")
         return
     effective, replaced = apply_pytorch_environment(tuned=tuned)
     for name, old in replaced.items():
@@ -482,29 +515,54 @@ def _apply_pytorch_environment(
     reporter.info(f"PyTorch kernel selection: {settings}{tuned_note}")
 
 
+def _warn_miopen_mode_overrides(config: SuiteConfig, reporter: Reporter) -> None:
+    """Warn when MIOPEN_FIND_MODE or MIOPEN_FIND_ENFORCE is inherited."""
+    overrides = miopen_mode_overrides()
+    if not overrides:
+        return
+    pairs = ", ".join(f"{k}={v}" for k, v in overrides.items())
+    if config.fresh_state:
+        where = "a new, empty selection state (--fresh-state)"
+    else:
+        tag = miopen_selection_mode_tag()
+        where = f"isolated mode subdirectory '{tag}'"
+    reporter.warning(
+        f"MIOpen environment override active ({pairs}); selection state uses "
+        f"{where} so default runs are unaffected"
+    )
+
+
 def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
     """State where this run's hipDNN cache and MIOpen user database are (set by
     ``cli.main``), and the tuned state that ``--oracle`` tuned runs use. The
     label follows the paths in effect, so a tuned child reports them right."""
     work = work_dir(config.benchmark_work_dir)
-    tuned = tuned_state(work)
+    runtime = state_runtime_for(config.runtimes)
+    mode_tag = miopen_selection_mode_tag()
+    tuned = tuned_state(work, runtime=runtime, mode_tag=mode_tag)
+    ootb = ootb_state(work, runtime=runtime, mode_tag=mode_tag)
     cache = os.environ.get("HIPDNN_CACHE_DIR")
     user_db = os.environ.get("MIOPEN_USER_DB_PATH")
     kept = {
         tuned.env()["HIPDNN_CACHE_DIR"]: "tuned, kept across commands",
-        ootb_state(work).env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
+        ootb.env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
     }
     in_effect = kept.get(
         cache or "", "created empty for this command, removed after it"
     )
-    oracle = (
-        f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
-        if config.oracle
-        else ""
-    )
+    extras: List[str] = []
+    if needs_isolated_pytorch(config):
+        if config.fresh_state:
+            extras.append("PyTorch worker uses a separate empty selection state")
+        else:
+            pt_state = worker_selection_state(config)
+            extras.append(f"PyTorch worker uses {pt_state.miopen_user_db}")
+    if config.oracle:
+        extras.append(f"--oracle tuned runs use {work / 'tuned'}")
+    suffix = f"; {'; '.join(extras)}" if extras else ""
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
-        f"({in_effect}){oracle}"
+        f"({in_effect}){suffix}"
     )
 
 

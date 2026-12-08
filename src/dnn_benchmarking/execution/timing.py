@@ -69,6 +69,8 @@ class Measurement:
     timing_block: int = 1
     launch_mode: str = "raw"
     requested_warmup_iters: Optional[int] = None
+    requested_warmup_ms: Optional[float] = None
+    warmup_time_ms: Optional[float] = None
     flush_method: Optional[str] = None
     flush_bytes: Optional[int] = None
     rotated_buffers: int = 1
@@ -806,9 +808,27 @@ def measure(
     host_ms: List[float] = []
     total_ms = 0.0
     capped = False
+    warmup_done = primed
+    warmup_kernel_ms = 0.0
+    warmup_wall_start = time.perf_counter()
     try:
-        for _ in range(primed, policy.warmup_iters):
-            iteration()
+        while warmup_done < policy.max_warmup_iters:
+            need_iters = warmup_done < policy.warmup_iters
+            if not need_iters:
+                if policy.warmup_ms <= 0.0:
+                    break
+                if warmup_kernel_ms >= policy.warmup_ms:
+                    break
+                if (
+                    cold
+                    and (time.perf_counter() - warmup_wall_start) * 1000.0
+                    >= policy.warmup_ms
+                ):
+                    break
+            _, w_kernel = iteration()
+            warmup_done += 1
+            if w_kernel > 0.0:
+                warmup_kernel_ms += w_kernel
         while len(kernel_ms) < policy.iters or total_ms < policy.min_time_ms:
             if len(kernel_ms) >= policy.max_iters:
                 capped = True
@@ -827,12 +847,14 @@ def measure(
         mode="staged" if staged is not None else "events",
         timer=timer,
         cache_mode=policy.cache_mode,
-        warmup_iters=max(primed, policy.warmup_iters),
+        warmup_iters=warmup_done,
         first_call_ms=first_call_ms,
         capped=capped,
         fallback_reason=reason,
         launch_mode=launch_mode,
         requested_warmup_iters=policy.warmup_iters,
+        requested_warmup_ms=policy.warmup_ms,
+        warmup_time_ms=warmup_kernel_ms,
         flush_method=flush_method,
         flush_bytes=flush_bytes,
         rotated_buffers=rotated_buffers,
@@ -873,6 +895,20 @@ def _measure_blocks(
     host_ms: List[float] = []
     total_ms = 0.0
     capped = False
+    warmup_kernel_ms = 0.0
+    if policy.warmup_ms > 0.0:
+        while untimed < policy.max_warmup_iters and warmup_kernel_ms < policy.warmup_ms:
+            batch = max(1, min(block, policy.max_warmup_iters - untimed))
+            events.start()
+            for _ in range(batch):
+                enqueue()
+            events.stop()
+            elapsed = events.elapsed_ms()
+            if after_iteration is not None:
+                after_iteration()
+            untimed += batch
+            if elapsed > 0.0:
+                warmup_kernel_ms += elapsed
     discard_first = True
     while len(kernel_ms) < policy.iters or total_ms < policy.min_time_ms:
         if len(kernel_ms) >= policy.max_iters:
@@ -913,6 +949,8 @@ def _measure_blocks(
         timing_block=block,
         launch_mode=launch_mode,
         requested_warmup_iters=policy.warmup_iters,
+        requested_warmup_ms=policy.warmup_ms,
+        warmup_time_ms=warmup_kernel_ms,
         flush_method="rotate" if rotated_buffers > 1 else None,
         flush_bytes=rotated_bytes if rotated_buffers > 1 else None,
         rotated_buffers=rotated_buffers,

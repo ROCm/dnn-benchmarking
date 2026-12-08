@@ -40,6 +40,8 @@ def test_cli_smoke(
             str(broken),
             "--warmup",
             "1",
+            "--warmup-ms",
+            "0",
             "--iters",
             "3",
             "--validate",

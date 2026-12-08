@@ -39,7 +39,7 @@ def test_kept_state_replaces_inherited_paths_and_outlives_the_command(
 
     assert _configure(tmp_path, tuned=tuned) == []
 
-    root = tmp_path / ("tuned" if tuned else "ootb")
+    root = tmp_path / ("tuned" if tuned else "ootb") / "hipdnn"
     hipdnn_cache, user_db = _state()
     assert (hipdnn_cache, user_db) == (root / "hipdnn-cache", root / "miopen-user-db")
     (user_db / "record.ufdb.txt").write_text("find result")
@@ -118,7 +118,11 @@ def test_a_tuned_child_keeps_the_compile_caches_its_parent_exported(
     assert os.environ["MIOPEN_CUSTOM_CACHE_DIR"] == (
         kernels if replaced else "/user/kernels"
     )
-    expected_state = tmp_path / ("tuned" if tuned_child else "ootb")
+    expected_state = (
+        tmp_path
+        / ("tuned" if tuned_child else "ootb")
+        / ("pytorch" if tuned_child else "hipdnn")
+    )
     assert _state()[0].parent == expected_state
 
 
@@ -134,7 +138,7 @@ def test_benchmarking_forced_by_the_environment_runs_on_the_tuned_state(
 
     _configure_work_dir(_args(tmp_path), tuned_child=False)
 
-    assert _state()[0].parent == tmp_path / root
+    assert _state()[0].parent == tmp_path / root / "hipdnn"
 
 
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX uid fallback")
@@ -170,7 +174,7 @@ def test_the_default_work_dir_is_resolved_before_xdg_cache_home_changes(
     work = tmp_path / "xdg" / "dnn-benchmark" / "work"
     assert args.benchmark_work_dir == work
     assert work_dir(str(args.benchmark_work_dir)) == work
-    assert _state()[0] == work / "ootb" / "hipdnn-cache"
+    assert _state()[0] == work / "ootb" / "hipdnn" / "hipdnn-cache"
 
 
 def test_unusable_work_dir_names_it(tmp_path: Path) -> None:
