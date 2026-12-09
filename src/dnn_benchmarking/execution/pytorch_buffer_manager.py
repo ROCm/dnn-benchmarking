@@ -116,7 +116,7 @@ class PyTorchCudaBufferManager:
                 continue
             source = torch.from_numpy(np.asarray(data))
             if tuple(source.shape) != tuple(tensor.shape):
-                tensor.copy_(source)  # broadcast copy
+                tensor.copy_(source)
                 continue
             # A host-to-device copy_ that changes the dtype (float32 -> bfloat16
             # or fp8) converts on the host first. Copying in blocks keeps that

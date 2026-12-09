@@ -129,10 +129,6 @@ _S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 TagQuery = Mapping[str, FrozenSet[str]]
 
 
-# ---------------------------------------------------------------------------
-# Keys and tags
-
-
 def geometry_key(graph: Mapping[str, Any]) -> str:
     """Return the object key: sha256 of the graph without ``name``/``metadata``.
 
@@ -275,10 +271,6 @@ def select_by_tags(paths: Iterable[str], query: TagQuery) -> List[str]:
         if not isinstance(graph, dict) or matches(graph.get("metadata"), query):
             selected.append(path)
     return selected
-
-
-# ---------------------------------------------------------------------------
-# S3 store source
 
 
 def is_store_url(text: str) -> bool:

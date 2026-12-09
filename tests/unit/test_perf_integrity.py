@@ -121,9 +121,6 @@ def _write_suite(tmp_path: Path, fname: str, graphs, **cfg) -> str:
     return str(out)
 
 
-# --- Compare compatibility, validation completeness, and exact thresholds ---
-
-
 def test_compare_excludes_mixed_timing_modes_by_default(tmp_path, capsys) -> None:
     a = _write_suite(
         tmp_path, "a.json", [("g", "id", [_row("E", 0.08, mode="staged")])]
@@ -141,7 +138,6 @@ def test_compare_excludes_mixed_timing_modes_by_default(tmp_path, capsys) -> Non
     assert "mixed timing" in report["pairs"][0]["label"]
     assert "mixed timing" in cap.err
 
-    # Explicit --allow-mismatch permits scoring the pair.
     code_allowed = compare.main([a, b, "--allow-mismatch", "--json"])
     report_allowed = json.loads(capsys.readouterr().out)
     assert code_allowed == 1
@@ -290,9 +286,6 @@ def test_reporter_refuses_vs_best_across_mixed_modes() -> None:
     assert "1.00x" not in text
 
 
-# --- AITER guards, AMD SMI handle/in-run telemetry, signal restore, fresh oracle ---
-
-
 def _sdpa(**kw) -> DenseSdpa:
     defaults = dict(
         data_type="bfloat16",
@@ -346,7 +339,6 @@ def test_aiter_asymmetric_gqa_decode_excluded_from_ck_and_asm_v3() -> None:
     assert "ck" not in names950 and "asm_v3" not in names950
     assert "opus" in names950 and "auto" in names950
 
-    # Symmetric width or Sq=2 remains enabled.
     sym = _sdpa(seqlen_q=1, head_size_qk=128, head_size_v=128)
     assert "ck" in [b.name for b in aiter_sdpa.backend_rows(sym, dev942)]
     sq2 = _sdpa(seqlen_q=2, head_size_qk=192, head_size_v=128)
@@ -372,7 +364,6 @@ def test_unresolved_pre_init_amdsmi_handle_is_not_pinned_forever(monkeypatch) ->
     # Before HIP init, BDF is unavailable -> None, not cached permanently.
     monkeypatch.setattr(gpu_smi, "_hip_device_bdf", lambda _i: None)
     assert gpu_smi.GpuSmiProbe()._handle is None
-    # After HIP init, BDF resolves -> h1!
     monkeypatch.setattr(gpu_smi, "_hip_device_bdf", lambda _i: "0000:0c:00")
     assert gpu_smi.GpuSmiProbe()._handle == "h1"
     gpu_smi._handle_for.cache_clear()
@@ -579,9 +570,6 @@ def test_signal_restore_skips_native_none_handlers(tmp_path, monkeypatch) -> Non
     assert calls == []
 
 
-# --- Cache modes, input recipes, and strict knob validation ---
-
-
 def test_flush_bytes_for_arch_and_rotate_policy() -> None:
     assert timing.flush_bytes_for_arch("gfx90a:sramecc+:xnack-") == 24 * 1024 * 1024
     assert timing.flush_bytes_for_arch("gfx942") == 640 * 1024 * 1024
@@ -669,9 +657,6 @@ def test_knob_parsing_strict_validation_and_candidate_file(tmp_path) -> None:
     ]
 
 
-# --- Analytical FLOPs and timer resolution warnings ---
-
-
 def test_packed_paged_sdpa_without_lengths_returns_none() -> None:
     graph = {
         "tensors": [
@@ -732,9 +717,6 @@ def test_missing_dims_scalar_and_known_zero_rates() -> None:
 def test_zero_sample_emits_timer_resolution_warning() -> None:
     stats = BenchmarkStats.from_timings([0.0] + [0.016] * 19)
     assert any("timer resolution" in w for w in noise_warnings(stats))
-
-
-# --- Reporter, DVC setup, AITER env flags, and runtime invariants ---
 
 
 def test_pytorch_rotate_primes_ring_after_first_call_without_hiding_setup(
@@ -968,8 +950,6 @@ def test_profiling_orchestrator_forwards_recipe_rotate_and_typed_knobs(
     assert parsed.rotate_buffers == 4
     assert json.loads(parsed.knobs_json) == typed_knobs
 
-    # Verify run_internal_profiling allocates 4 BufferManagers, applies typed
-    # knobs, and cycles all 4 variant packs across warmup + iters enqueues.
     enqueued: List[Any] = []
     seen_knobs: Dict[str, Any] = {}
     bm_count = {"n": 0}
@@ -1758,7 +1738,6 @@ def test_aiter_and_rocke_executors_rotate_ring_without_repreparing(monkeypatch) 
         ),
     )
 
-    # --- AITER ring rotation ---
     seen_aiter: List[str] = []
     aiter_meta: Dict[str, Any] = {}
 
@@ -1788,7 +1767,6 @@ def test_aiter_and_rocke_executors_rotate_ring_without_repreparing(monkeypatch) 
     assert aiter_meta["rotated_buffers"] == 3
     assert aiter_meta["rotated_bytes"] == 3072
 
-    # --- rocKE ring rotation ---
     seen_rocke: List[str] = []
     rocke_meta: Dict[str, Any] = {}
     fake_rt = types.SimpleNamespace(
@@ -1857,7 +1835,7 @@ def test_pytorch_executor_surfaces_timed_work_notes_on_measurement(monkeypatch) 
     def fake_execute(tensors):
         if isinstance(tensors, ReplayTensors):
             tensors.timed_work_note("varlen_per_batch_copy")
-            tensors.timed_work_note("varlen_per_batch_copy")  # deduplicated
+            tensors.timed_work_note("varlen_per_batch_copy")
 
     ex._execute_graph = fake_execute
     m = ex.benchmark({1: object()})

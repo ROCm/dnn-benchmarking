@@ -40,7 +40,6 @@ def _strip_results_infix(name: str) -> str:
     if "_results." not in name:
         return name
     stem, _, ext = name.rpartition(".")
-    # stem ends with "_results"? then drop it.
     if stem.endswith("_results"):
         return f"{stem[: -len('_results')]}.{ext}"
     return name

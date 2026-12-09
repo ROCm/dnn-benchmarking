@@ -38,13 +38,10 @@ def compile_pointwise(node: Dict[str, Any], graph_json: Dict[str, Any]) -> Compi
         in0 = tensors[in0_uid]
         in1 = tensors.get(in1_uid) if in1_uid is not None else None
 
-        # Map operation to PyTorch equivalent
         if operation == "relu_fwd":
             if upper_clip == float("inf") or upper_clip >= 1e30:
-                # Standard ReLU
                 out = F.relu(in0)
             else:
-                # Clipped ReLU (e.g., ReLU6)
                 out = torch.clamp(in0, min=lower_clip, max=upper_clip)
 
         elif operation == "add":

@@ -163,7 +163,6 @@ class TestPathSanitization:
         assert orch._safe_segment("engine-v2.1") == "engine-v2.1"
 
     def test_safe_segment_collapses_unsafe_chars(self):
-        # Slash, space, colon, brackets, $, & — the usual suspects.
         assert orch._safe_segment("eng/v1") == "eng_v1"
         assert orch._safe_segment("eng v1") == "eng_v1"
         assert orch._safe_segment("eng:v1") == "eng_v1"
@@ -194,7 +193,6 @@ class TestPathSanitization:
         sub_a = orch._subdir(tmp_path / "out", a, "ENGINE", "pmc_basic")
         sub_b = orch._subdir(tmp_path / "out", b, "ENGINE", "pmc_basic")
         assert sub_a != sub_b
-        # Both segments still carry the readable stem.
         assert "conv-" in sub_a.parts[-3]
         assert "conv-" in sub_b.parts[-3]
 
@@ -250,7 +248,7 @@ class TestPathSanitization:
 
 class TestDispatch:
     def test_no_op_when_nothing_requested(self, tmp_path):
-        cfg = MetricsConfig()  # no opt-in flags
+        cfg = MetricsConfig()
         result = orch.run_profiling_passes(
             graph_path=tmp_path / "g.json",
             engine_id=1,

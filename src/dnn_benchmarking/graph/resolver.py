@@ -86,7 +86,6 @@ def resolve_graph_files(
     resolved_files: List[str] = []
     tarball_source: Optional[str] = None
 
-    # Single tarball (no glob metacharacters, suffix matches)
     if is_tarball(graph_arg) and not _glob.has_magic(graph_arg):
         tarball_source = graph_arg
         tmpdir, extracted = extract_tarball(graph_arg)
@@ -94,7 +93,6 @@ def resolve_graph_files(
         resolved_files.extend(extracted)
         return tmpdirs, sorted(resolved_files), tarball_source
 
-    # Bare directory: recursively collect JSON files and extract tarballs.
     if Path(graph_arg).is_dir():
         all_files = sorted(_glob.glob(f"{graph_arg}/**/*", recursive=True))
         jsons = [p for p in all_files if p.endswith(".json")]
@@ -108,7 +106,6 @@ def resolve_graph_files(
         resolved_files.extend(jsons)
         return tmpdirs, sorted(resolved_files), tarball_source
 
-    # Glob expansion (or plain path that may be a single JSON)
     matched = sorted(_glob.glob(graph_arg, recursive=True))
     if not matched and Path(graph_arg).is_file():
         matched = [graph_arg]

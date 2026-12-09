@@ -2167,9 +2167,6 @@ def test_rocke_rows_without_a_reference(
     assert all(e.status == "success" for e in engines)
 
 
-# --- Philox dropout ----------------------------------------------------------
-
-
 def _exit_code(graph):
     from dnn_benchmarking.cli import suite_runner_cli
 

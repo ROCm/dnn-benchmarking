@@ -25,10 +25,6 @@ def bucket(monkeypatch) -> FakeBucket:
     return fake
 
 
-# ---------------------------------------------------------------------------
-# Keys
-
-
 def test_key_ignores_name_and_metadata_but_not_the_geometry() -> None:
     base = _graph(1, workload="headline")
     renamed = {**base, "name": "other", "metadata": {"workload": ["corpus"]}}
@@ -42,10 +38,6 @@ def test_key_ignores_name_and_metadata_but_not_the_geometry() -> None:
 def test_key_rejects_nan() -> None:
     with pytest.raises(ValueError):
         store.geometry_key({"nodes": [{"alpha": float("nan")}]})
-
-
-# ---------------------------------------------------------------------------
-# --tag query
 
 
 def test_query_is_and_across_keys_and_or_within_a_key() -> None:
@@ -84,10 +76,6 @@ def test_select_keeps_matches_and_unreadable_files(tmp_path: Path) -> None:
     )
 
     assert selected == [str(sdpa), str(broken)]
-
-
-# ---------------------------------------------------------------------------
-# Store URLs and sync
 
 
 def test_store_url_gets_a_final_slash_and_needs_a_bucket() -> None:

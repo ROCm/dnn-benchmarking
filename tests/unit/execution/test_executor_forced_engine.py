@@ -149,7 +149,6 @@ class _FakeClock:
 
 
 def _executor(warmup_iters: int = 0):
-    # "{}" -> empty graph dict: no data-type attrs / nodes to configure.
     return executor_module.Executor("{}", TimingPolicy(warmup_iters=warmup_iters))
 
 
@@ -181,8 +180,8 @@ def test_prepare_hard_select_uses_the_forced_engine():
     graph = _StubGraph(ranked=[999], selected=999)
     with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
         executor.prepare(handle=object(), engine_id=999)
-    assert graph.hard_engine_id == 999  # hard selection was used
-    assert graph.plans_created is False  # heuristic path not taken
+    assert graph.hard_engine_id == 999
+    assert graph.plans_created is False
 
 
 def test_prepare_hard_select_not_applicable_is_skip():
@@ -202,8 +201,8 @@ def test_prepare_discovery_uses_heuristic_plan_creation():
     graph = _StubGraph(ranked=[111, 222], selected=111)
     with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
         executor.prepare(handle=object(), engine_id=None)
-    assert graph.plans_created is True  # heuristic path taken
-    assert graph.hard_engine_id is None  # hard selection not used
+    assert graph.plans_created is True
+    assert graph.hard_engine_id is None
 
 
 def test_graph_data_types_reach_the_hipdnn_setters():
@@ -240,11 +239,11 @@ def test_prepare_forced_engine_mismatch_is_skip():
     """Driven through the public prepare() flow: hard-select succeeds but the
     backend reports a different engine backing the plan -> unsupported skip."""
     executor = _executor()
-    graph = _StubGraph(ranked=[999], selected=111)  # hard select ok, read-back differs
+    graph = _StubGraph(ranked=[999], selected=111)
     with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
         with pytest.raises(UnsupportedGraphError) as exc:
             executor.prepare(handle=object(), engine_id=999)
-    assert graph.hard_engine_id == 999  # hard select was attempted
+    assert graph.hard_engine_id == 999
     assert engine_id_hex(999) in str(exc.value)
     assert engine_id_hex(111) in str(exc.value)
 

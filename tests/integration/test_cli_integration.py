@@ -55,7 +55,6 @@ def test_cli_smoke(
     )
     assert proc.returncode == 1, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
-    # Progress lines go to stderr only; the results table and summary to stdout.
     assert re.search(r"^\[1/2\] ", proc.stderr, re.MULTILINE)
     assert re.search(r"^\[2/2\] ", proc.stderr, re.MULTILINE)
     assert not re.search(r"^\[\d/2\] ", proc.stdout, re.MULTILINE)

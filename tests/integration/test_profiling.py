@@ -228,7 +228,6 @@ def test_combined_pmc_perf_roofline_merge_into_one_extra_metrics(tmp_path):
     )
 
 
-# --------------------------------------------------------------------------
 # Strict tier — same workloads, harder assertions.
 #
 # The smoke tests above accept ``skipped`` / ``error_tail`` / ``warnings``
@@ -239,7 +238,6 @@ def test_combined_pmc_perf_roofline_merge_into_one_extra_metrics(tmp_path):
 # through. The strict tier closes that gap: opt in with
 # ``--profiling-strict -m profiling_strict`` on a known-good GPU host
 # before merging changes to the profiling stack.
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.rocprofv3

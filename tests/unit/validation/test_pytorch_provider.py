@@ -15,7 +15,6 @@ from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import ReferencePrecision
 from dnn_benchmarking.validation import ReferenceProviderRegistry
 
-# Skip all tests if torch is not available
 torch = pytest.importorskip("torch")
 
 
@@ -42,7 +41,6 @@ class TestPyTorchProviderConv:
         """Test basic 2D convolution forward pass."""
         provider = ReferenceProviderRegistry.get_provider("pytorch")
 
-        # Create simple graph JSON for conv
         graph_json = {
             "tensors": [
                 {"uid": 0, "name": "output", "dims": [1, 1, 3, 3]},
@@ -63,19 +61,15 @@ class TestPyTorchProviderConv:
             ],
         }
 
-        # Create input data
         input_x = np.ones((1, 1, 5, 5), dtype=np.float32)
         weight = np.ones((1, 1, 3, 3), dtype=np.float32)
         input_data = {1: input_x, 2: weight}
 
-        # Compute reference
         outputs = provider.compute_reference(graph_json, input_data)
 
-        # Check output
         assert 0 in outputs
         output = outputs[0].data
 
-        # 3x3 conv with all-ones kernel on all-ones input gives 9.0 at each position
         assert output.shape == (1, 1, 3, 3)
         assert np.allclose(output, 9.0)
 
@@ -109,7 +103,6 @@ class TestPyTorchProviderConv:
 
         outputs = provider.compute_reference(graph_json, input_data)
 
-        # With same padding, output shape matches input shape
         assert outputs[0].data.shape == (1, 1, 5, 5)
 
 
@@ -144,7 +137,6 @@ class TestPyTorchProviderMatmul:
         assert 3 in outputs
         output = outputs[3].data
 
-        # (2x3) @ (3x4) with all ones = 3.0 at each position
         assert output.shape == (2, 4)
         assert np.allclose(output, 3.0)
 
@@ -173,7 +165,6 @@ class TestPyTorchProviderMatmul:
 
         outputs = provider.compute_reference(graph_json, input_data)
 
-        # A @ I = A
         assert np.allclose(outputs[3].data, a)
 
     @pytest.mark.parametrize(

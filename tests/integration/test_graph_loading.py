@@ -86,7 +86,7 @@ def test_sample_graph_tensor_info(
     assert len(tensor_infos) == n_tensors
     [output] = [ti for ti in tensor_infos if ti.is_output]
     assert (output.uid, output.dims) == (output_uid, output_dims)
-    assert output.size_bytes == math.prod(output_dims) * 4  # float32
+    assert output.size_bytes == math.prod(output_dims) * 4
 
 
 @pytest.mark.parametrize("graph_name", ["sample_relu.json", "sample_add.json"])

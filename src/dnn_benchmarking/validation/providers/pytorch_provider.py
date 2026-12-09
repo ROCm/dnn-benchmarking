@@ -299,7 +299,6 @@ class PyTorchReferenceProvider(ReferenceProvider):
 
         import torch
 
-        # Check for unsupported operations
         unsupported = self.get_unsupported_operations(graph_json)
         if unsupported:
             raise UnsupportedGraphError(

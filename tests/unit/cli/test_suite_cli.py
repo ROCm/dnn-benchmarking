@@ -492,7 +492,7 @@ def test_main_records_its_argv_and_wires_verbose(
     assert cli_main(argv) == 0
 
     assert SuiteResult.load(out)["run"]["argv"] == [sys.argv[0], *argv]
-    assert "correctness passed" in capsys.readouterr().out  # verbose block
+    assert "correctness passed" in capsys.readouterr().out
 
 
 def test_run_config_records_effective_values_that_compare_checks(
@@ -513,7 +513,7 @@ def test_run_config_records_effective_values_that_compare_checks(
 
     warm_config = SuiteResult.load(warm)["run"]["config"]
     assert warm_config["timing_block"] == 4
-    assert warm_config["pytorch_sdpa_backend"] is None  # PyTorch not used
+    assert warm_config["pytorch_sdpa_backend"] is None
     assert warm_config["pytorch_rocm_fa_library"] is None
     assert warm_config["pytorch_dispatch"] is None
     config = SuiteResult.load(cold)["run"]["config"]
@@ -545,7 +545,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "pytorch_sdpa_backend": "flash",
         "pytorch_rocm_fa_library": "aotriton",
         "pytorch_dispatch": True,
-        "aiter_rows": None,  # AITER not selected
+        "aiter_rows": None,
         "metrics": True,
         "profiling": {
             "pmc": None,
@@ -694,7 +694,7 @@ def test_missing_plugin_path_is_usage_error(tmp_path, monkeypatch) -> None:
     code, text = _run(_args("--plugin-path", str(missing)), _graphs(tmp_path, 1))
     assert code == 2
     assert f"not a plugin directory or library file: {missing}" in text
-    assert calls == []  # rejected before any handle
+    assert calls == []
 
 
 def test_plugin_library_file_loads_only_that_plugin(tmp_path, monkeypatch) -> None:
@@ -743,7 +743,7 @@ def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> N
     )
     assert code == 2
     assert "--plugin-path must name one plugin library file" in text
-    assert calls == []  # rejected before any handle
+    assert calls == []
 
 
 def _engine_main(tmp_path, n_graphs: int, *extra: str) -> int:
@@ -892,7 +892,7 @@ def test_unusable_work_dir_is_a_usage_error_before_startup(
         cli_main(["--graph", graph, "--benchmark-work-dir", str(blocker)])
     assert exit_info.value.code == 2
     assert f"benchmark work dir {blocker}" in capsys.readouterr().err
-    assert runtime.calls == []  # no runtime started
+    assert runtime.calls == []
 
 
 @pytest.mark.parametrize("probe_fails", [False, True], ids=["returns", "raises"])

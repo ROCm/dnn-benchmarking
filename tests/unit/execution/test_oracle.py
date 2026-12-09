@@ -250,9 +250,6 @@ def _validate():
     return lambda outputs: check_correctness(outputs, [OUT], refs, "pytorch", _config())
 
 
-# --- run_hipdnn_tuned -------------------------------------------------------
-
-
 def test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy(
     fake, tmp_path
 ):
@@ -472,9 +469,6 @@ def test_tuned_child_timeout_is_an_oracle_error(monkeypatch, tmp_path):
 
     assert seen == [7]
     assert row.oracle is None and "timed out after 7 s" in row.oracle_error
-
-
-# --- run_pytorch_tuned ------------------------------------------------------
 
 
 def _child_row(
