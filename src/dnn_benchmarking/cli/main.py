@@ -128,10 +128,13 @@ def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:
     files: List[str] = []
     for url in urls:
         synced = store.sync(url, cache_root)
+        tombstone_note = (
+            f", {len(synced.tombstoned)} tombstoned" if synced.tombstoned else ""
+        )
         reporter.info(
             f"Graph store {url}: {len(synced.paths)} object(s), "
-            f"{synced.downloaded} downloaded, {synced.removed} removed "
-            f"(cache {store.store_cache_dir(cache_root, url)})"
+            f"{synced.downloaded} downloaded, {synced.removed} removed"
+            f"{tombstone_note} (cache {store.store_cache_dir(cache_root, url)})"
         )
         if synced.rejected:
             reporter.warning(
@@ -173,6 +176,8 @@ def _resolve_graphs(args, reporter) -> tuple[list, Optional[List[str]], Optional
         return [], None, None
     if tmpdirs:
         reporter.info(f"Extracted {len(files)} graph file(s) from {graphs}")
+    if files:
+        files = [f for f in files if not store.is_tombstone_file(f)]
     files = list(dict.fromkeys([*files, *store_files]))
     if not files:
         reporter.error(f"No graph files found in: {graphs}")
