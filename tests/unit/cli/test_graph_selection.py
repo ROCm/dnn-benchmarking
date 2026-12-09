@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from dnn_benchmarking.graph import store
+from dnn_benchmarking.graph.loader import GraphLoader
 from tests.fake_store import URL, FakeBucket, graph
 
 main_module = importlib.import_module("dnn_benchmarking.cli.main")
@@ -87,6 +88,50 @@ def test_a_store_url_runs_its_objects_and_tags_select_among_them(
     assert code == 0
     assert ran == [["g0", "g2"]]
     assert len(list((work / "graph-store" / "bucket" / "graphs").glob("*.json"))) == 3
+
+
+def test_store_warnings_do_not_block_an_unknown_operation(
+    tmp_path: Path, ran: list, bucket: FakeBucket, capsys
+) -> None:
+    sample = Path(__file__).resolve().parents[3] / "graphs/sample_sdpa.json"
+    obj = json.loads(sample.read_bytes())
+    obj["metadata"] = {
+        "notes": {},
+        "operation": ["new-op"],
+        "dtype": ["new-float"],
+        "test-corpus": ["new-suite"],
+    }
+    bucket.put(obj)
+    bucket.put(graph(2, operation="sdpa"))
+    work = tmp_path / "work"
+
+    code = main_module.main(
+        [
+            "-g",
+            URL,
+            "--tag",
+            "operation=new-op",
+            "--tag",
+            "test-corpus=new-suite",
+            "--benchmark-work-dir",
+            str(work),
+        ]
+    )
+
+    assert code == 0
+    assert ran == [[obj["name"]]]
+    err = capsys.readouterr().err
+    assert all(
+        value in err for value in ("new-op", "new-float", "test-corpus", "new-suite")
+    )
+    loader = GraphLoader()
+    loaded = loader.load_json(
+        store.store_cache_dir(work / "graph-store", URL) / store.geometry_key(obj)
+    )
+    loader.validate(loaded)
+    assert loader.extract_tensor_info(loaded) == loader.extract_tensor_info(
+        loader.load_json(sample)
+    )
 
 
 def test_tags_from_the_config_file_apply_and_store_urls_stay_urls(

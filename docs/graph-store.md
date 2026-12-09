@@ -46,18 +46,21 @@ are different. A change to a name or a tag does not change the key.
 
 ### 2. Tags
 
-- `metadata.<key>` is a sorted array of unique, lowercase tokens. A token
-  matches `[a-z0-9][a-z0-9._+-]{0,63}`.
+- `metadata` is an object. Except for `notes`, it can contain any tag key.
+- Each tag is a non-empty, sorted array of unique lowercase tokens.
+  A token matches `[a-z0-9][a-z0-9._+-]{0,63}`.
 - `metadata.notes` is an object with free-form provenance. It is not a tag:
   `--tag` does not read it. `notes.sets` names the old `Workloads/` sets of
   a migrated graph.
-- `name` is a label. It is not unique in the store.
-- Each graph has exactly one `operation`, from its nodes, and one `dtype`,
-  from its `io_data_type`.
+- `name` is a non-empty label. It is not unique. `nodes` is a non-empty array.
+- `operation` and `dtype` are optional labels. The graph nodes and data types
+  determine how the benchmark runs. A graph can have more than one tag value.
 
-### 3. Vocabulary
+### 3. Conventional tags
 
-| Key | Values |
+Use these keys and values to match existing queries. They do not restrict new tags.
+
+| Key | Conventional values |
 |---|---|
 | `workload` | `headline`, `microbench`, `corpus`, `model`, `integration` |
 | `source` | `bench_cases`, `synthetic`, `hipblaslt`, `cudnn_frontend`, `aiter`, `aotriton`, `conv_sweep`, `cudnn_attention_inference`, `cudnn_attention_training`, `cudnn_bench_moe`, `cudnn_gemm`, `hipkittens`, `pytorch`, `rocke`, `hf_config`, `mad`, `brad_corpus`, `sdpa_fwd_to_bwd`, `integration_tests` |
@@ -70,8 +73,23 @@ are different. A change to a name or a tag does not change the key.
 | `phase` | `prefill`, `chunked_prefill`, `decode` |
 | `model_family`, `model`, `use_case`, `capability`, `variant`, `priority`, `purpose`, `suite` | Open lowercase tokens |
 
-`dnn_benchmarking.graph.store` holds the same lists (`CLOSED_TAGS`,
-`OPEN_TAGS`). Put other keys in `metadata.notes`.
+The upload tool and `dnn-benchmark` store sync write tag warnings to standard error.
+Warnings do not reject graphs or change tags:
+
+- A key or value is not in the existing store tags or the table above.
+- A new value is close to another value of the same key. The check ignores
+  `-`, `.` and `_` and recognizes common plural forms. For tokens of at least
+  four characters after separator removal, the check also recognizes one inserted,
+  removed or replaced character, or two adjacent characters in reverse order.
+- A value for `operation`, `direction`, `dtype`, `layout`, `mode` or `phase`
+  is not in the table above, even if the store already uses it.
+
+The upload tool reads the destination prefix for existing tags before it
+checks the input. If it cannot read them, it warns and uses the table above.
+Store sync checks only new or changed objects against the previous local copy.
+Both checks can suggest similar values in the same batch.
+Tag queries match tokens exactly. A warning about `flux1-dev` and `flux1_dev`
+does not make the two values equivalent.
 
 ### 4. Upload
 
