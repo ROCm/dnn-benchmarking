@@ -311,6 +311,16 @@ def test_is_tombstone_and_select_by_tags_skip_tombstones(tmp_path: Path) -> None
     assert selected == [str(valid)]
 
 
+def test_validate_object_accepts_brian_corpus_and_rejects_unknown_source() -> None:
+    obj = _graph(1, operation="sdpa", source="brad_corpus|brian_corpus")
+    obj["metadata"]["notes"] = {}
+    key = store.geometry_key(obj)
+    assert store.validate_object(key, obj) == []
+
+    obj["metadata"]["source"].append("unknown_source")
+    assert store.validate_object(key, obj)
+
+
 def test_validate_object_rejects_tombstone() -> None:
     problems = store.validate_object("a" * 64 + ".json", {"tombstone": True})
     assert problems

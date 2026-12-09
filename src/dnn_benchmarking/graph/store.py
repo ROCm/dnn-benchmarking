@@ -59,6 +59,7 @@ CLOSED_TAGS: Dict[str, FrozenSet[str]] = {
             "hf_config",
             "mad",
             "brad_corpus",
+            "brian_corpus",
             "sdpa_fwd_to_bwd",
             "integration_tests",
         }

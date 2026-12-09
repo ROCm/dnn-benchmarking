@@ -60,7 +60,7 @@ are different. A change to a name or a tag does not change the key.
 | Key | Values |
 |---|---|
 | `workload` | `headline`, `microbench`, `corpus`, `model`, `integration` |
-| `source` | `bench_cases`, `synthetic`, `hipblaslt`, `cudnn_frontend`, `aiter`, `aotriton`, `conv_sweep`, `cudnn_attention_inference`, `cudnn_attention_training`, `cudnn_bench_moe`, `cudnn_gemm`, `hipkittens`, `pytorch`, `rocke`, `hf_config`, `mad`, `brad_corpus`, `sdpa_fwd_to_bwd`, `integration_tests` |
+| `source` | `bench_cases`, `synthetic`, `hipblaslt`, `cudnn_frontend`, `aiter`, `aotriton`, `conv_sweep`, `cudnn_attention_inference`, `cudnn_attention_training`, `cudnn_bench_moe`, `cudnn_gemm`, `hipkittens`, `pytorch`, `rocke`, `hf_config`, `mad`, `brad_corpus`, `brian_corpus`, `sdpa_fwd_to_bwd`, `integration_tests` |
 | `tier` | `quick`, `standard`, `full`, `comprehensive`. Only on `source=integration_tests` graphs. |
 | `operation` | `convolution`, `sdpa`, `matmul`, `moe`, `norm`, `batchnorm`, `pointwise`, `reduction`, `resample`, `quantize` |
 | `direction` | `fwd`, `bwd`, `dgrad`, `wgrad` |
@@ -72,6 +72,8 @@ are different. A change to a name or a tag does not change the key.
 
 `dnn_benchmarking.graph.store` holds the same lists (`CLOSED_TAGS`,
 `OPEN_TAGS`). Put other keys in `metadata.notes`.
+
+`brian_corpus` identifies Brian's expanded SDPA forward and backward corpus.
 
 ### 4. Upload
 
