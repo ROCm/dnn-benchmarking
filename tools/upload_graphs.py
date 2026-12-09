@@ -7,6 +7,7 @@
 import argparse
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import boto3
@@ -24,9 +25,6 @@ def validate(key: str, graph: dict) -> None:
     problems = store.validate_object(key, graph)
     if problems:
         raise ValueError("; ".join(problems))
-    dtype = store.DTYPES.get(graph.get("io_data_type"))
-    if dtype is None or graph["metadata"].get("dtype") != [dtype]:
-        raise ValueError("metadata.dtype must match io_data_type")
 
 
 def merge_tags(current: dict, incoming: dict) -> dict:
@@ -42,6 +40,31 @@ def parse_graph(data: bytes) -> dict:
     if not isinstance(graph, dict):
         raise ValueError("expected a graph JSON object")
     return graph
+
+
+def _stored_metadata(s3, bucket: str, prefix: str):
+    def fetch(key: str):
+        try:
+            response = s3.get_object(Bucket=bucket, Key=key)
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "NoSuchKey":
+                return None
+            raise
+        with response["Body"] as body:
+            try:
+                return parse_graph(body.read()).get("metadata")
+            except ValueError:
+                return None
+
+    pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
+    with ThreadPoolExecutor(store.PARALLEL) as pool:
+        for page in pages:
+            keys = (
+                item["Key"]
+                for item in page.get("Contents", [])
+                if store.KEY.fullmatch(item["Key"][len(prefix) :])
+            )
+            yield from pool.map(fetch, keys)
 
 
 def load_inputs(paths: list[Path]) -> dict[str, dict]:
@@ -137,13 +160,21 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         session = boto3.Session(profile_name=args.profile)
-        config = (
-            None if args.apply or args.profile else Config(signature_version=UNSIGNED)
-        )
+        config = Config(max_pool_connections=store.PARALLEL)
+        if not (args.apply or args.profile):
+            config = config.merge(Config(signature_version=UNSIGNED))
         s3 = session.client("s3", config=config)
     except (BotoCoreError, ClientError) as exc:
         print(exc, file=sys.stderr)
         return 1
+    try:
+        existing = store.tag_inventory(_stored_metadata(s3, bucket, prefix))
+    except (BotoCoreError, ClientError, OSError) as exc:
+        print(f"warning: cannot read existing store tags: {exc}", file=sys.stderr)
+        existing = {}
+    incoming = store.tag_inventory(graph["metadata"] for graph in graphs.values())
+    for warning in store.lint_tags(incoming, existing):
+        print(f"warning: {warning}", file=sys.stderr)
     for key, graph in graphs.items():
         try:
             action = upload_graph(s3, bucket, prefix, key, graph, args.apply)
