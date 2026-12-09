@@ -697,6 +697,7 @@ class SuiteConfig:
         """Keep fast mode limited to timing one hipDNN engine."""
         rejected = [
             ("--validate", self.validation.enabled),
+            ("--exclude-engine", bool(self.excluded_engines)),
             ("--oracle", self.oracle),
             ("--sweep-knobs", self.sweep_knobs),
             ("--pmc", self.metrics.pmc_set is not None),

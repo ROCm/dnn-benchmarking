@@ -178,7 +178,11 @@ def _pick(
 
 def _default(graph: dict, config: dict) -> Optional[dict]:
     """Keep the heuristic first choice distinct from a measured best engine."""
-    use_hipdnn = config.get("engine_filter") is None and not config.get("autotune")
+    use_hipdnn = (
+        config.get("engine_filter") is None
+        and not config.get("excluded_engines")
+        and not config.get("autotune")
+    )
     runtimes = ("hipdnn", "cudnn") if use_hipdnn else ("cudnn",)
     return next(
         (

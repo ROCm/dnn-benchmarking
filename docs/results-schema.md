@@ -56,7 +56,7 @@ the keys below.
 | `runtime` | string | The first selected runtime: `hipdnn`, `pytorch`, `rocke` or `aiter`. |
 | `runtimes` | array of string or null | Every selected runtime in run order, for example `["hipdnn", "rocke"]` for `--runtime hipdnn,rocke`. `null` in files written before this key. |
 | `engine_filter` | array of string or null | `--engine` selections as hex engine IDs (same format as `engine.id`). `null` means all discovered engines. |
-| `excluded_engines` | array of string or null | Unique excluded hipDNN engine IDs in hex, in first-seen order. Empty when none were excluded. `null` in older files. |
+| `excluded_engines` | array of string or null | Unique excluded hipDNN engine IDs in hex, in first-seen order. `null` when none were excluded. Files written before this key do not have it; read it as `null`. |
 | `plugin_paths` | array of string or null | Plugin directories. `null` for `--runtime pytorch`, `--runtime aiter` and `--runtime pytorch,aiter`. With `--runtime rocke`, the directories whose rocKE descriptors give the variant rows. |
 | `warmup_iters` | int | `--warmup`. |
 | `iters` | int | `--iters` (minimum timed iterations). |

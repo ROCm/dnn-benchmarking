@@ -34,12 +34,15 @@ def apply_config_file(args: argparse.Namespace) -> None:
     ``defaults < config < explicit CLI``. The config ``[[engines]]`` matrix
     (engine IDs plus any per-engine plugin paths) is dropped as a unit when
     ``--engine`` or ``--plugin-path`` is given; a top-level ``plugin_path``
-    is kept unless ``--plugin-path`` overrides it.
+    is kept unless ``--plugin-path`` overrides it. ``--engine`` also replaces
+    configured exclusions, unless ``--exclude-engine`` is supplied on the CLI.
     """
     overrides: Dict[str, Any] = {}
     if getattr(args, "config", None) is not None:
         path = Path(args.config)
         overrides, matrix = _normalise_config(_load_toml(path), path)
+        if "engine" in args:
+            overrides.pop("exclude_engine", None)
         if "engine" not in args and "plugin_path" not in args:
             overrides.update(matrix)
 
@@ -132,6 +135,8 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                 )
             return [_path_from_config(base_dir, item) for item in value]
         case ConfigKind.STRING_LIST:
+            if key == "exclude_engine" and value == []:
+                return []
             if not _is_path_list(value):
                 raise ValueError(
                     f"Config field '{key}' must be a non-empty list of strings"

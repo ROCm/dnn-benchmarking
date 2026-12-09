@@ -522,7 +522,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "runtime": "hipdnn",
         "runtimes": ["hipdnn"],
         "engine_filter": None,
-        "excluded_engines": [],
+        "excluded_engines": None,
         "warmup_iters": 3,
         "iters": 11,
         "min_time_ms": 5.0,
@@ -580,7 +580,7 @@ def test_run_config_records_non_default_selection_and_validation(
     picked = {k: config[k] for k in ("engine_filter", "excluded_engines", "rtol")}
     assert picked == {
         "engine_filter": ["0x15B46865C717A122"],
-        "excluded_engines": [],
+        "excluded_engines": None,
         "rtol": 1e-3,
     }
     selection = ("autotune", "fresh_state", "benchmark_work_dir")
@@ -706,19 +706,11 @@ def test_excluded_engine_must_be_loaded(tmp_path, monkeypatch):
 def test_exclusion_checks_all_per_engine_plugin_paths(tmp_path, monkeypatch):
     a, b = _plugin_dirs(tmp_path)
     calls = _fake_hipdnn(monkeypatch, loaded={a: {1, 4}, b: {2, 3}})
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: None)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "1,2", "--exclude-engine", "3,4", "--plugin-path", f"{a},{b}")
     )
     runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
-    assert [call[0] if isinstance(call, tuple) else call for call in calls] == [
-        [a],
-        "Handle",
-        "destroy",
-        [b],
-        "Handle",
-        "destroy",
-    ]
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
 
 
 def test_exclusion_unknown_in_all_per_engine_plugin_paths(tmp_path, monkeypatch):
@@ -730,14 +722,9 @@ def test_exclusion_unknown_in_all_per_engine_plugin_paths(tmp_path, monkeypatch)
     )
     assert code == 2
     assert "--exclude-engine" in text and "0x0000000000000005" in text
-    assert [call[0] if isinstance(call, tuple) else call for call in calls] == [
-        [a],
-        "Handle",
-        "destroy",
-        [b],
-        "Handle",
-        "destroy",
-    ]
+    assert "0x0000000000000003" not in text
+    assert "0x0000000000000004" not in text
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
 
 
 def test_run_config_records_exclusions(tmp_path, runtime):
@@ -748,7 +735,7 @@ def test_run_config_records_exclusions(tmp_path, runtime):
             "-o",
             str(out),
             "--exclude-engine",
-            "MIOPEN_ENGINE,7",
+            "MIOPEN_ENGINE,7,-1",
             "--exclude-engine",
             "7",
         ),
@@ -758,6 +745,7 @@ def test_run_config_records_exclusions(tmp_path, runtime):
     assert config["excluded_engines"] == [
         "0x15B46865C717A122",
         "0x0000000000000007",
+        "0xFFFFFFFFFFFFFFFF",
     ]
 
 

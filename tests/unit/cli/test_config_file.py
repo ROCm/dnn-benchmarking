@@ -4,13 +4,14 @@
 """Unit tests for the dnn-benchmark CLI parser and TOML config files."""
 
 import importlib
+import re
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from dnn_benchmarking.cli.config_file import apply_config_file
-from dnn_benchmarking.cli.parser import create_parser
+from dnn_benchmarking.cli.parser import CONFIG_OPTIONS, create_parser
 from dnn_benchmarking.config.benchmark_config import SuiteConfig
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -120,6 +121,43 @@ def test_invalid_exclusion_is_usage_error(token):
 def test_invalid_config_exclusion_list_is_rejected(tmp_path):
     message = _config_error(tmp_path, 'exclude_engine = ["7", ","]')
     assert "exclude_engine" in message
+
+
+@pytest.mark.parametrize("body", ["exclude_engine = []", 'exclude_engine = ["7"]'])
+def test_config_exclusion_list_accepts_empty_and_string_ids(tmp_path, body):
+    config = _write_config(tmp_path / "bench.toml", body)
+    args = _parse_with_config(["--config", str(config)])
+    assert SuiteConfig.from_namespace(args).excluded_engines == (
+        [] if body.endswith("[]") else [7]
+    )
+
+
+def test_config_exclusion_rejects_non_string_ids(tmp_path):
+    assert "exclude_engine" in _config_error(tmp_path, "exclude_engine = [123]")
+
+
+def test_cli_engine_replaces_config_exclusions(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml", 'exclude_engine = ["7"]\n[[engines]]\nid = "8"\n'
+    )
+    args = _parse_with_config(["--config", str(config), "-e", "7"])
+    selected = SuiteConfig.from_namespace(args)
+    assert selected.engine_filter == [7]
+    assert not selected.excluded_engines
+    args = _parse_with_config(
+        ["--config", str(config), "-e", "7", "--exclude-engine", "7"]
+    )
+    with pytest.raises(ValueError):
+        SuiteConfig.from_namespace(args)
+
+
+def test_config_engine_matrix_and_exclusion_are_combined(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml", 'exclude_engine = ["7"]\n[[engines]]\nid = "8"\n'
+    )
+    selected = SuiteConfig.from_namespace(_parse_with_config(["--config", str(config)]))
+    assert selected.engine_filter == [8]
+    assert selected.excluded_engines == [7]
 
 
 def test_plugin_path_is_a_comma_list() -> None:
@@ -364,7 +402,7 @@ benchmark_work_dir = "work"
     assert args.benchmark_work_dir == config_dir / "work"
 
 
-def test_sample_configs_parse() -> None:
+def test_sample_configs_parse_and_cover_every_config_key() -> None:
     full_config = ROOT / "sample_configs" / "config.toml.example"
     full_args = _parse_with_config(["--config", str(full_config)])
     assert full_args.graph
@@ -381,6 +419,14 @@ def test_sample_configs_parse() -> None:
         ]
     )
     assert basic_args.graph == [str(graph)]
+
+    text = full_config.read_text()
+    missing = [
+        option.config_key
+        for option in CONFIG_OPTIONS
+        if not re.search(rf"^#?\s*{option.config_key}\s*=", text, re.MULTILINE)
+    ]
+    assert missing == []
 
 
 @pytest.fixture

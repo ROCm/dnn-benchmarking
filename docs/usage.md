@@ -423,7 +423,7 @@ code 2. With multiple plugin paths, any one of them can provide the engine.
 
 ```bash
 dnn-benchmark -g graphs/sample_conv_fwd.json \
-  --exclude-engine hipkernel:Gfx950AttentionUnified3D
+  --exclude-engine MIOPEN_ENGINE_DETERMINISTIC
 ```
 
 A `--plugin-path` entry can also name one plugin library file, for example
@@ -1013,7 +1013,7 @@ differences:
 | `exclude_engine` (list of engine name or ID strings, with optional commas) | `--exclude-engine` |
 | `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
 
-`sample_configs/config.toml.example` lists common keys. An unknown key, a
+`sample_configs/config.toml.example` lists every key. An unknown key, a
 wrong type or a value outside the choices stops the run with exit code 2.
 
 Rules for `[[engines]]`:
@@ -1023,6 +1023,8 @@ Rules for `[[engines]]`:
   `plugin_path` must be unset.
 - `--engine` or `--plugin-path` on the command line replaces the whole engine
   list. A top-level `plugin_path` stays when you give only `--engine`.
+- `--engine` replaces `exclude_engine` from the config file. An explicit
+  `--exclude-engine` still applies and must not overlap `--engine`.
 
 ## Output
 
@@ -1214,8 +1216,9 @@ dnn-benchmark compare base.json new.json
 ```
 
 To compare the default hipDNN heuristic choice with cuDNN, collect AMD
-results with `--runtime hipdnn --validate pytorch --oracle` and no `--engine`
-filter. Collect NVIDIA results with the command in [cuDNN runtime](#cudnn-runtime).
+results with `--runtime hipdnn --validate pytorch --oracle`, without
+`--engine` or `--exclude-engine`. Collect NVIDIA results with the command
+in [cuDNN runtime](#cudnn-runtime).
 Then choose the plan and comparison:
 
 ```bash

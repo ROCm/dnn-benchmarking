@@ -119,8 +119,9 @@ else:
 
 @pytest.mark.parametrize("validation", [False, True], ids=["timing", "validation"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["kept", "fresh"])
+@pytest.mark.parametrize("exclude", [False, True], ids=["select", "exclude"])
 def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
-    tmp_path, monkeypatch, validation, fresh
+    tmp_path, monkeypatch, validation, fresh, exclude
 ):
     work = tmp_path / "work"
     tuned_plugin = tmp_path / "plugins"
@@ -221,8 +222,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
         [
             *flags,
             "--oracle",
-            "--exclude-engine",
-            "2",
+            *(["--exclude-engine", "2"] if exclude else ["-e", "1"]),
             "--plugin-path",
             str(tuned_plugin),
             "--warmup",
