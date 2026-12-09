@@ -8,9 +8,10 @@ s3://therock-dvc/dnn-benchmarking-graphs/
 https://therock-dvc.s3.amazonaws.com/dnn-benchmarking-graphs/<key>
 ```
 
-Anyone can read it without credentials. Write access is restricted. The
-store keeps the latest state only: there are no versions and no manifest.
-To see the graphs, list the prefix and read the objects.
+Anyone can read current objects without credentials. Write access is restricted.
+There is no manifest. To see the graphs, list the prefix and read the objects.
+The bucket keeps prior object versions for rollback.
+See [Correct metadata](#5-correct-metadata).
 
 ## Run graphs from the store
 
@@ -106,7 +107,67 @@ before you retry. The script does not remove tags or delete objects.
 `tools/sdpa_fwd_to_bwd.py` writes tagged graph files into a local folder. Run
 `dnn-benchmark -g <folder>` to check those graphs before you upload them.
 
-### 5. Duplicate and MIOpen DB injectivity check
+### 5. Correct metadata
+
+Use [`tools/replace_graph_metadata.py`](../tools/replace_graph_metadata.py)
+to correct tags, graph names, or fields in `metadata.notes`. Install
+`tools/requirements.txt` as for the uploader.
+
+Create a JSON object keyed by existing `<sha256>.json` geometry keys. Each
+key needs at least one edit. Replace the example key with the target key.
+
+```json
+{
+  "0000000000000000000000000000000000000000000000000000000000000000.json": {
+    "tags": {"model": {"from": ["old_model", "synthetic"], "to": ["new_model", "synthetic"]}},
+    "name": {"from": "old-name", "to": "new-name"},
+    "remove_notes": [["observed_failures", 0, "run_id"]]
+  }
+}
+```
+
+- `tags` compares each `from` array with the complete stored tag array.
+  Set `from` to `null` to add an absent tag, or `to` to `null` to remove a tag.
+  Use sorted, unique values in the `to` array.
+- `name` compares `from` with the stored top-level name and sets it to `to`.
+- `remove_notes` takes paths relative to `metadata.notes`. Use strings for
+  field names and zero-based indices for array entries. End each path with
+  a field name. The script removes that field, not its parent record.
+
+1. Run the preview. It reads each object anonymously and makes no writes.
+   It validates the result, checks that the geometry key stays the same,
+   and reports each edit and the totals. It does not print removed notes values.
+
+   ```bash
+   python tools/replace_graph_metadata.py /path/to/changes.json
+   ```
+
+2. Review the diff. To confirm the corrections, use `--apply` with a named
+   AWS profile. The profile needs permission to read and write those objects.
+
+   ```bash
+   python tools/replace_graph_metadata.py /path/to/changes.json \
+     --apply --profile graph-writer
+   ```
+
+Use `--store s3://BUCKET/PREFIX/` for a different store. The script
+preserves an exact, unchanged legacy `workload: ["invalid"]` tag.
+It rejects other validation errors and edits that introduce this value.
+
+Apply reads the current objects again. It refuses missing objects,
+tombstones, and edits that do not match the stored values. Each write uses
+`If-Match` with the ETag from that read. A concurrent change causes the write
+to fail. The script never creates keys or deletes objects.
+
+The script stops at the first error. Earlier writes stay in place.
+Before you retry, remove completed entries and preview the remaining entries.
+To roll back, have a store administrator restore the prior S3 object version
+as the current version under the same key.
+
+The [December 2026 change file](../tools/changes/2026-12-privacy.json)
+contains the metadata corrections for the 227 reviewed graphs.
+
+### 6. Duplicate and MIOpen DB injectivity check
 
 Use [`tools/check_graph_integrity.py`](../tools/check_graph_integrity.py) to
 verify that a directory or store prefix contains no canonical graph duplicates
@@ -127,7 +188,7 @@ inside a multi-node fused graph) are reported as informational; pass
 `--strict-fusion-overlap` to fail on them as well. `tools/upload_graphs.py`
 also runs this check on every incoming batch before uploading.
 
-### 6. Tombstoning duplicate objects
+### 7. Tombstoning duplicate objects
 
 When write credentials do not allow `s3:DeleteObject`, a duplicate object can
 be retired after merging its tags into the canonical kept object by overwriting
