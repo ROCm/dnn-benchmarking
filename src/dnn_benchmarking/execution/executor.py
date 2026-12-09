@@ -94,6 +94,14 @@ class Executor:
                 if node.get("compute_data_type", "").lower() == "unset":
                     node["compute_data_type"] = graph_cdt
                     changed = True
+                attributes = node.get("attributes")
+                if (
+                    node.get("type") == "SdpaAttributes"
+                    and isinstance(attributes, dict)
+                    and attributes.get("mma_core_mode") == "UNSET"
+                ):
+                    attributes["mma_core_mode"] = "unset"
+                    changed = True
             if changed:
                 self._graph_json_str = json.dumps(graph_dict)
 

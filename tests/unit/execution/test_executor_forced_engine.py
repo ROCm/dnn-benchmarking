@@ -15,8 +15,11 @@ reading back the engine that actually backs the built plan via
 ``Graph.get_execution_plan_engine_id``.
 """
 
+import copy
+import json
 import sys
 import types
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -223,6 +226,82 @@ def test_graph_data_types_reach_the_hipdnn_setters():
     with patch.dict(sys.modules, {"hipdnn_frontend": fake}):
         executor.prepare(handle=object(), engine_id=None)
     assert calls == [("io_data_type", "HALF"), ("compute_data_type", "FLOAT")]
+
+
+def _store_sdpa_graph():
+    path = Path(__file__).parents[1] / "data" / "a3b07bb4c201.json"
+    return path.read_text(encoding="utf-8")
+
+
+def _graph_for_store_json(graph):
+    fake = _fake_module(graph)
+    fake.DataType = types.SimpleNamespace(BFLOAT16="BFLOAT16", FLOAT="FLOAT")
+    for key in ("io_data_type", "intermediate_data_type", "compute_data_type"):
+        setattr(graph, f"set_{key}", lambda _dtype: None)
+    return fake
+
+
+@pytest.mark.parametrize("method", ["discover_engines", "prepare"])
+def test_store_sdpa_is_normalized_before_hipdnn(method):
+    source = _store_sdpa_graph()
+    original = json.loads(source)
+    expected = copy.deepcopy(original)
+    expected["nodes"][0]["attributes"]["mma_core_mode"] = "unset"
+    graph = _StubGraph(ranked=[111], selected=111)
+    received = []
+    graph.from_json = lambda text: received.append(json.loads(text)) or _StubResult()
+    executor = executor_module.Executor(source, TimingPolicy())
+
+    with patch.dict(sys.modules, {"hipdnn_frontend": _graph_for_store_json(graph)}):
+        getattr(executor, method)(handle=object())
+
+    assert received == [expected]
+    assert json.loads(source) == original
+    assert _store_sdpa_graph() == source
+
+
+def test_sdpa_normalization_preserves_other_values_and_nodes():
+    source = json.loads(_store_sdpa_graph())
+    template = source["nodes"][0]
+    source["nodes"] = []
+    for node_type, mode in [
+        ("SdpaAttributes", "UNSET"),
+        ("SdpaAttributes", "unset"),
+        ("SdpaAttributes", "HALF"),
+        ("SdpaAttributes", "unknown"),
+        ("SdpaBackwardAttributes", "UNSET"),
+        ("OtherAttributes", "UNSET"),
+    ]:
+        node = copy.deepcopy(template)
+        node["type"] = node_type
+        node["attributes"]["mma_core_mode"] = mode
+        source["nodes"].append(node)
+    source["nodes"].append({"type": "SdpaAttributes", "attributes": None})
+    expected = copy.deepcopy(source)
+    expected["nodes"][0]["attributes"]["mma_core_mode"] = "unset"
+    graph = _StubGraph(ranked=[111])
+    received = []
+    graph.from_json = lambda text: received.append(json.loads(text)) or _StubResult()
+
+    with patch.dict(sys.modules, {"hipdnn_frontend": _graph_for_store_json(graph)}):
+        executor_module.Executor(json.dumps(source), TimingPolicy()).discover_engines(
+            handle=object()
+        )
+
+    assert received == [expected]
+    assert source["nodes"][0]["attributes"]["mma_core_mode"] == "UNSET"
+
+
+def test_store_sdpa_normalization_with_installed_hipdnn():
+    hipdnn = pytest.importorskip("hipdnn_frontend")
+    real_graph = hipdnn.Graph()
+    graph = _StubGraph(ranked=[111])
+    graph.from_json = real_graph.from_json
+
+    with patch.dict(sys.modules, {"hipdnn_frontend": _graph_for_store_json(graph)}):
+        assert executor_module.Executor(
+            _store_sdpa_graph(), TimingPolicy()
+        ).discover_engines(handle=object()) == [111]
 
 
 def test_discover_engines_ranking_runtime_error_becomes_unsupported():

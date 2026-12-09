@@ -1,5 +1,14 @@
 # Troubleshooting
 
+## SDPA graph deserialization
+
+Some stored forward SDPA graphs use `"UNSET"` for `mma_core_mode`.
+Before hipDNN deserialization, dnn-benchmarking changes this value to `"unset"`
+in memory. The graph file and other enum values remain unchanged.
+This is an interim workaround for
+[rocm-libraries PR 16951](https://github.com/ROCm/rocm-libraries/pull/16951).
+Remove it when hipDNN accepts the upper-case spelling.
+
 ## cuDNN Frontend on NVIDIA
 
 If `--runtime cudnn` fails at startup, use a CUDA build of PyTorch with a
