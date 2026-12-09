@@ -527,6 +527,10 @@ def test_excluded_engine_is_not_the_heuristic_default(tmp_path, capsys):
 def test_missing_exclusions_match_null_exclusions(tmp_path, capsys):
     graphs = [("g", "id", [_row("E", 1)])]
     a = _write(tmp_path, "old.json", graphs)
+    old = tmp_path / "old.json"
+    doc = json.loads(old.read_text())
+    del doc["run"]["config"]["excluded_engines"]
+    old.write_text(json.dumps(doc))
     b = _write(tmp_path, "new.json", graphs, excluded_engines=None)
     assert main([a, b]) == 0
     assert "excluded_engines" not in capsys.readouterr().err

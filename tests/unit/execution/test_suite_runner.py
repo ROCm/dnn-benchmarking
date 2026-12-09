@@ -1650,6 +1650,44 @@ def test_all_discovered_engines_excluded_skips_inputs(fake, monkeypatch):
     assert "excluded" in graph.message
 
 
+def test_partial_exclusion_skips_build_tuning_and_profiling(fake, monkeypatch):
+    from dnn_benchmarking.metrics import profiling_orchestrator
+
+    fake.discovered = [1, 2]
+    fake.stall = {2}
+    primed, prepared, profiled = [], [], []
+    executor = suite_runner.Executor
+    prime, prepare = executor.prime, executor.prepare
+
+    def record_prime(self, handle, engine_id):
+        primed.append(engine_id)
+        return prime(self, handle, engine_id)
+
+    def record_prepare(self, handle, engine_id=None, knobs=None):
+        prepared.append(engine_id)
+        return prepare(self, handle, engine_id, knobs)
+
+    def profile(**kwargs):
+        profiled.append(kwargs["engine_id"])
+        return {}
+
+    monkeypatch.setattr(executor, "prime", record_prime)
+    monkeypatch.setattr(executor, "prepare", record_prepare)
+    monkeypatch.setattr(profiling_orchestrator, "run_profiling_passes", profile)
+    graph, _ = _run(excluded_engines=[2], oracle=True, metrics=MetricsConfig(perf=True))
+
+    assert graph.engine_ids == [1]
+    assert [row.engine_id for row in graph.results] == [1]
+    assert primed == prepared == profiled == [1]
+    assert [
+        event[1]
+        for event in fake.events
+        if isinstance(event, tuple) and event[0] == "benchmark"
+    ] == [1]
+    assert [call["engine_id"] for call in fake.tuned] == [1]
+    assert graph.results[0].ootb.timing.mode == "staged"
+
+
 @pytest.mark.parametrize(
     "engine_name, fast, autotune, force",
     [

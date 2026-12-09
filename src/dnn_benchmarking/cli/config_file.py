@@ -135,9 +135,14 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                 )
             return [_path_from_config(base_dir, item) for item in value]
         case ConfigKind.STRING_LIST:
-            if key == "exclude_engine" and value == []:
-                return []
-            if not _is_path_list(value):
+            if key == "exclude_engine":
+                if not isinstance(value, list) or not all(
+                    isinstance(item, str) and item for item in value
+                ):
+                    raise ValueError(
+                        f"Config field '{key}' must be a list of non-empty strings"
+                    )
+            elif not _is_path_list(value):
                 raise ValueError(
                     f"Config field '{key}' must be a non-empty list of strings"
                 )

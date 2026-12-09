@@ -87,11 +87,12 @@ def test_excluded_engines_never_build_run_tune_or_profile(fake, available, group
         assert all(row.ootb.timing.mode == "staged" for row in graph.results)
 
 
+@settings(deadline=None)
 @given(selected=st.sets(engine_ids, min_size=1), excluded=st.sets(engine_ids))
 def test_explicit_engine_overlap_is_rejected(selected, excluded):
     kwargs = dict(engine_filter=sorted(selected), excluded_engines=sorted(excluded))
     if selected & excluded:
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="--engine and --exclude-engine"):
             SuiteConfig(**kwargs)
     else:
         SuiteConfig(**kwargs)

@@ -132,8 +132,10 @@ def test_config_exclusion_list_accepts_empty_and_string_ids(tmp_path, body):
     )
 
 
-def test_config_exclusion_rejects_non_string_ids(tmp_path):
-    assert "exclude_engine" in _config_error(tmp_path, "exclude_engine = [123]")
+@pytest.mark.parametrize("value", ["[123]", '[""]', '"7"'])
+def test_config_exclusion_rejects_invalid_lists(tmp_path, value):
+    message = _config_error(tmp_path, f"exclude_engine = {value}")
+    assert "list of non-empty strings" in message
 
 
 def test_cli_engine_replaces_config_exclusions(tmp_path):

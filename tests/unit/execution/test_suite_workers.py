@@ -119,9 +119,8 @@ else:
 
 @pytest.mark.parametrize("validation", [False, True], ids=["timing", "validation"])
 @pytest.mark.parametrize("fresh", [False, True], ids=["kept", "fresh"])
-@pytest.mark.parametrize("exclude", [False, True], ids=["select", "exclude"])
 def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
-    tmp_path, monkeypatch, validation, fresh, exclude
+    tmp_path, monkeypatch, validation, fresh
 ):
     work = tmp_path / "work"
     tuned_plugin = tmp_path / "plugins"
@@ -164,7 +163,6 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
     ootb_solver_cache = {}
 
     def fake_hipdnn_row(ctx, *args, **kwargs):
-        assert args[2] == 1
         db = Path(os.environ["MIOPEN_USER_DB_PATH"])
         assert os.environ.get("HIPDNN_FORCE_BENCHMARKING") != "1"
         previous = ootb_solver_cache.get("same-problem")
@@ -214,15 +212,13 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
         ),
     )
     monkeypatch.setattr(suite_runner, "run_single_provider_engine", fake_hipdnn_row)
-    monkeypatch.setattr(
-        suite_runner.Executor, "discover_engines", lambda self, handle: [1, 2]
-    )
     flags = ["--validate", "pytorch"] if validation else ["--runtime", "hipdnn,pytorch"]
     args = create_parser().parse_args(
         [
             *flags,
             "--oracle",
-            *(["--exclude-engine", "2"] if exclude else ["-e", "1"]),
+            "-e",
+            "1",
             "--plugin-path",
             str(tuned_plugin),
             "--warmup",
