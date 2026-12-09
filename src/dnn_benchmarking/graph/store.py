@@ -151,6 +151,27 @@ def object_bytes(obj: Mapping[str, Any]) -> bytes:
     return (json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
 
 
+#: Canonical payload of a tombstoned graph store object.
+TOMBSTONE_BYTES = b'{"tombstone": true}\n'
+
+#: ETag index prefix marking a tombstoned object so sync does not re-fetch it.
+_TOMBSTONE_INDEX_PREFIX = "tombstone:"
+
+
+def is_tombstone(obj: Any) -> bool:
+    """True when ``obj`` is a tombstone record (``{"tombstone": true}``)."""
+    return isinstance(obj, Mapping) and len(obj) == 1 and obj.get("tombstone") is True
+
+
+def is_tombstone_file(path: str | Path) -> bool:
+    """True when ``path`` is a readable JSON file holding a tombstone record."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return is_tombstone(json.load(fh))
+    except (OSError, ValueError):
+        return False
+
+
 def validate_object(key: str, obj: Mapping[str, Any]) -> List[str]:
     """Return the problems of one store object against the store rules.
 
@@ -248,6 +269,8 @@ def select_by_tags(paths: Iterable[str], query: TagQuery) -> List[str]:
                 graph = json.load(f)
         except (OSError, ValueError):
             selected.append(path)
+            continue
+        if is_tombstone(graph):
             continue
         if not isinstance(graph, dict) or matches(graph.get("metadata"), query):
             selected.append(path)
@@ -393,8 +416,10 @@ class SyncResult:
     paths: List[Path]
     #: Objects fetched in this sync (new or changed ETag).
     downloaded: int = 0
-    #: Cached objects removed because the store no longer lists them.
+    #: Cached objects removed because the store no longer lists or tombstoned them.
     removed: int = 0
+    #: Keys whose content is a tombstone record (``{"tombstone": true}``).
+    tombstoned: List[str] = field(default_factory=list)
     #: Keys whose content does not hash to the key, or is not a JSON object.
     rejected: List[str] = field(default_factory=list)
     #: Names under the prefix that are not object keys.
@@ -433,16 +458,24 @@ def sync(url: str, cache_root: Path) -> SyncResult:
     cache.mkdir(parents=True, exist_ok=True)
     index_path = cache / _INDEX
     index = _read_index(index_path)
-    stale = sorted(
-        key
-        for key, etag in keys.items()
-        if index.get(key) != etag or not (cache / key).is_file()
-    )
+    tombstoned: List[str] = []
+    stale = []
+    for key, etag in sorted(keys.items()):
+        recorded = index.get(key)
+        if recorded == f"{_TOMBSTONE_INDEX_PREFIX}{etag}":
+            if (cache / key).exists():
+                (cache / key).unlink(missing_ok=True)
+                result.removed += 1
+            tombstoned.append(key)
+            continue
+        if recorded != etag or not (cache / key).is_file():
+            stale.append(key)
     for key in stale:
         index.pop(key, None)
 
-    def fetch(key: str) -> bool:
+    def fetch(key: str) -> Tuple[str, bool]:
         target = cache / key
+        existed = target.is_file()
         target.unlink(missing_ok=True)
         try:
             body = get_with_retry(
@@ -452,12 +485,14 @@ def sync(url: str, cache_root: Path) -> SyncResult:
             raise GraphLoadError(f"Cannot download {url}{key}: {e}") from e
         try:
             graph = json.loads(body)
-            valid = isinstance(graph, dict) and geometry_key(graph) == key
         except ValueError:
-            valid = False
-        if valid:
+            return ("rejected", existed)
+        if is_tombstone(graph):
+            return ("tombstone", existed)
+        if isinstance(graph, dict) and geometry_key(graph) == key:
             _write_atomic(target, body)
-        return valid
+            return ("valid", existed)
+        return ("rejected", existed)
 
     error: Optional[GraphLoadError] = None
     pool = concurrent.futures.ThreadPoolExecutor(PARALLEL)
@@ -466,7 +501,7 @@ def sync(url: str, cache_root: Path) -> SyncResult:
         for future in concurrent.futures.as_completed(futures):
             key = futures[future]
             try:
-                valid = future.result()
+                status, existed = future.result()
             except concurrent.futures.CancelledError:
                 continue
             except GraphLoadError as e:
@@ -475,11 +510,16 @@ def sync(url: str, cache_root: Path) -> SyncResult:
                     for pending in futures:
                         pending.cancel()
                 continue
-            if valid:
+            if status == "valid":
                 index[key] = keys[key]
                 result.downloaded += 1
                 if result.downloaded % _INDEX_FLUSH == 0:
                     _write_index(index_path, index, keys)
+            elif status == "tombstone":
+                index[key] = f"{_TOMBSTONE_INDEX_PREFIX}{keys[key]}"
+                tombstoned.append(key)
+                if existed:
+                    result.removed += 1
             else:
                 result.rejected.append(key)
     finally:
@@ -494,9 +534,11 @@ def sync(url: str, cache_root: Path) -> SyncResult:
             result.removed += 1
     _write_index(index_path, index, keys)
 
+    tombstoned.sort()
+    result.tombstoned = tombstoned
     result.rejected.sort()
-    rejected = set(result.rejected)
-    result.paths = [cache / key for key in sorted(keys) if key not in rejected]
+    excluded = set(result.rejected) | set(tombstoned)
+    result.paths = [cache / key for key in sorted(keys) if key not in excluded]
     return result
 
 
