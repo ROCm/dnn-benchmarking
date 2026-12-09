@@ -468,14 +468,10 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit in seconds of each tuned child (one per hipDNN or
-    #: PyTorch row); 0: none. Finite by default, so a hung search costs one
-    #: row, not the run.
+    #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
-    #: Run every graph through one engine in this process: one hipDNN handle
-    #: with only the plugin under test loaded, primed once, on the kept OOTB
-    #: selection state of the work dir (``common.work_dir``). Needs one
-    #: ``--engine`` and a ``--plugin-path`` that names its plugin library.
+    #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
+    #: ``--plugin-path`` that names its plugin library.
     fast: bool = False
     #: Summed device-time budget per timed loop (0 = fixed iteration count).
     min_time_ms: float = 0.0
@@ -505,6 +501,8 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
+    #: Exact SDPA backward inputs from the parent suite, when supplied.
+    tuned_child_inputs: Optional[Path] = field(default=None, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
     #: Every selected runtime, in run order (see :func:`parse_runtimes`).
@@ -683,10 +681,7 @@ class SuiteConfig:
             self._check_fast()
 
     def _check_fast(self) -> None:
-        """Reject what ``--fast`` cannot do in one process with one engine.
-
-        Validation, the oracle and profiling need torch or other processes.
-        """
+        """Keep fast mode limited to timing one hipDNN engine."""
         rejected = [
             ("--validate", self.validation.enabled),
             ("--oracle", self.oracle),

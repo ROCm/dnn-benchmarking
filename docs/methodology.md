@@ -610,6 +610,8 @@ device once. It does not use the timed loop, for two reasons:
 - A profiler scopes its counters to a process. A new process gives a clean
   process tree and address space.
 
+The profiling child uses the timed row's selection state.
+
 Before each child starts, the parent frees the engine buffers. The child thus
 has the same free VRAM as the timed run. Counter values come from this child,
 not from the timed loop. The child also launches input-fill kernels, and a
@@ -622,11 +624,8 @@ name to find the engine kernel.
 
 ## Fast mode
 
-With `--fast`, every graph of the run uses the same hipDNN handle, the same
-loaded plugin and the kept OOTB selection state of the work directory (the
-tuned state with `--autotune`; see
-[usage.md](usage.md#fast-mode---fast)). This changes what some numbers of a
-graph include:
+`--fast` keeps the hipDNN handle, plugin, and selection state across graphs
+(see [usage.md](usage.md#fast-mode---fast)). This changes what some numbers include:
 
 - `build_ms` is not the same build in the two modes. The prime builds the
   plan of the graph itself, untimed. A normal run primes before every graph,
@@ -654,21 +653,26 @@ call runs the find when the database has no record for the problem, and the
 find can take minutes per problem: on one gfx1151 host, 7 convolution graphs
 took 475 s on an empty database and 46 s on the database of an earlier run.
 
-The work directory keeps two selection states (see
-[usage.md](usage.md#work-directory---benchmark-work-dir)).
-`--autotune` runs, runs with a true `HIPDNN_FORCE_BENCHMARKING` in the
-environment, and the tuned runs of `--oracle` read and extend
-`<work>/tuned`. Every other run, `--fast` included, reads and extends
-`<work>/ootb`. No tuned run writes to `<work>/ootb`. The find results and
-rankings of earlier commands remove that setup work. In such a warm run:
+The work directory keeps separate selection state for hipDNN and PyTorch
+and for each set of MIOpen Find settings. See
+[Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
+When hipDNN and PyTorch are co-scheduled, the suite runs PyTorch in a separate
+worker. hipDNN can reuse its own records, but never uses the PyTorch Find database.
+Each `--oracle` tuned row runs in a fresh child process. Only kept tuned
+records can carry over between tuned rows. First-call time includes search
+only when the runtime needs it.
+
+When a mode reuses state, the Find results and rankings of earlier commands
+can skip setup work. In such a warm run:
 
 - `first_call_ms` and the run's wall time are smaller; do not compare them
   with a run on an empty state.
 - `kernel_med` measures the kernel that the stored result selects. It
   compares with a cold run when both select the same kernel.
 
-Use `--fresh-state` for cold first-run numbers: the command then runs on a
-new, empty state that the tool removes when the command ends.
+Use `--fresh-state` for a cold start. Each OOTB runtime starts on empty
+state and can reuse its own records within the suite. Each tuned child gets
+a separate empty state.
 
 ## Dropout validation
 

@@ -5,9 +5,9 @@
 
 import io
 import json
-import os
 import re
 import sys
+from pathlib import Path
 
 import pytest
 from dnn_benchmarking.common.exceptions import InvalidKnobError
@@ -41,7 +41,11 @@ def _run_conv(hipdnn, **config):
         path,
         graph_json,
         tensor_infos,
-        SuiteConfig(warmup_iters=1, benchmark_iters=3, **config),
+        SuiteConfig(
+            warmup_iters=1,
+            benchmark_iters=3,
+            **config,
+        ),
         Reporter(output=io.StringIO()),
         [hipdnn_planner(hipdnn.Handle())],
     )
@@ -155,6 +159,56 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
     # The provider logs no tuning line for plain convolution plans, so the
     # knob is pinned by the unit test
     # test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy.
+
+
+def test_oracle_times_dgrad_and_fwd(hipdnn, plugin_path_cli_args, tmp_path):
+    """Both tuned rows must complete when the suite measures two convolutions."""
+    dgrad, fwd = (
+        load_graph(f"sample_conv_{direction}.json")[0] for direction in ("dgrad", "fwd")
+    )
+
+    def run(name, paths):
+        output = tmp_path / f"{name}.json"
+        proc = run_capped(
+            [
+                sys.executable,
+                "-m",
+                "dnn_benchmarking",
+                "--graph",
+                *map(str, paths),
+                "--engine",
+                "MIOPEN_ENGINE",
+                "--oracle",
+                "--fresh-state",
+                "--oracle-timeout",
+                "180",
+                "--warmup",
+                "1",
+                "--iters",
+                "3",
+                "--benchmark-work-dir",
+                str(tmp_path / "work"),
+                "--output",
+                str(output),
+                *plugin_path_cli_args,
+            ],
+            900,
+        )
+        assert proc.returncode == 0, proc.stderr[-4000:]
+        graphs = json.loads(output.read_text())["graphs"]
+        assert [Path(graph["graph_path"]).name for graph in graphs] == [
+            path.name for path in paths
+        ]
+        for graph in graphs:
+            [row] = graph["results"]
+            assert row["status"] == "success" and row["oracle_error"] is None, row
+            assert row["oracle"]["tuning_available"]
+            assert row["oracle"]["kernel"]["median_ms"] > 0
+            assert row["oracle"]["timing"]["samples"] == 3
+
+    run("dgrad-control", [dgrad])
+    run("fwd-control", [fwd])
+    run("mixed-suite", [dgrad, fwd])
 
 
 @pytest.mark.parametrize("graph_name", ["sample_conv_fwd.json", "sample_relu.json"])

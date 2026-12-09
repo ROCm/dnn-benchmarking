@@ -479,8 +479,8 @@ instead. A different PyTorch build than the one required by `--mode` also
 asks for `--clean` or a different workspace.
 
 The CMake build directories live in the checkout (`rocm-libraries/build`,
+`rocm-libraries/bindings/python/hipdnn-frontend/build`, or legacy
 `rocm-libraries/projects/hipdnn/python/build`), so every workspace shares
-them. Each records its full CMake configure argument list in
 `dnn-bench-prefixes.json`: the install and toolchain prefixes, the GPU
 architecture, the defaults setup passes and any `--cmake-arg` defines. A run
 whose configure arguments differ (another `--workspace`, `--rocm-prefix` or
