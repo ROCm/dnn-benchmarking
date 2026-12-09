@@ -34,12 +34,15 @@ def apply_config_file(args: argparse.Namespace) -> None:
     ``defaults < config < explicit CLI``. The config ``[[engines]]`` matrix
     (engine IDs plus any per-engine plugin paths) is dropped as a unit when
     ``--engine`` or ``--plugin-path`` is given; a top-level ``plugin_path``
-    is kept unless ``--plugin-path`` overrides it.
+    is kept unless ``--plugin-path`` overrides it. ``--engine`` also replaces
+    configured exclusions, unless ``--exclude-engine`` is supplied on the CLI.
     """
     overrides: Dict[str, Any] = {}
     if getattr(args, "config", None) is not None:
         path = Path(args.config)
         overrides, matrix = _normalise_config(_load_toml(path), path)
+        if "engine" in args:
+            overrides.pop("exclude_engine", None)
         if "engine" not in args and "plugin_path" not in args:
             overrides.update(matrix)
 
@@ -132,11 +135,22 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                 )
             return [_path_from_config(base_dir, item) for item in value]
         case ConfigKind.STRING_LIST:
-            if not _is_path_list(value):
+            if key == "exclude_engine":
+                if not isinstance(value, list) or not all(
+                    isinstance(item, str) and item for item in value
+                ):
+                    raise ValueError(
+                        f"Config field '{key}' must be a list of non-empty strings"
+                    )
+            elif not _is_path_list(value):
                 raise ValueError(
                     f"Config field '{key}' must be a non-empty list of strings"
                 )
             try:
+                if option.action == "extend":
+                    return [
+                        result for item in value for result in option.parser_type(item)
+                    ]
                 return [option.parser_type(item) for item in value]
             except argparse.ArgumentTypeError as e:
                 raise ValueError(f"Config field '{key}' {e}") from e

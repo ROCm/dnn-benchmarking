@@ -143,7 +143,7 @@ def parse_engine_id(token: str) -> int:
 
 
 def _parse_engine_list(s: str) -> List[int]:
-    """Parse ``--engine`` as an ordered comma list; duplicates are kept."""
+    """Parse an ordered comma list of engines; duplicates are kept."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one engine")
@@ -408,6 +408,19 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         metavar="ENGINES",
         help="comma list of engine names, decimal IDs or 0x hex IDs, run in order "
         "(default: all discovered)",
+    ),
+    CliOption(
+        flags=("--exclude-engine",),
+        dest="exclude_engine",
+        group="Runtime/Selection",
+        parser_type=_parse_engine_list,
+        action="extend",
+        default=_default(SuiteConfig, "excluded_engines"),
+        metavar="ENGINES",
+        help="comma list of engine names, decimal IDs or 0x hex IDs to exclude; "
+        "repeatable",
+        config_key="exclude_engine",
+        config_kind=ConfigKind.STRING_LIST,
     ),
     CliOption(
         flags=("--knob",),

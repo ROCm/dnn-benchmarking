@@ -93,6 +93,7 @@ in the same way.
 |---|---|---|
 | `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. See [Several runtimes](#several-runtimes). |
 | `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
+| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engines from execution. Repeat for more engines. See [Engine selection](#engine-selection). |
 | `--knob KEY=VAL[,...]` | none | Comma list of explicit hipDNN knob settings (requires `--engine`). Validated strictly against the engine's exposed knobs. |
 | `--sweep-knobs`, `--no-sweep-knobs` | off | Run the unpinned baseline plus every exact candidate knob tuple for each `--engine` (uses candidate enumeration or `--knob-candidates`). |
 | `--knob-candidates PATH` | none | JSON file listing exact candidate knob-tuple objects for `--sweep-knobs`. |
@@ -408,6 +409,22 @@ code 2 and names the engine. With a comma list in `--plugin-path`, the tool
 checks each engine against its own plugin path before the first graph.
 To list the engine names and IDs of a plugin directory, run
 `hipdnn_list_engines --plugin-dir <dir>`.
+
+`--exclude-engine` accepts a comma list of the same name and ID forms.
+Repeat it to add more engines. Duplicate IDs are removed in first-seen order.
+An excluded engine is not built, timed, tuned or profiled. It adds no result
+row. Other runtimes are not affected. The run records the IDs in
+`run.config.excluded_engines`.
+
+The same engine cannot appear in both `--engine` and `--exclude-engine`,
+even when one uses a name and the other uses an ID. The run stops with exit
+code 2. An exclusion that no loaded plugin provides also stops with exit
+code 2. With multiple plugin paths, any one of them can provide the engine.
+
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json \
+  --exclude-engine MIOPEN_ENGINE_DETERMINISTIC
+```
 
 A `--plugin-path` entry can also name one plugin library file, for example
 `.../hipdnn_plugins/engines/libmiopen_plugin.so`. hipDNN then loads only that
@@ -993,10 +1010,11 @@ differences:
 | `version` | none. Must be `1` when present. |
 | `graphs` (list of paths) | `--graph`. A `s3://` entry stays as written. |
 | `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
+| `exclude_engine` (list of engine name or ID strings, with optional commas) | `--exclude-engine` |
 | `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
 
-`sample_configs/config.toml.example` lists every key. An unknown key, a wrong
-type or a value outside the choices stops the run with exit code 2.
+`sample_configs/config.toml.example` lists every key. An unknown key, a
+wrong type or a value outside the choices stops the run with exit code 2.
 
 Rules for `[[engines]]`:
 
@@ -1005,6 +1023,8 @@ Rules for `[[engines]]`:
   `plugin_path` must be unset.
 - `--engine` or `--plugin-path` on the command line replaces the whole engine
   list. A top-level `plugin_path` stays when you give only `--engine`.
+- `--engine` replaces `exclude_engine` from the config file. An explicit
+  `--exclude-engine` still applies and must not overlap `--engine`.
 
 ## Output
 
@@ -1196,8 +1216,9 @@ dnn-benchmark compare base.json new.json
 ```
 
 To compare the default hipDNN heuristic choice with cuDNN, collect AMD
-results with `--runtime hipdnn --validate pytorch --oracle` and no `--engine`
-filter. Collect NVIDIA results with the command in [cuDNN runtime](#cudnn-runtime).
+results with `--runtime hipdnn --validate pytorch --oracle`, without
+`--engine` or `--exclude-engine`. Collect NVIDIA results with the command
+in [cuDNN runtime](#cudnn-runtime).
 Then choose the plan and comparison:
 
 ```bash

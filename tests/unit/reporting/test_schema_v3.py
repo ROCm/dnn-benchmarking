@@ -23,7 +23,7 @@ from dnn_benchmarking.reporting.suite_results import (
 TOP_KEYS = {"schema_version", "tool", "run", "environment", "summary", "graphs"}
 RUN_KEYS = {"started_at", "finished_at", "complete", "argv", "config"}
 CONFIG_KEYS = {
-    "runtime", "runtimes", "engine_filter", "plugin_paths", "warmup_iters", "iters",
+    "runtime", "runtimes", "engine_filter", "excluded_engines", "plugin_paths", "warmup_iters", "iters",
     "min_time_ms", "cache_mode", "rotate_buffers", "timing_block", "seed",
     "input_recipe", "input_recipe_version", "knobs", "sweep_knobs", "validate",
     "rtol", "atol", "reference_precision", "oracle", "autotune",

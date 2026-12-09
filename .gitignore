@@ -17,6 +17,7 @@ MANIFEST
 
 # Test / coverage
 .pytest_cache/
+.hypothesis/
 .coverage
 .coverage.*
 htmlcov/

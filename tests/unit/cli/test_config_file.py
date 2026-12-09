@@ -12,6 +12,7 @@ import pytest
 
 from dnn_benchmarking.cli.config_file import apply_config_file
 from dnn_benchmarking.cli.parser import CONFIG_OPTIONS, create_parser
+from dnn_benchmarking.config.benchmark_config import SuiteConfig
 
 ROOT = Path(__file__).resolve().parents[3]
 MIOPEN_ENGINE_ID = 0x15B46865C717A122  # FNV-1a-64("MIOPEN_ENGINE"), below 2**63
@@ -78,6 +79,87 @@ def test_invalid_engine_tokens_are_usage_errors(token: str) -> None:
 def test_engine_list_keeps_order_and_duplicates() -> None:
     args = create_parser().parse_args(["-e", "3, 1,3,MIOPEN_ENGINE"])
     assert args.engine == [3, 1, 3, MIOPEN_ENGINE_ID]
+
+
+def test_exclusions_resolve_repeatable_cli_and_config_with_cli_precedence(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml",
+        'version = 1\nexclude_engine = ["MIOPEN_ENGINE,0xffffffffffffffff", '
+        '"MIOPEN_ENGINE"]\n',
+    )
+    args = _parse_with_config(["--config", str(config)])
+    assert SuiteConfig.from_namespace(args).excluded_engines == [MIOPEN_ENGINE_ID, -1]
+
+    args = _parse_with_config(
+        [
+            "--config",
+            str(config),
+            "--exclude-engine",
+            "7,0x8,7",
+            "--exclude-engine",
+            "8,9",
+        ]
+    )
+    assert SuiteConfig.from_namespace(args).excluded_engines == [7, 8, 9]
+
+
+def test_exclusion_rejects_name_and_id_overlap():
+    args = _parse_with_config(
+        ["--engine", "MIOPEN_ENGINE", "--exclude-engine", f"7,{hex(MIOPEN_ENGINE_ID)}"]
+    )
+    with pytest.raises(ValueError):
+        SuiteConfig.from_namespace(args)
+
+
+@pytest.mark.parametrize("token", ["", " ", ",", str(2**64), "0x1" + "0" * 16])
+def test_invalid_exclusion_is_usage_error(token):
+    with pytest.raises(SystemExit) as exc:
+        create_parser().parse_args(["--exclude-engine", token])
+    assert exc.value.code == 2
+
+
+def test_invalid_config_exclusion_list_is_rejected(tmp_path):
+    message = _config_error(tmp_path, 'exclude_engine = ["7", ","]')
+    assert "exclude_engine" in message
+
+
+@pytest.mark.parametrize("body", ["exclude_engine = []", 'exclude_engine = ["7"]'])
+def test_config_exclusion_list_accepts_empty_and_string_ids(tmp_path, body):
+    config = _write_config(tmp_path / "bench.toml", body)
+    args = _parse_with_config(["--config", str(config)])
+    assert SuiteConfig.from_namespace(args).excluded_engines == (
+        [] if body.endswith("[]") else [7]
+    )
+
+
+@pytest.mark.parametrize("value", ["[123]", '[""]', '"7"'])
+def test_config_exclusion_rejects_invalid_lists(tmp_path, value):
+    message = _config_error(tmp_path, f"exclude_engine = {value}")
+    assert "list of non-empty strings" in message
+
+
+def test_cli_engine_replaces_config_exclusions(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml", 'exclude_engine = ["7"]\n[[engines]]\nid = "8"\n'
+    )
+    args = _parse_with_config(["--config", str(config), "-e", "7"])
+    selected = SuiteConfig.from_namespace(args)
+    assert selected.engine_filter == [7]
+    assert not selected.excluded_engines
+    args = _parse_with_config(
+        ["--config", str(config), "-e", "7", "--exclude-engine", "7"]
+    )
+    with pytest.raises(ValueError):
+        SuiteConfig.from_namespace(args)
+
+
+def test_config_engine_matrix_and_exclusion_are_combined(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml", 'exclude_engine = ["7"]\n[[engines]]\nid = "8"\n'
+    )
+    selected = SuiteConfig.from_namespace(_parse_with_config(["--config", str(config)]))
+    assert selected.engine_filter == [8]
+    assert selected.excluded_engines == [7]
 
 
 def test_plugin_path_is_a_comma_list() -> None:

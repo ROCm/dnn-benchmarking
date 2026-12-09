@@ -46,6 +46,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     RuntimeName.HIPDNN: frozenset(
         {
             "--engine",
+            "--exclude-engine",
             "--knob",
             "--sweep-knobs",
             "--knob-candidates",
@@ -414,6 +415,7 @@ class SuiteConfig:
         benchmark_iters: Number of benchmark iterations for timing.
         seed: Random seed for reproducible inputs.
         engine_filter: If set, ordered engine selections to run.
+        excluded_engines: Engine IDs excluded from hipDNN execution.
         validation: Reference validation configuration (provider + tolerances).
         verbose: If True, print rich per-engine block per graph instead of summary.
         oracle: Build and time a second plan per engine with
@@ -446,6 +448,7 @@ class SuiteConfig:
     benchmark_iters: int = 100
     seed: int = 0
     engine_filter: Optional[List[int]] = None
+    excluded_engines: Optional[List[int]] = None
     verbose: bool = False
     oracle: bool = False
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
@@ -537,6 +540,7 @@ class SuiteConfig:
             seed=args.seed,
             input_recipe=getattr(args, "input_recipe", "centered"),
             engine_filter=args.engine,
+            excluded_engines=getattr(args, "exclude_engine", None),
             knobs=getattr(args, "knob", None),
             sweep_knobs=bool(getattr(args, "sweep_knobs", False)),
             knob_candidates=getattr(args, "knob_candidates", None),
@@ -595,6 +599,14 @@ class SuiteConfig:
         )
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
+        if self.excluded_engines is not None:
+            self.excluded_engines = list(dict.fromkeys(self.excluded_engines))
+        if self.engine_filter is not None and set(self.engine_filter) & set(
+            self.excluded_engines or ()
+        ):
+            raise ValueError(
+                "--engine and --exclude-engine cannot select the same engine"
+            )
         if self.plugin_paths is not None:
             if len(self.plugin_paths) == 0:
                 raise ValueError("--plugin-path must list at least one path")
@@ -648,6 +660,7 @@ class SuiteConfig:
             raise ValueError("--knob-candidates requires --sweep-knobs")
         runtime_options = [
             ("--engine", self.engine_filter is not None),
+            ("--exclude-engine", bool(self.excluded_engines)),
             ("--knob", bool(self.knobs)),
             ("--sweep-knobs", self.sweep_knobs),
             ("--knob-candidates", self.knob_candidates is not None),
@@ -684,6 +697,7 @@ class SuiteConfig:
         """Keep fast mode limited to timing one hipDNN engine."""
         rejected = [
             ("--validate", self.validation.enabled),
+            ("--exclude-engine", bool(self.excluded_engines)),
             ("--oracle", self.oracle),
             ("--sweep-knobs", self.sweep_knobs),
             ("--pmc", self.metrics.pmc_set is not None),

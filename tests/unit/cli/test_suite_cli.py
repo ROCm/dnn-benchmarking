@@ -522,6 +522,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "runtime": "hipdnn",
         "runtimes": ["hipdnn"],
         "engine_filter": None,
+        "excluded_engines": None,
         "warmup_iters": 3,
         "iters": 11,
         "min_time_ms": 5.0,
@@ -576,8 +577,12 @@ def test_run_config_records_non_default_selection_and_validation(
         _graphs(tmp_path, 1),
     )
     config = SuiteResult.load(out)["run"]["config"]
-    picked = {k: config[k] for k in ("engine_filter", "rtol")}
-    assert picked == {"engine_filter": ["0x15B46865C717A122"], "rtol": 1e-3}
+    picked = {k: config[k] for k in ("engine_filter", "excluded_engines", "rtol")}
+    assert picked == {
+        "engine_filter": ["0x15B46865C717A122"],
+        "excluded_engines": None,
+        "rtol": 1e-3,
+    }
     selection = ("autotune", "fresh_state", "benchmark_work_dir")
     assert [config[k] for k in selection] == [True, True, str(work)]
 
@@ -686,6 +691,62 @@ def test_unknown_engine_in_one_plugin_path_is_usage_error(
     )
     assert code == 2
     assert f"plugin loaded from {b}: 0x0000000000000001" in text
+
+
+def test_excluded_engine_must_be_loaded(tmp_path, monkeypatch):
+    _fake_hipdnn(monkeypatch, loaded={1})
+    code, text = _run(
+        _args("--exclude-engine", "missing", "--plugin-path", str(tmp_path)),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert "--exclude-engine" in text and "missing" in text
+
+
+def test_exclusion_checks_all_per_engine_plugin_paths(tmp_path, monkeypatch):
+    a, b = _plugin_dirs(tmp_path)
+    calls = _fake_hipdnn(monkeypatch, loaded={a: {1, 4}, b: {2, 3}})
+    config = suite_runner_cli.SuiteConfig.from_namespace(
+        _args("-e", "1,2", "--exclude-engine", "3,4", "--plugin-path", f"{a},{b}")
+    )
+    runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
+
+
+def test_exclusion_unknown_in_all_per_engine_plugin_paths(tmp_path, monkeypatch):
+    a, b = _plugin_dirs(tmp_path)
+    calls = _fake_hipdnn(monkeypatch, loaded={a: {1, 4}, b: {2, 3}})
+    code, text = _run(
+        _args("-e", "1,2", "--exclude-engine", "3,4,5", "--plugin-path", f"{a},{b}"),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert "--exclude-engine" in text and "0x0000000000000005" in text
+    assert "0x0000000000000003" not in text
+    assert "0x0000000000000004" not in text
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
+
+
+def test_run_config_records_exclusions(tmp_path, runtime):
+    runtime(lambda path: _graph(path, [_passed()]))
+    out = tmp_path / "out.json"
+    _run(
+        _args(
+            "-o",
+            str(out),
+            "--exclude-engine",
+            "MIOPEN_ENGINE,7,-1",
+            "--exclude-engine",
+            "7",
+        ),
+        _graphs(tmp_path, 1),
+    )
+    config = SuiteResult.load(out)["run"]["config"]
+    assert config["excluded_engines"] == [
+        "0x15B46865C717A122",
+        "0x0000000000000007",
+        "0xFFFFFFFFFFFFFFFF",
+    ]
 
 
 def test_missing_plugin_path_is_usage_error(tmp_path, monkeypatch) -> None:

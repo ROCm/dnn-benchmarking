@@ -90,6 +90,7 @@ def reference(ctx):
     return row
 
 def hip_row(args, handle):
+    assert args.engine == 1
     m = record(args.graph.stem, args.timing_policy, 'engine')
     if args.save_outputs:
         np.save(hip.output_file(args.out_dir, 2), np.ones(4))

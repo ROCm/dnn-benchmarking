@@ -1,4 +1,4 @@
-# Complete dnn-benchmark config example: every config key is listed here.
+# dnn-benchmark config example: every config key.
 #
 # Explicit CLI flags override config values (booleans too: --no-verbose,
 # --no-autotune, ...), so this file works as a base recipe:
@@ -30,6 +30,7 @@ seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
 runtime = "hipdnn"   # "hipdnn" or "pytorch"
+exclude_engine = []
 
 # Plugin directory, or a list matching the [[engines]] order. setup_env.py
 # prints the selected prefix; defaults to $ROCM_PATH/lib/hipdnn_plugins/engines

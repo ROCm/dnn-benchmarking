@@ -240,6 +240,11 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
             if config.engine_filter is not None
             else None
         ),
+        "excluded_engines": (
+            [engine_id_hex(e) for e in config.excluded_engines]
+            if config.excluded_engines
+            else None
+        ),
         "plugin_paths": (
             [str(p) for p in config.plugin_paths]
             if config.plugin_paths is not None
