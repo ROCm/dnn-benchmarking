@@ -226,8 +226,9 @@ def _prefer_rocm_fa_library(
 def rocm_fa_library(state: PyTorchSdpaBackendState) -> Optional[str]:
     """Return the ROCm Flash Attention preference under ``state``.
 
-    PyTorch serves ``Default`` with AOTriton and keeps the previous preference
-    when it refuses a library. Return ``None`` when the API is unavailable.
+    PyTorch uses AOTriton for ``Default``. Return ``None`` when the API is
+    unavailable. Raise ``PyTorchSdpaBackendUnavailableError`` if PyTorch
+    refuses the library.
     """
     if not torch_support.is_rocm_build():
         return None
@@ -261,14 +262,21 @@ def strict_sdpa_selection() -> Optional[PyTorchSdpaBackendName]:
     return state.selection
 
 
+def has_default_rocm_fa_preference() -> bool:
+    state = _ACTIVE_SDPA_BACKEND.get()
+    return (
+        state is not None
+        and state.selection is PyTorchSdpaBackendName.DEFAULT
+        and state.rocm_fa_library is not None
+        and not _REFERENCE_PASS.get()
+    )
+
+
 @contextmanager
 def native_sdpa_call() -> Iterator[None]:
-    """Scope a native SDPA kernel call made outside ``execute_selected_sdpa``.
+    """Apply the ROCm Flash preference to a default forward or fused backward.
 
-    A backward replays the fused kernel its forward probe selected. PyTorch
-    reads the ROCm Flash preference on each call, so the call runs under the
-    selected preference. Each call counts as a native call of the selected
-    category.
+    Hold the selection lock and count a successful call as native.
     """
     state = _ACTIVE_SDPA_BACKEND.get()
     library = state.rocm_fa_library if state is not None else None

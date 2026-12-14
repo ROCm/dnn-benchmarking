@@ -248,10 +248,11 @@ A timed iteration does one backward kernel call. With `enable_gqa`, the Flash
 backward writes dK and dV at the K/V head count. With expanded K and V, the
 iteration sums dK and dV over each head group.
 
-For Flash, the forward probe pads Q, K and V head dimensions to multiples
-of eight. Setup reuses those tensors and pads the graph's O to match V.
-Each timed call pads dO when necessary and slices the gradients to the
-original head dimensions. The slices are views and add no kernel launches.
+For Flash, PyTorch pads the Q, K and V head dimensions to multiples of eight.
+Setup reuses the padded tensors that the forward probe saved. It pads the
+graph's O to match V. Each timed call pads dO when necessary, as in a
+PyTorch training step. It slices the gradients to the original head
+dimensions. The slices are views and add no kernel launches.
 
 - With the default selection, the backward kernel is the one the forward
   dispatches to. If default dispatch chooses neither Flash nor

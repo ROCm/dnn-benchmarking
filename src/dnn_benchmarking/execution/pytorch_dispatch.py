@@ -63,6 +63,17 @@ SDPA_BACKEND_OPS: Dict[str, str] = {
 #: kernel list. The oracle pass copies such warnings from the tuned child.
 DISPATCH_NOT_RECORDED = "dispatch not recorded"
 
+MATH_FORWARD_NOTE = (
+    "PyTorch SDPA: default dispatch fell back to math with a ROCm Flash "
+    "Attention library preference"
+)
+MATH_BACKWARD_NOTE = (
+    "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
+    "neither the Flash nor the memory-efficient kernel, or the graph uses "
+    "ALiBi, variable lengths or dropout), so the backward runs as a manual "
+    "fp32 flash-attention formula"
+)
+
 #: Kineto level above all of its messages. Kineto prints its own lines on
 #: stderr at each profiler start and stop, which the console reserves for
 #: progress, warnings and errors. A failed capture gets a row warning instead.
@@ -94,6 +105,12 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
     """
     backends = (SDPA_BACKEND_OPS.get(name) for name in _in_order(events, "cpu_op"))
     return ",".join(dict.fromkeys(b for b in backends if b is not None)) or None
+
+
+def has_fused_sdpa(backend: Optional[str]) -> bool:
+    return bool(backend) and any(
+        name in ("flash", "efficient") for name in backend.split(",")
+    )
 
 
 def profile_launch(launch: Callable[[], None]) -> List[Dict[str, Any]]:

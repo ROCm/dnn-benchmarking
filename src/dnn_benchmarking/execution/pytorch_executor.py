@@ -190,9 +190,7 @@ class PyTorchCudaExecutor:
             torch.cuda.synchronize()
             events = pytorch_dispatch.profile_launch(launch)
         backend = pytorch_dispatch.sdpa_backend(events)
-        rocm_fused = backend is not None and any(
-            name in ("flash", "efficient") for name in backend.split(",")
-        )
+        rocm_fused = pytorch_dispatch.has_fused_sdpa(backend)
         return {
             "sdpa_backend": backend,
             "fa_library": (

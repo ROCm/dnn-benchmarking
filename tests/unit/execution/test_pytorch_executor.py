@@ -383,7 +383,16 @@ def test_dispatch_profiles_one_replay_of_the_timed_inputs(
     }
 
 
-def test_efficient_dispatch_records_ck_preference(rocm_module, monkeypatch, fake_cuda):
+@pytest.mark.parametrize(
+    "aten_op, backend, library",
+    [
+        ("_scaled_dot_product_efficient_attention", "efficient", "ck"),
+        ("_scaled_dot_product_attention_math", "math", None),
+    ],
+)
+def test_dispatch_attributes_ck_only_to_fused_backends(
+    rocm_module, monkeypatch, fake_cuda, aten_op, backend, library
+) -> None:
     from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
 
     preferred = "aotriton"
@@ -396,9 +405,7 @@ def test_efficient_dispatch_records_ck_preference(rocm_module, monkeypatch, fake
 
     def profile_launch(launch):
         launch()
-        return [
-            {"cat": "cpu_op", "name": "aten::_scaled_dot_product_efficient_attention"}
-        ]
+        return [{"cat": "cpu_op", "name": f"aten::{aten_op}"}]
 
     monkeypatch.setattr(
         _sdpa_backend.torch.backends.cuda,
@@ -411,7 +418,7 @@ def test_efficient_dispatch_records_ck_preference(rocm_module, monkeypatch, fake
     executor.benchmark({1: "x"})
 
     dispatch = executor.capture_dispatch()
-    assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == ("efficient", "ck")
+    assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == (backend, library)
     assert preferred == "aotriton"
 
 

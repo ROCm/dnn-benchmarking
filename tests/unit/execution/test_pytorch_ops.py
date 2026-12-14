@@ -1606,11 +1606,6 @@ class TestPyTorchOpsNewHandlers:
         monkeypatch.setattr(
             torch.ops.aten, "_scaled_dot_product_flash_attention_backward", aten
         )
-        if d_v != flash_v:
-            probe = backward_probe(q, k, v)
-            torch.testing.assert_close(
-                sdpa.fused_logsumexp(probe, 3), probe_stats.unsqueeze(-1)
-            )
 
         rep = q.shape[1] // kv_heads
         backward = sdpa._prepare_fused_backward(
@@ -4477,6 +4472,64 @@ class TestSdpaTimedRegion:
         recomputed = {"aten.logsumexp.default", "aten.bmm.default", "aten.mm.default"}
         assert not recomputed & set(timed), f"stats recomputed in timed run: {timed}"
         torch.testing.assert_close(replay[5], self._expected_stats(tensors, causal))
+
+    def test_padded_flash_forward_uses_saved_stats(self, monkeypatch) -> None:
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        saved_stats = torch.full((1, 1, 4), 3.5)
+
+        class FlashAttention(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, query):
+                ctx._saved_logsumexp = saved_stats
+                return query.new_full((1, 1, 4, 64), 2)
+
+        def flash_forward(query, key, value, **kwargs):
+            return FlashAttention.apply(query)[..., :60]
+
+        monkeypatch.setattr(
+            torch.nn.functional, "scaled_dot_product_attention", flash_forward
+        )
+        replay = pytorch_ops.ReplayTensors(
+            {uid: torch.zeros(1, 1, 4, 60) for uid in (1, 2, 3)}
+        )
+        graph = pytorch_ops.compile_graph(self._graph(stats=True))
+        graph.execute(replay)
+
+        torch.testing.assert_close(replay[4], torch.full((1, 1, 4, 60), 2.0))
+        torch.testing.assert_close(replay[5], saved_stats.unsqueeze(-1))
+        assert sdpa._STATS_FALLBACK_WARNING not in replay.notes
+
+    @pytest.mark.parametrize("library", [None, "ck"])
+    def test_default_math_fallback_warns_with_library_preference(
+        self, monkeypatch, library
+    ) -> None:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        from dnn_benchmarking.execution.pytorch_dispatch import MATH_FORWARD_NOTE
+        from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
+
+        monkeypatch.setattr(_sdpa_backend.torch_support, "is_rocm_build", lambda: True)
+        monkeypatch.setattr(
+            torch.backends.cuda,
+            "preferred_rocm_fa_library",
+            lambda library=None: "aotriton",
+            raising=False,
+        )
+        replay = pytorch_ops.ReplayTensors(
+            {
+                1: torch.zeros(1, 1, 2, 4),
+                2: torch.zeros(1, 1, 2, 4),
+                3: torch.full((1, 1, 2, 6), 2.0),
+            }
+        )
+        graph = pytorch_ops.compile_graph(self._graph())
+        state = pytorch_ops.PyTorchSdpaBackendState("default", library)
+        with sdpa_kernel(SDPBackend.MATH), pytorch_ops.use_pytorch_sdpa_backend(state):
+            graph.execute(replay)
+
+        torch.testing.assert_close(replay[4], torch.full((1, 1, 2, 6), 2.0))
+        assert (MATH_FORWARD_NOTE in replay.notes) is (library == "ck")
 
     def test_math_backend_stats_are_computed(self) -> None:
         """The math backend saves no log-sum-exp, so the handler computes it."""

@@ -19,6 +19,7 @@ from ....graph.varlen import (
     sdpa_operands,
 )
 from ....metrics.analytical.sdpa import alibi_slopes, sdpa_band
+from ...pytorch_dispatch import MATH_BACKWARD_NOTE, MATH_FORWARD_NOTE
 from ...sdpa_dropout import SdpaDropout, read_dropout
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
@@ -28,6 +29,7 @@ from .._sdpa_backend import (
     default_sdpa_avoids_math,
     execute_selected_sdpa,
     fused_logsumexp,
+    has_default_rocm_fa_preference,
     native_sdpa_call,
     reference_sdpa_call,
     strict_sdpa_selection,
@@ -645,6 +647,35 @@ _MATH_BACKEND_MESSAGE = (
 )
 
 
+def _note_default_math(
+    tensors: Dict[int, torch.Tensor],
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    dropout_p: float,
+    is_causal: bool,
+    scale: Optional[float],
+    enable_gqa: bool,
+) -> None:
+    if (
+        isinstance(tensors, ReplayTensors)
+        and has_default_rocm_fa_preference()
+        and MATH_FORWARD_NOTE not in tensors.notes
+        and not default_sdpa_avoids_math(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+    ):
+        tensors.note(MATH_FORWARD_NOTE)
+
+
 def _require_fused_default_sdpa(
     tensors: Dict[int, torch.Tensor],
     q: torch.Tensor,
@@ -661,6 +692,9 @@ def _require_fused_default_sdpa(
     copy this handler keeps out of the timed region.
     """
     if not _gqa_call_is_timed_on_gpu(tensors, q, enable_gqa):
+        _note_default_math(
+            tensors, q, k, v, attn_mask, 0.0, is_causal, scale, enable_gqa
+        )
         return
     if not default_sdpa_avoids_math(
         q,
@@ -707,6 +741,9 @@ def _fused_kv_for_call(
     A call that math would still serve after that is refused.
     """
     if not _gqa_call_is_timed_on_gpu(tensors, q, enable_gqa):
+        _note_default_math(
+            tensors, q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa
+        )
         return k, v, enable_gqa
     if default_sdpa_avoids_math(
         q,
@@ -2113,14 +2150,6 @@ def _check_backward_dropout(
         _check_explicit_dropout(node, graph_json, dropout)
 
 
-_MATH_BACKWARD_NOTE = (
-    "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
-    "neither the Flash nor the memory-efficient kernel, or the graph uses "
-    "ALiBi, variable lengths or dropout), so the backward runs as a manual "
-    "fp32 flash-attention formula"
-)
-
-
 class _FusedBackward(NamedTuple):
     """A fused SDPA backward kernel call, built once from a forward probe.
 
@@ -2597,7 +2626,7 @@ def compile_sdpa_backward(
                     )
                 return
             if isinstance(tensors, ReplayTensors):
-                tensors.note(_MATH_BACKWARD_NOTE)
+                tensors.note(MATH_BACKWARD_NOTE)
 
         attn_mask, is_causal, scale_value, rep_k, rep_v = _replay_constant(
             tensors, ("sdpa_bwd_bounds", dq_uid), lambda: resolve(tensors, q, k, v)

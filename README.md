@@ -93,7 +93,7 @@ before using `--validate pytorch` with that setup.
    PyTorch baseline, add `--hipdnn-vs-pytorch`:
 
    ```bash
-   dnn-benchmark compare hipdnn-and-pytorch.json ck.json --hipdnn-vs-pytorch --by default
+   dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
    ```
 
 More examples:

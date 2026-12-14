@@ -26,6 +26,11 @@ from statistics import geometric_mean
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..cli.parser import _at_least
+from ..execution.pytorch_dispatch import (
+    MATH_BACKWARD_NOTE,
+    MATH_FORWARD_NOTE,
+    has_fused_sdpa,
+)
 from .reporter import _clip, _fmt_time, _render_table, _width
 from .suite_results import SuiteResult
 
@@ -77,7 +82,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--hipdnn-vs-pytorch",
         action="store_true",
-        help="pair hipDNN in A with the PyTorch OOTB baseline in B; "
+        help="compare the PyTorch OOTB baseline in A with hipDNN in B; "
         "--by engine pairs every hipDNN row with that baseline; --by ref is invalid",
     )
     p.add_argument("--metric", choices=("kernel", "host"), default="kernel")
@@ -109,6 +114,20 @@ def _parser() -> argparse.ArgumentParser:
 def _engine_label(row: Dict[str, Any]) -> str:
     e = row["engine"]
     return e["name"] or e["id"] or row["runtime"]
+
+
+def _pytorch_baseline(row: Dict[str, Any]) -> Tuple[str, bool]:
+    dispatch = (row["ootb"] or {}).get("dispatch") or {}
+    backend = dispatch.get("sdpa_backend")
+    library = dispatch.get("fa_library")
+    label = _engine_label(row)
+    if backend:
+        label += f"[{backend}{f'/{library}' if library else ''}]"
+    warnings = row.get("warnings") or ()
+    not_fused = MATH_BACKWARD_NOTE in warnings or (
+        not has_fused_sdpa(backend) if backend else MATH_FORWARD_NOTE in warnings
+    )
+    return label, not_fused
 
 
 def _timing_meta(
@@ -266,6 +285,7 @@ def _pair(
     kind: str = "engine",
     *,
     allow_mismatch: bool = False,
+    hipdnn_vs_pytorch: bool = False,
 ) -> Pair:
     a_ms, a_iqr = _stat(ra, metric) if ra else (None, None)
     b_ms, b_iqr = _stat(rb, metric) if rb else (None, None)
@@ -281,6 +301,9 @@ def _pair(
         label="",
         in_geomean=False,
     )
+    baseline_not_fused = False
+    if hipdnn_vs_pytorch and ra is not None:
+        pair.engine_a, baseline_not_fused = _pytorch_baseline(ra)
     if ra is None and rb is None:
         pair.label = f"no {kind} row in either"
     for side, row, ms in (("A", ra, a_ms), ("B", rb, b_ms)):
@@ -299,6 +322,10 @@ def _pair(
     if failed:
         pair.speedup = a_ms / b_ms
         pair.label = f"{'+'.join(failed)} failed"
+        return pair
+    if baseline_not_fused:
+        pair.speedup = a_ms / b_ms
+        pair.label = "A not fused"
         return pair
     if metric == "kernel" and not allow_mismatch:
         mode_a, _, launch_a = _timing_meta(ra)
@@ -406,22 +433,23 @@ def compare(
     for ga, gb in matched:
         name = ga["graph_name"]
         if hipdnn_vs_pytorch:
-            ga, gb = _runtime_rows(ga, "hipdnn"), _runtime_rows(gb, "pytorch")
+            ga, gb = _runtime_rows(ga, "pytorch"), _runtime_rows(gb, "hipdnn")
         if mode == "tuned":
-            ga = _tuned_rows(ga)
             if not hipdnn_vs_pytorch:
-                gb = _tuned_rows(gb)
+                ga = _tuned_rows(ga)
+            gb = _tuned_rows(gb)
 
         kind = "ref" if by == "ref" else "engine"
         row_pairs: Iterable[Tuple[Optional[dict], Optional[dict]]]
-        if hipdnn_vs_pytorch and by in ("default", "engine"):
-            rb = next(iter(gb["results"]), None)
-            rows_a = (
-                [_default(ga, a["run"]["config"])]
-                if by == "default"
-                else ga["results"] or [None]
-            )
-            row_pairs = ((ra, rb) for ra in rows_a)
+        if hipdnn_vs_pytorch:
+            ra = _pick(ga, "best", metric) or next(iter(ga["results"]), None)
+            if by == "default":
+                rows_b = [_default(gb, b["run"]["config"])]
+            elif by == "best":
+                rows_b = [_pick(gb, by, metric, tuned=mode == "tuned")]
+            else:
+                rows_b = gb["results"] or [None]
+            row_pairs = ((ra, rb) for rb in rows_b)
         elif by == "engine":
             row_pairs = _same_engine_pairs(ga, gb)
         elif by == "default":
@@ -432,9 +460,7 @@ def compare(
             row_pairs = [
                 (
                     _pick(ga, by, metric, tuned=mode == "tuned"),
-                    _pick(
-                        gb, by, metric, tuned=mode == "tuned" and not hipdnn_vs_pytorch
-                    ),
+                    _pick(gb, by, metric, tuned=mode == "tuned"),
                 )
             ]
         for ra, rb in row_pairs:
@@ -445,7 +471,14 @@ def compare(
                     timer_mismatches += 1
             pairs.append(
                 _pair(
-                    name, ra, rb, metric, threshold, kind, allow_mismatch=allow_mismatch
+                    name,
+                    ra,
+                    rb,
+                    metric,
+                    threshold,
+                    kind,
+                    allow_mismatch=allow_mismatch,
+                    hipdnn_vs_pytorch=hipdnn_vs_pytorch,
                 )
             )
     ratios = [p.speedup for p in pairs if p.in_geomean]
@@ -455,10 +488,11 @@ def compare(
     )
     mixed_validation = sum(p.label.startswith("mixed validation") for p in pairs)
     unknown_spread = sum(p.label == "unknown spread" for p in pairs)
-    report = {
+    return {
         "convention": CONVENTION,
         "by": by,
         "mode": mode,
+        "hipdnn_vs_pytorch": hipdnn_vs_pytorch,
         "metric": metric,
         "threshold_pct": threshold,
         "pairs": [asdict(p) for p in pairs],
@@ -473,9 +507,6 @@ def compare(
         "unknown_spread": unknown_spread,
         "timer_mismatches": timer_mismatches,
     }
-    if hipdnn_vs_pytorch:
-        report["hipdnn_vs_pytorch"] = True
-    return report
 
 
 def _config_value(cfg: Dict[str, Any], key: str) -> Any:
@@ -516,8 +547,8 @@ def _print_table(
     print(_clip(_describe("A", *a), width), file=out)
     print(_clip(_describe("B", *b), width), file=out)
     heading = f"{CONVENTION}; {report['mode']} {report['metric']} median; threshold {report['threshold_pct']:g}%"
-    if report.get("hipdnn_vs_pytorch"):
-        heading += "; B uses PyTorch OOTB"
+    if report["hipdnn_vs_pytorch"]:
+        heading += "; A uses PyTorch OOTB"
     for line in textwrap.wrap(heading, width):
         print(line, file=out)
     pairs = report["pairs"]
