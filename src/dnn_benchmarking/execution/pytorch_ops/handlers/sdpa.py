@@ -2225,7 +2225,9 @@ def _prepare_fused_backward(
             def kernel(do, o, lse):
                 if pad_v:
                     do = torch.nn.functional.pad(do, (0, pad_v))
-                dq, dk, dv = aten(do, q_saved, k_saved, v_saved, o, lse, *args, scale=scale)
+                dq, dk, dv = aten(
+                    do, q_saved, k_saved, v_saved, o, lse, *args, scale=scale
+                )
                 if pad_qk:
                     dq, dk = dq[..., :d_qk], dk[..., :d_qk]
                 if pad_v:

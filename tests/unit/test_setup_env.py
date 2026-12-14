@@ -1665,7 +1665,17 @@ def test_read_rocm_pin_selects_per_arch_and_falls_back_to_default(
 
 
 @pytest.mark.parametrize(
-    "arch", ("gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1201")
+    "arch",
+    (
+        "gfx90a",
+        "gfx942",
+        "gfx950",
+        "gfx1100",
+        "gfx1101",
+        "gfx1150",
+        "gfx1151",
+        "gfx1201",
+    ),
 )
 def test_checked_in_pin_covers_architecture_at_kpack_floor(setup_env, arch) -> None:
     from packaging.version import Version

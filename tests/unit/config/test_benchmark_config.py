@@ -204,7 +204,14 @@ class TestSuiteConfigValidation:
     @pytest.mark.parametrize("backend", ["default", "flash", "efficient"])
     def test_rocm_fa_library_is_accepted_for_fused_sdpa(self, backend: str) -> None:
         args = _namespace(
-            ["-r", "pytorch", "--pytorch-sdpa-backend", backend, "--pytorch-rocm-fa-library", "ck"]
+            [
+                "-r",
+                "pytorch",
+                "--pytorch-sdpa-backend",
+                backend,
+                "--pytorch-rocm-fa-library",
+                "ck",
+            ]
         )
         config = SuiteConfig.from_namespace(args)
         assert config.pytorch_sdpa_backend.value == backend

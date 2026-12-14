@@ -2316,7 +2316,9 @@ class TestPyTorchSdpaBackendSelection:
         ):
             self._execute()
 
-        assert selected == ([] if member is None else [getattr(attention.SDPBackend, member)])
+        assert selected == (
+            [] if member is None else [getattr(attention.SDPBackend, member)]
+        )
         assert preference == ["aotriton"]
 
     def test_rocm_preference_is_restored_when_sdpa_raises(self) -> None:

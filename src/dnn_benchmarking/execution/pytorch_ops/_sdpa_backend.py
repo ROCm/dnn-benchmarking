@@ -344,7 +344,7 @@ def _sdpa_grad_fn(output: torch.Tensor) -> Any:
     """Find the SDPA node under Flash's optional output-unpadding slice."""
     grad_fn = output.grad_fn
     if grad_fn is not None and grad_fn.name() == "SliceBackward0":
-        (parent, _), = grad_fn.next_functions
+        ((parent, _),) = grad_fn.next_functions
         if parent is not None and "FlashAttentionBackward" in parent.name():
             return parent
     return grad_fn

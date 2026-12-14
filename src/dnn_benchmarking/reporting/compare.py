@@ -237,7 +237,9 @@ def _runtime_rows(graph: Dict[str, Any], runtime: str) -> Dict[str, Any]:
     return {
         **graph,
         "results": [
-            r for r in graph["results"] if r["role"] == "engine" and r["runtime"] == runtime
+            r
+            for r in graph["results"]
+            if r["role"] == "engine" and r["runtime"] == runtime
         ],
     }
 
@@ -430,7 +432,9 @@ def compare(
             row_pairs = [
                 (
                     _pick(ga, by, metric, tuned=mode == "tuned"),
-                    _pick(gb, by, metric, tuned=mode == "tuned" and not hipdnn_vs_pytorch),
+                    _pick(
+                        gb, by, metric, tuned=mode == "tuned" and not hipdnn_vs_pytorch
+                    ),
                 )
             ]
         for ra, rb in row_pairs:
@@ -440,7 +444,9 @@ def compare(
                 if ta is not None and tb is not None and ta != tb:
                     timer_mismatches += 1
             pairs.append(
-                _pair(name, ra, rb, metric, threshold, kind, allow_mismatch=allow_mismatch)
+                _pair(
+                    name, ra, rb, metric, threshold, kind, allow_mismatch=allow_mismatch
+                )
             )
     ratios = [p.speedup for p in pairs if p.in_geomean]
     validation_failures = sum(p.label.endswith(" failed") for p in pairs)

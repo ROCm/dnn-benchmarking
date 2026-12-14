@@ -197,7 +197,9 @@ def torch_events_module(request, monkeypatch, fake_cuda):
     yield from _load_executor_module(monkeypatch, fake_cuda, is_rocm=is_rocm)
 
 
-def _prepared(module, monkeypatch, fake_cuda, sdpa="default", fa_library=None, **policy):
+def _prepared(
+    module, monkeypatch, fake_cuda, sdpa="default", fa_library=None, **policy
+):
     compiled = RecordingCompiled(fake_cuda)
     monkeypatch.setattr(module.pytorch_ops, "compile_graph", lambda graph: compiled)
     executor = module.PyTorchCudaExecutor(
@@ -394,10 +396,15 @@ def test_efficient_dispatch_records_ck_preference(rocm_module, monkeypatch, fake
 
     def profile_launch(launch):
         launch()
-        return [{"cat": "cpu_op", "name": "aten::_scaled_dot_product_efficient_attention"}]
+        return [
+            {"cat": "cpu_op", "name": "aten::_scaled_dot_product_efficient_attention"}
+        ]
 
     monkeypatch.setattr(
-        _sdpa_backend.torch.backends.cuda, "preferred_rocm_fa_library", preference, raising=False
+        _sdpa_backend.torch.backends.cuda,
+        "preferred_rocm_fa_library",
+        preference,
+        raising=False,
     )
     monkeypatch.setattr(rocm_module.pytorch_dispatch, "profile_launch", profile_launch)
     executor, _ = _prepared(rocm_module, monkeypatch, fake_cuda, fa_library="ck")
