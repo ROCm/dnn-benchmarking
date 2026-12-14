@@ -1538,6 +1538,90 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(dk, dk_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dv, dv_ref, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.parametrize(
+        "d_qk, d_v, flash_qk, flash_v, kv_heads",
+        [
+            (60, 60, 64, 64, 2),
+            (100, 100, 104, 104, 1),
+            (60, 64, 64, 64, 2),
+            (64, 60, 64, 64, 2),
+            (64, 64, 64, 64, 2),
+        ],
+    )
+    def test_flash_backward_uses_padded_operands_and_returns_original_dims(
+        self, monkeypatch, d_qk, d_v, flash_qk, flash_v, kv_heads
+    ) -> None:
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        q = torch.full((1, 2, 3, d_qk), 1.0)
+        k = torch.full((1, kv_heads, 5, d_qk), 2.0)
+        v = torch.full((1, kv_heads, 5, d_v), 3.0)
+        o = torch.full((1, 2, 3, d_v), 4.0)
+        do = torch.full_like(o, 5.0)
+        stats = torch.full((1, 2, 3, 1), 6.0)
+        probe_output = torch.full((1, 3, 2, flash_v), -1.0).transpose(1, 2)
+        probe_stats = torch.full((1, 2, 3), -2.0)
+
+        def pad(tensor, width):
+            return torch.nn.functional.pad(tensor, (0, width - tensor.shape[-1]))
+
+        class FlashAttention(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, query):
+                ctx._saved_query = pad(query, flash_qk)
+                ctx._saved_key = pad(k, flash_qk)
+                ctx._saved_value = pad(v, flash_v)
+                ctx._saved_output = probe_output.detach()
+                ctx._saved_logsumexp = probe_stats
+                ctx._saved_cum_seq_q = ctx._saved_cum_seq_k = None
+                ctx._saved_max_q, ctx._saved_max_k = 3, 5
+                ctx._saved_is_causal = False
+                ctx._saved_rng_state = ctx._saved_unused = None
+                return probe_output
+
+        def backward_probe(q_arg, k_arg, v_arg, *args):
+            assert k_arg is k and v_arg is v
+            out = FlashAttention.apply(q_arg.detach().requires_grad_())
+            return out if d_v == flash_v else out[..., :d_v]
+
+        def aten(do_arg, q_arg, k_arg, v_arg, o_arg, lse, *args, scale):
+            assert scale == 0.125
+            assert o_arg.stride() == probe_output.stride()
+            for original, operand, width in (
+                (q, q_arg, flash_qk),
+                (k, k_arg, flash_qk),
+                (v, v_arg, flash_v),
+                (o, o_arg, flash_v),
+                (do, do_arg, flash_v),
+            ):
+                assert operand.shape == (*original.shape[:-1], width)
+                torch.testing.assert_close(operand[..., : original.shape[-1]], original)
+                assert torch.count_nonzero(operand[..., original.shape[-1] :]) == 0
+            if d_qk == flash_qk and d_v == flash_v:
+                assert q_arg is q and k_arg is k and v_arg is v and do_arg is do
+            torch.testing.assert_close(lse, stats[..., 0])
+            return q_arg + 10, k_arg + 20, v_arg + 30
+
+        monkeypatch.setattr(sdpa, "_backward_probe", backward_probe)
+        monkeypatch.setattr(
+            torch.ops.aten, "_scaled_dot_product_flash_attention_backward", aten
+        )
+        if d_v != flash_v:
+            probe = backward_probe(q, k, v)
+            torch.testing.assert_close(
+                sdpa.fused_logsumexp(probe, 3), probe_stats.unsqueeze(-1)
+            )
+
+        rep = q.shape[1] // kv_heads
+        backward = sdpa._prepare_fused_backward(
+            q, k, v, o, stats, None, False, 0.125, rep, rep, False
+        )
+        assert (backward.rep_k, backward.rep_v) == (1, 1)
+        dq, dk, dv = backward.call(do)
+        torch.testing.assert_close(dq, q + 10)
+        torch.testing.assert_close(dk, k + 20)
+        torch.testing.assert_close(dv, v + 30)
+
     def test_sdpa_backward_gqa_matches_autograd(self) -> None:
         torch.manual_seed(1)
         scale = 1.0 / (8**0.5)
@@ -2182,19 +2266,26 @@ class TestPyTorchSdpaBackendSelection:
             **kwargs,
         )
 
-    @pytest.mark.parametrize("library", ["aotriton", "third-party-library"])
-    def test_flash_scopes_and_restores_rocm_preference(self, library: str) -> None:
+    @pytest.mark.parametrize(
+        "backend, member, library",
+        [
+            ("default", None, "ck"),
+            ("flash", "FLASH_ATTENTION", "ck"),
+            ("efficient", "EFFICIENT_ATTENTION", "ck"),
+            ("flash", "FLASH_ATTENTION", "third-party-library"),
+        ],
+    )
+    def test_sdpa_scopes_and_restores_rocm_preference(
+        self, backend, member, library
+    ) -> None:
         from torch.nn import attention
 
-        from dnn_benchmarking.config import PyTorchSdpaBackendName
         from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
 
         selected = []
-        preference = ["ck"]
-        preference_calls = []
+        preference = ["aotriton"]
 
         def fake_preferred_rocm_fa_library(value=None):
-            preference_calls.append(value)
             if value is None:
                 return preference[0]
             preference[0] = value
@@ -2209,10 +2300,7 @@ class TestPyTorchSdpaBackendSelection:
             return torch.empty(0)
 
         sdpa = MagicMock(side_effect=successful_sdpa)
-        state = pytorch_ops.PyTorchSdpaBackendState(
-            PyTorchSdpaBackendName.FLASH,
-            library,
-        )
+        state = pytorch_ops.PyTorchSdpaBackendState(backend, library)
         with (
             patch.object(
                 _sdpa_backend.torch_support,
@@ -2228,9 +2316,8 @@ class TestPyTorchSdpaBackendSelection:
         ):
             self._execute()
 
-        assert selected == [attention.SDPBackend.FLASH_ATTENTION]
-        assert preference_calls == [None, library, "ck"]
-        assert preference == ["ck"]
+        assert selected == ([] if member is None else [getattr(attention.SDPBackend, member)])
+        assert preference == ["aotriton"]
 
     def test_rocm_preference_is_restored_when_sdpa_raises(self) -> None:
         from torch.nn import attention

@@ -14,6 +14,7 @@ from dnn_benchmarking.reporting.statistics import BenchmarkStats
 from dnn_benchmarking.reporting.suite_results import (
     CorrectnessResult,
     GraphResult,
+    OracleResult,
     PlanResult,
     ProviderEngineResult,
     RunInfo,
@@ -28,10 +29,11 @@ def _stats(median: float, cv: float = 0.0) -> BenchmarkStats:
 
 
 def _row(name, median, *, cv=0.0, match=True, status="success", role="engine",
-         timings=None, plugin_path=None, host=None, validated=True):  # fmt: skip
+         timings=None, plugin_path=None, host=None, validated=True,
+         runtime="hipdnn"):  # fmt: skip
     stats = BenchmarkStats.from_timings(timings) if timings else _stats(median, cv)
     return ProviderEngineResult(
-        "hipdnn",
+        runtime,
         1,
         status,
         role=role,
@@ -550,3 +552,67 @@ def test_tuned_compare_reports_oracle_errors(tmp_path, capsys, by):
     assert pair["speedup"] is None
     _, ootb = _json(capsys, [a, b, "--by", by])
     assert ootb["pairs"][0]["speedup"] == 1.0
+
+
+@pytest.mark.parametrize(
+    "by, mode, expected",
+    [
+        ("default", "ootb", [("rank-1", 8.0)]),
+        ("best", "ootb", [("fast", 5.0)]),
+        ("engine", "ootb", [("rank-1", 8.0), ("fast", 5.0), ("pytorch", 6.0)]),
+        ("default", "tuned", [("rank-1", 3.0)]),
+        ("best", "tuned", [("rank-1", 3.0)]),
+        ("engine", "tuned", [("rank-1", 3.0), ("fast", 4.0), ("pytorch", 9.0)]),
+    ],
+)
+def test_pair_hipdnn_with_separate_pytorch_baseline(tmp_path, capsys, by, mode, expected):
+    first, fast, same_name = _row("rank-1", 8), _row("fast", 5), _row("pytorch", 6)
+    baseline = _row("pytorch", 2, runtime="pytorch")
+    for row, median in ((first, 3), (fast, 4), (same_name, 9), (baseline, 1)):
+        row.oracle = OracleResult(
+            tuning_available=True,
+            gpu_kernel_stats=_stats(median),
+            correctness=row.ootb.correctness,
+        )
+    other_pytorch = _row("pytorch", 0.25, runtime="pytorch")
+    reference = _row("reference", 0.125, runtime="pytorch", role="reference")
+    a = _write(
+        tmp_path, "a.json", [("g", "id", [other_pytorch, first, fast, same_name])],
+        runtimes=["hipdnn", "pytorch"], pytorch_rocm_fa_library="aotriton",
+    )
+    b = _write(
+        tmp_path, "b.json", [("g", "id", [reference, baseline])],
+        runtimes=["pytorch"], pytorch_sdpa_backend="flash", pytorch_rocm_fa_library="ck",
+    )
+    code, report = _json(
+        capsys, [a, b, "--hipdnn-vs-pytorch", "--by", by, "--mode", mode, "--strict-coverage"]
+    )
+    assert code == 0
+    assert report["hipdnn_vs_pytorch"] is True
+    assert [
+        (p["engine_a"], p["a_ms"], p["engine_b"], p["b_ms"], p["speedup"])
+        for p in report["pairs"]
+    ] == [(name, ms, "pytorch", 2.0, ms / 2.0) for name, ms in expected]
+
+
+def test_cross_file_pairing_reports_missing_plans_and_baselines(tmp_path, capsys):
+    baseline = _row("pytorch", 1, runtime="pytorch")
+    tuned = _row("only-tuned", 3)
+    tuned.oracle = OracleResult(
+        tuning_available=True, gpu_kernel_stats=_stats(2), correctness=tuned.ootb.correctness
+    )
+    a = _write(
+        tmp_path, "a.json",
+        [("missing_baseline", "1", [tuned]), ("missing_oracle", "2", [_row("untuned", 3)])],
+    )
+    b = _write(tmp_path, "b.json", [("missing_baseline", "1", []), ("missing_oracle", "2", [baseline])])
+
+    code, report = _json(
+        capsys, [a, b, "--hipdnn-vs-pytorch", "--by", "engine", "--mode", "tuned", "--strict-coverage"]
+    )
+    assert code == 1
+    assert [(p["label"], p["engine_a"], p["speedup"]) for p in report["pairs"]] == [
+        ("no B row", "only-tuned", None),
+        ("A skipped", "untuned", None),
+    ]
+    assert main([a, b, "--hipdnn-vs-pytorch", "--by", "ref"]) == 2

@@ -103,7 +103,7 @@ in the same way.
 | `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
-| `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
+| `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with the `default`, `flash` or `efficient` SDPA backend. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
 
 When `--plugin-path` is not given, the tool uses
@@ -518,13 +518,13 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 
 `--pytorch-rocm-fa-library` passes the value unchanged to PyTorch
 (`preferred_rocm_fa_library`). PyTorch rejects an unknown library. PyTorch
-can use a different Flash implementation when the preferred one does not
-support an input.
+can use a different library if the preferred library does not support an
+input. See the dispatch record for the kernel names.
 
 ### PyTorch dispatch record
 
 `--pytorch-dispatch` records what each PyTorch row ran: the SDPA backend, the
-ROCm Flash Attention library and the GPU kernel names. The tool runs one more
+preferred ROCm Flash Attention library and the GPU kernel names. The tool runs one more
 launch of the graph under `torch.profiler`, after the timed loop. The launch
 gives no sample. See
 [PyTorch dispatch record](methodology.md#pytorch-dispatch-record).
@@ -1141,6 +1141,7 @@ reads JSON only, not CSV.
 |---|---|---|
 | `--by {best,default,ref,engine}` | best | `best`: fastest usable engine. `default`: first-ranked hipDNN or cuDNN. `ref`: PyTorch reference. `engine`: same engine in both files. |
 | `--mode {ootb,tuned}` | ootb | Compare the OOTB or tuned plans. |
+| `--hipdnn-vs-pytorch` | off | Pair hipDNN engines in A with the PyTorch out-of-the-box (OOTB) baseline in B. `--mode` selects A's plan only. |
 | `--metric {kernel,host}` | kernel | Compare kernel medians or submit medians. |
 | `--threshold PCT` | 5 | Regression threshold in percent. |
 | `--allow-mismatch` | off | Compare also when `run.config` (`cache_mode`, `timing_block`, `input_recipe`), row timing/launch mode, or validation state differs. |
@@ -1234,6 +1235,24 @@ another row if the first is missing, fails or has no tuned result.
 Use `--by best` to compare the fastest measured engine separately.
 Use `--by ref` for PyTorch-to-PyTorch using the reference rows, or `--by
 engine` for files collected with `--runtime pytorch` on both hosts.
+
+To compare hipDNN engines with a separate PyTorch baseline, put the hipDNN
+result first. It can contain other runtimes. Put a PyTorch-only result second.
+For example, collect B with `--runtime pytorch --pytorch-sdpa-backend flash
+--pytorch-rocm-fa-library ck`.
+
+```bash
+dnn-benchmark compare hipdnn-and-pytorch.json ck.json --hipdnn-vs-pytorch --by default
+dnn-benchmark compare hipdnn-and-pytorch.json ck.json --hipdnn-vs-pytorch --by best --mode tuned
+dnn-benchmark compare hipdnn-and-pytorch.json ck.json --hipdnn-vs-pytorch --by engine
+```
+
+The flag ignores A's PyTorch rows and all reference rows. `--by default`
+uses the first-ranked hipDNN engine. `--by best` uses the fastest eligible
+hipDNN engine. `--by engine` pairs each hipDNN engine with the same baseline,
+regardless of engine name. B always uses the OOTB plan. The timing and
+validation compatibility checks still apply. Do not use `--by ref` with
+this flag.
 
 To compare rocKE with hipDNN, see [rocKE runtime](#rocke-runtime).
 

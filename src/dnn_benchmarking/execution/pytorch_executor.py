@@ -171,7 +171,7 @@ class PyTorchCudaExecutor:
 
         Returns:
             The plan's ``dispatch`` object: ``sdpa_backend``, ``fa_library``
-            (Flash on ROCm only) and ``kernels``, the distinct GPU kernel
+            (Flash or efficient on ROCm) and ``kernels``, the distinct GPU kernel
             names in order of first launch.
 
         Raises:
@@ -190,11 +190,15 @@ class PyTorchCudaExecutor:
             torch.cuda.synchronize()
             events = pytorch_dispatch.profile_launch(launch)
         backend = pytorch_dispatch.sdpa_backend(events)
-        flash = backend is not None and "flash" in backend.split(",")
+        rocm_fused = backend is not None and any(
+            name in ("flash", "efficient") for name in backend.split(",")
+        )
         return {
             "sdpa_backend": backend,
             "fa_library": (
-                pytorch_ops.rocm_fa_library(self._sdpa_backend_state) if flash else None
+                pytorch_ops.rocm_fa_library(self._sdpa_backend_state)
+                if rocm_fused
+                else None
             ),
             "kernels": pytorch_dispatch.kernel_names(events),
         }

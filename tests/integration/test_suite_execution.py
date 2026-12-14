@@ -279,8 +279,8 @@ def test_pytorch_sdpa_row_records_its_backend_and_kernels(
     assert kernels and len(set(kernels)) == len(kernels), (dispatch, row.warnings)
     if selection is not PyTorchSdpaBackendName.DEFAULT:
         assert dispatch["sdpa_backend"] == selection.value, dispatch
-    flash = dispatch["sdpa_backend"] == "flash"
-    if flash and torch_support.is_rocm_build():
+    backends = (dispatch["sdpa_backend"] or "").split(",")
+    if torch_support.is_rocm_build() and {"flash", "efficient"}.intersection(backends):
         assert dispatch["fa_library"] in {"aotriton", "ck"}, dispatch
     else:
         assert dispatch["fa_library"] is None, dispatch

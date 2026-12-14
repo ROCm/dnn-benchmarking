@@ -1664,6 +1664,16 @@ def test_read_rocm_pin_selects_per_arch_and_falls_back_to_default(
     assert "no entry for gfx1201; using default (gfx950)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "arch", ("gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1201")
+)
+def test_checked_in_pin_covers_architecture_at_kpack_floor(setup_env, arch) -> None:
+    from packaging.version import Version
+
+    _, pins = setup_env.read_rocm_pins()
+    assert Version(pins[arch].rocm_version) >= Version("10.3.0a20261123")
+
+
 def test_read_rocm_pin_rejects_missing_or_invalid_fields(
     setup_env, tmp_path, capsys
 ) -> None:

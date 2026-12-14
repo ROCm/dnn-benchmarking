@@ -23,6 +23,7 @@ from ...sdpa_dropout import SdpaDropout, read_dropout
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
 from .._sdpa_backend import (
+    _sdpa_grad_fn,
     current_philox_dumps,
     default_sdpa_avoids_math,
     execute_selected_sdpa,
@@ -2188,15 +2189,17 @@ def _prepare_fused_backward(
     """
     k_op, v_op, enable_gqa = _sdpa_kv_operands(k, v, rep_k, rep_v)
     out = _backward_probe(q, k_op, v_op, attn_mask, is_causal, scale, enable_gqa)
-    if enable_gqa and "FlashAttentionBackward" not in _grad_fn_name(out):
+    grad_fn = _sdpa_grad_fn(out)
+    name = grad_fn.name() if grad_fn is not None else ""
+    if enable_gqa and "FlashAttentionBackward" not in name:
         k_op = k.repeat_interleave(rep_k, dim=-3)
         v_op = v.repeat_interleave(rep_v, dim=-3)
         enable_gqa = False
         out = _backward_probe(q, k_op, v_op, attn_mask, is_causal, scale, False)
+        grad_fn = _sdpa_grad_fn(out)
+        name = grad_fn.name() if grad_fn is not None else ""
     if enable_gqa:
         rep_k = rep_v = 1
-    grad_fn = out.grad_fn
-    name = _grad_fn_name(out)
     if "FlashAttentionBackward" in name:
         aten = torch.ops.aten._scaled_dot_product_flash_attention_backward
         lse_saved = _saved(grad_fn, "_saved_logsumexp")
@@ -2211,8 +2214,28 @@ def _prepare_fused_backward(
             _saved(grad_fn, "_saved_unused", "_saved_philox_offset"),
         )
 
-        def kernel(do, o, lse):
-            return aten(do, q, k_op, v_op, o, lse, *args, scale=scale)
+        d_qk, d_v = q.shape[-1], v_op.shape[-1]
+        pad_qk, pad_v = -d_qk % 8, -d_v % 8
+        if pad_qk or pad_v:
+            q_saved = _saved(grad_fn, "_saved_query").detach()
+            k_saved = _saved(grad_fn, "_saved_key").detach()
+            v_saved = _saved(grad_fn, "_saved_value").detach()
+            out = _saved(grad_fn, "_saved_output").detach()
+
+            def kernel(do, o, lse):
+                if pad_v:
+                    do = torch.nn.functional.pad(do, (0, pad_v))
+                dq, dk, dv = aten(do, q_saved, k_saved, v_saved, o, lse, *args, scale=scale)
+                if pad_qk:
+                    dq, dk = dq[..., :d_qk], dk[..., :d_qk]
+                if pad_v:
+                    dv = dv[..., :d_v]
+                return dq, dk, dv
+
+        else:
+
+            def kernel(do, o, lse):
+                return aten(do, q, k_op, v_op, o, lse, *args, scale=scale)
 
     elif "EfficientAttentionBackward" in name:
         aten = torch.ops.aten._scaled_dot_product_efficient_attention_backward
@@ -2252,7 +2275,13 @@ def _prepare_fused_backward(
     # filled once with the graph's O: both are constant inputs.
     lse = torch.zeros_like(lse_saved)
     lse[..., : int(stats.shape[-2])] = stats[..., 0]
-    o_kernel = torch.empty_like(out).copy_(o)
+    o_kernel = torch.empty_like(out)
+    d_o = o.shape[-1]
+    if o_kernel.shape[-1] != d_o:
+        o_kernel[..., :d_o].copy_(o)
+        o_kernel[..., d_o:].zero_()
+    else:
+        o_kernel.copy_(o)
     del out, grad_fn
 
     def call(do: torch.Tensor) -> Tuple[torch.Tensor, ...]:
@@ -2260,10 +2289,6 @@ def _prepare_fused_backward(
             return kernel(do, o_kernel, lse)
 
     return _FusedBackward(call, rep_k, rep_v)
-
-
-def _grad_fn_name(out: torch.Tensor) -> str:
-    return out.grad_fn.name() if out.grad_fn is not None else ""
 
 
 def _backward_probe(
