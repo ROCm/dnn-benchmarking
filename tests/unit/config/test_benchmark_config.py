@@ -169,6 +169,10 @@ class TestSuiteConfigValidation:
             ({"timing_block": 0}, "--timing-block"),
             ({"cache_mode": "cold", "timing_block": 2}, "--timing-block"),
             ({"engine_filter": []}, "--engine"),
+            ({"runtime": "pytorch", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "cudnn", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "rocke", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "aiter", "excluded_engines": [1]}, "--exclude-engine"),
             ({"runtime": "tensorflow"}, "--runtime"),
             # --autotune would tune the OOTB plan too: nothing to compare.
             ({"oracle": True, "autotune": True}, "--autotune"),
@@ -309,6 +313,7 @@ class TestFast:
         "argv, flag",
         [
             (["--validate", "pytorch"], "--validate"),
+            (["--exclude-engine", "7"], "--exclude-engine"),
             (["--oracle"], "--oracle"),
             (["--pmc", "basic"], "--pmc"),
             (["--trace"], "--trace"),

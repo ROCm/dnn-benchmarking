@@ -38,6 +38,7 @@ RUN_CONFIG_KEYS = (
     "runtime",
     "runtimes",
     "engine_filter",
+    "excluded_engines",
     "plugin_paths",
     "warmup_iters",
     "iters",

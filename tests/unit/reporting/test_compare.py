@@ -513,6 +513,29 @@ def test_compare_ranked_tuned_and_reference_are_independent(tmp_path, capsys):
     assert report["pairs"][0]["engine_a"] is None
 
 
+def test_excluded_engine_is_not_the_heuristic_default(tmp_path, capsys):
+    hipdnn = _row("rank-1", 1)
+    cudnn = _row("cudnn", 1)
+    cudnn.runtime = "cudnn"
+    a = _write(tmp_path, "a.json", [("g", "id", [hipdnn])], excluded_engines=["0x1"])
+    b = _write(tmp_path, "b.json", [("g", "id", [cudnn])])
+    code, report = _json(capsys, [a, b, "--by", "default", "--strict-coverage"])
+    assert code == 1
+    assert report["pairs"][0]["engine_a"] is None
+
+
+def test_missing_exclusions_match_null_exclusions(tmp_path, capsys):
+    graphs = [("g", "id", [_row("E", 1)])]
+    a = _write(tmp_path, "old.json", graphs)
+    old = tmp_path / "old.json"
+    doc = json.loads(old.read_text())
+    del doc["run"]["config"]["excluded_engines"]
+    old.write_text(json.dumps(doc))
+    b = _write(tmp_path, "new.json", graphs, excluded_engines=None)
+    assert main([a, b]) == 0
+    assert "excluded_engines" not in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("by", ["best", "default", "engine", "ref"])
 def test_tuned_compare_reports_oracle_errors(tmp_path, capsys, by):
     role = "reference" if by == "ref" else "engine"

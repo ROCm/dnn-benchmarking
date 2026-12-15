@@ -1680,6 +1680,13 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 return RuntimePlan(
                     "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
                 )
+        excluded = set(config.excluded_engines or ())
+        filtered_ids = [
+            engine_id for engine_id in engine_ids if engine_id not in excluded
+        ]
+        if engine_ids and not filtered_ids:
+            message = "all applicable engines excluded by --exclude-engine"
+        engine_ids = filtered_ids
         selections = config.engine_selections_for(engine_ids)
         return RuntimePlan(
             "hipdnn",
@@ -1692,7 +1699,7 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 )
             ],
             message=message,
-            needs_inputs=True,
+            needs_inputs=bool(engine_ids) or config.validation.enabled,
         )
 
     return plan
