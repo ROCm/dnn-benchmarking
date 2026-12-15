@@ -9,8 +9,10 @@ A fake bucket replaces HTTPS, so no test reaches the network.
 import json
 import urllib.parse
 from pathlib import Path
+from string import ascii_lowercase, digits
 
 import pytest
+from hypothesis import assume, given, strategies as st
 
 from dnn_benchmarking.common.exceptions import GraphLoadError
 from dnn_benchmarking.graph import store
@@ -42,6 +44,105 @@ def test_key_ignores_name_and_metadata_but_not_the_geometry() -> None:
 def test_key_rejects_nan() -> None:
     with pytest.raises(ValueError):
         store.geometry_key({"nodes": [{"alpha": float("nan")}]})
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {},
+        {"operation": "experimental"},
+        {"operation": "experimental|matmul", "training-set": "corpus-v2"},
+    ],
+)
+def test_validate_accepts_open_tags_and_optional_operation(tags: dict) -> None:
+    obj = _graph(1, **tags)
+    obj["metadata"]["notes"] = {}
+
+    assert not store.validate_object(store.geometry_key(obj), obj)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"name": " "},
+        {"nodes": []},
+        {"nodes": {"type": "MatmulAttributes"}},
+        {"metadata": []},
+        {"metadata": {}},
+        {"metadata": {"notes": []}},
+        {"metadata": {"notes": {}, "custom": "x"}},
+        {"metadata": {"notes": {}, "custom": []}},
+        {"metadata": {"notes": {}, "custom": ["b", "a"]}},
+        {"metadata": {"notes": {}, "custom": ["a", "a"]}},
+        {"metadata": {"notes": {}, "custom": ["UPPER"]}},
+        {"metadata": {"notes": {}, "custom": ["a\n"]}},
+        {"metadata": {"notes": {}, "custom": ["a", {}]}},
+    ],
+)
+def test_validate_rejects_invalid_structure(fields: dict) -> None:
+    obj = {**_graph(1), "metadata": {"notes": {}}, **fields}
+
+    assert store.validate_object(store.geometry_key(obj), obj)
+
+
+@pytest.mark.parametrize("tag", ["", "Model", " model ", "a=b", "model\n", "a" * 65, 1])
+def test_invalid_tag_keys_fail_validation_and_stay_out_of_inventory(tag) -> None:
+    metadata = {"notes": {}, "custom-set": ["kept"], tag: ["ignored"]}
+    obj = {**_graph(1), "metadata": metadata}
+
+    assert store.validate_object(store.geometry_key(obj), obj)
+    assert store.tag_inventory([metadata]) == {"custom-set": {"kept"}}
+
+
+@given(
+    first=st.sampled_from(ascii_lowercase + digits),
+    rest=st.text(ascii_lowercase + digits + "._+-", max_size=63),
+)
+def test_valid_tag_keys_round_trip_through_selection(first: str, rest: str) -> None:
+    tag = first + rest
+    assume(tag != "notes")
+    metadata = {"notes": {}, tag: ["value"]}
+    obj = {**_graph(1), "metadata": metadata}
+
+    assert not store.validate_object(store.geometry_key(obj), obj)
+    assert store.tag_inventory([metadata]) == {tag: {"value"}}
+    assert store.matches(metadata, store.tag_query([f"{tag}=value"]))
+
+
+def test_validate_rejects_a_key_for_different_geometry() -> None:
+    obj = {**_graph(1), "metadata": {"notes": {}}}
+
+    assert store.validate_object(store.geometry_key(_graph(2)), obj)
+
+
+@pytest.mark.parametrize(
+    "known,new",
+    [
+        ("flux1_dev", "flux1-dev"),
+        ("flux1.dev", "flux1-dev"),
+        ("headline", "headlines"),
+        ("headlines", "headline"),
+        ("category", "categories"),
+        ("headline", "headlne"),
+        ("headline", "headlien"),
+    ],
+)
+def test_lint_suggests_near_duplicates_without_equating_them(known, new) -> None:
+    warnings = store.lint_tags({"model": {new}}, {"model": {known}})
+
+    assert any(repr(new) in warning and repr(known) in warning for warning in warnings)
+    assert not store.matches({"model": [known]}, store.tag_query([f"model={new}"]))
+
+
+@pytest.mark.parametrize(
+    "tag", ["operation", "direction", "dtype", "layout", "mode", "phase"]
+)
+def test_lint_warns_about_unconventional_values_already_in_the_store(tag) -> None:
+    inventory = {tag: {"experimental"}}
+
+    warnings = store.lint_tags(inventory, inventory)
+
+    assert any(tag in w and "experimental" in w for w in warnings)
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +236,21 @@ def test_second_sync_downloads_only_new_or_changed_objects(
     bucket.gets.clear()
     assert store.sync(URL, tmp_path).downloaded == 0
     assert bucket.gets == []
+
+
+def test_sync_uses_cached_store_tags_as_the_warning_baseline(
+    bucket: FakeBucket, tmp_path: Path
+) -> None:
+    first = bucket.put(_graph(1, model="flux1_dev", corpus="eval"))
+    store.sync(URL, tmp_path)
+    second = bucket.put(_graph(2, model="flux1-dev", corpus="eval"))
+
+    sync = store.sync(URL, tmp_path)
+
+    assert {path.name for path in sync.paths} == {first, second}
+    assert any("flux1-dev" in w and "flux1_dev" in w for w in sync.tag_warnings)
+    assert not any("corpus" in w or "'eval'" in w for w in sync.tag_warnings)
+    assert not store.sync(URL, tmp_path).tag_warnings
 
 
 def test_objects_gone_from_the_store_leave_the_cache(
