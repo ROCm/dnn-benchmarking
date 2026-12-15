@@ -430,12 +430,13 @@ def _graph_context(
     """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
     graph_name = graph_json.get("name", graph_path.stem)
     if input_data is None:
-        if config.input_recipe == "centered":
-            input_data = generate_input_data(tensor_infos, config.seed, graph_json)
-        else:
-            input_data = generate_input_data(
-                tensor_infos, config.seed, graph_json, recipe=config.input_recipe
-            )
+        input_data = generate_input_data(
+            tensor_infos,
+            config.seed,
+            graph_json,
+            recipe=config.input_recipe,
+            use_torch=not config.fast,
+        )
     fp = input_fingerprint(input_data, config.input_recipe, config.seed)
     # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
     tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
@@ -871,9 +872,10 @@ def run_single_provider_engine(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
-            _record_dispatch(
-                row, lambda: executor.capture_dispatch(handle, variant_pack)
-            )
+            if not config.fast:
+                _record_dispatch(
+                    row, lambda: executor.capture_dispatch(handle, variant_pack)
+                )
 
             def execute() -> None:
                 executor.execute_once(handle, variant_pack)
@@ -1492,7 +1494,9 @@ def run_graph(
     stall-gate failure reruns the whole graph without stalling
     (``_with_stall_fallback``), so all rows share one timing mode.
     """
-    if RuntimeName.HIPDNN in config.runtimes or RuntimeName.CUDNN in config.runtimes:
+    if not config.fast and (
+        RuntimeName.HIPDNN in config.runtimes or RuntimeName.CUDNN in config.runtimes
+    ):
         preload_torch()
 
     def attempt(cfg: SuiteConfig) -> GraphResult:

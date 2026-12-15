@@ -502,8 +502,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "benchmark one hipDNN engine with a warm handle (requires one -e and "
-        "--plugin-path naming the plugin library file)",
+        "benchmark one hipDNN engine with a warm handle, without kernel "
+        "capture (requires one -e and --plugin-path naming the plugin library file)",
     ),
     _choice_option(
         ("--pytorch-sdpa-backend",),

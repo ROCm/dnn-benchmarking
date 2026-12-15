@@ -46,8 +46,12 @@ def _run_with_fake_frontend(
         code += f"raise ImportError({import_error!r})\n"
     (fake / "__init__.py").write_text(code)
 
-    plugin_path = tmp_path / "plugins"
-    plugin_path.mkdir()
+    if "--fast" in extra_args:
+        plugin_path = tmp_path / "libmiopen_plugin.so"
+        plugin_path.touch()
+    else:
+        plugin_path = tmp_path / "plugins"
+        plugin_path.mkdir()
     # The PyTorch-only runtime rejects hipDNN-specific plugin flags.
     plugin_args = (
         []
@@ -98,6 +102,14 @@ def test_torch_is_loaded_before_hipdnn_bindings(
         result.stdout + result.stderr
     )
     assert record.read_text() == "True"
+
+
+def test_fast_does_not_load_torch_before_hipdnn(tmp_path: Path) -> None:
+    result, record = _run_with_fake_frontend(
+        tmp_path, "--fast", "--engine", "MIOPEN_ENGINE"
+    )
+    assert result.returncode == 1, result.stderr
+    assert record.read_text() == "False"
 
 
 def test_pytorch_runtime_imports_torch_before_optional_hip_timer(

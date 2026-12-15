@@ -859,6 +859,9 @@ value in the environment without `--autotune`.
 
 `--fast` benchmarks a single engine. It keeps the hipDNN handle and plugin
 loaded between graphs, including for `MIOPEN_ENGINE`.
+It does not load PyTorch or record GPU kernel names.
+The plan's `dispatch` field is `null`, with no capture warning.
+For SDPA backward graphs, the tool uses NumPy to prepare the inputs.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \

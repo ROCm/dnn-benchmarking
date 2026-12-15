@@ -190,7 +190,7 @@ def run_suite_cli(
         # importing torch first can load a bundled libamd_smi that makes
         # amdsmi_get_processor_handles() return empty.
         is_amdsmi_available()
-        if RuntimeName.HIPDNN in config.runtimes:
+        if not config.fast and RuntimeName.HIPDNN in config.runtimes:
             preload_torch()
         try:
             run_graph = start_runtime(config, reporter, resources)

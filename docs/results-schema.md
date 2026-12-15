@@ -239,7 +239,7 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 | `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
 | `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
-| `dispatch` | object or null | See [dispatch](#dispatch). `null` when capture does not apply or the profiler fails. |
+| `dispatch` | object or null | See [dispatch](#dispatch). `null` when capture does not apply, `--fast` is set, or the profiler fails. |
 | `selection` | object or null | cuDNN plan provenance. `null` on other runtimes. |
 
 For cuDNN, `selection` contains the source (`heuristic` or `search`),
@@ -328,6 +328,8 @@ gives the reason.
 The tool records one untimed launch after the timed loop. hipDNN, cuDNN
 and PyTorch plans record GPU kernels by default. Only PyTorch plans record
 `sdpa_backend` and `fa_library`.
+With `--fast`, the tool skips capture and sets `ootb.dispatch` to `null`
+without a capture warning.
 The tuned child process records `oracle.dispatch` for the tuned plan.
 See [methodology.md](methodology.md#dispatch-record).
 

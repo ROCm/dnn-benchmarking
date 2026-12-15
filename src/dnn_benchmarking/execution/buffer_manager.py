@@ -761,6 +761,7 @@ def generate_input_data(
     graph_json: Optional[Dict[str, Any]] = None,
     *,
     recipe: str = "centered",
+    use_torch: bool = True,
 ) -> Dict[int, np.ndarray]:
     """Generate one graph-scoped logical input map.
 
@@ -852,7 +853,9 @@ def generate_input_data(
                 data[index] = _decode(_encode(block, dtype), dtype)
             input_data[tensor_info.uid] = data
 
-    set_sdpa_backward_inputs(graph_json, tensor_infos, input_data, _rounded)
+    set_sdpa_backward_inputs(
+        graph_json, tensor_infos, input_data, _rounded, use_torch=use_torch
+    )
     return input_data
 
 

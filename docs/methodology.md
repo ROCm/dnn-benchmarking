@@ -553,6 +553,7 @@ set or lock clocks.
 ## Dispatch record
 
 hipDNN, cuDNN and PyTorch plans record GPU kernel names by default.
+Fast mode does not load PyTorch or record dispatch.
 For hipDNN, the command loads PyTorch before it loads the hipDNN bindings.
 On ROCm, an empty profiler session registers Kineto before hipDNN builds
 plans. This lets Kineto see the kernel names when the GPU code loads.

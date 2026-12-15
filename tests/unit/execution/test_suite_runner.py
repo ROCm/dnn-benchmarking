@@ -572,6 +572,32 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
         assert capsys.readouterr().err.count("dispatch not recorded") == 1
 
 
+def test_fast_sdpa_backward_times_without_torch_or_kernel_capture(fake, monkeypatch):
+    from dnn_benchmarking.execution import sdpa_backward_inputs
+
+    def unexpected(*args):
+        pytest.fail("Fast mode must not load PyTorch or capture kernel names")
+
+    monkeypatch.setattr(suite_runner, "preload_torch", unexpected)
+    monkeypatch.setattr(suite_runner, "_record_dispatch", unexpected)
+    monkeypatch.setattr(sdpa_backward_inputs, "_torch", unexpected)
+    path = Path(__file__).resolve().parents[3] / "graphs" / "sample_sdpa_backward.json"
+    loader = GraphLoader()
+    graph = loader.load_json(path)
+    result, _ = _run(
+        graph=graph,
+        tensors=loader.extract_tensor_info(graph),
+        fast=True,
+        engine_filter=[1],
+        plugin_paths=[Path("libmiopen_plugin.so")],
+    )
+
+    (row,) = result.results
+    assert row.status == "success"
+    assert row.to_dict()["ootb"]["dispatch"] is None
+    assert not any("dispatch not recorded" in w for w in row.warnings or [])
+
+
 @pytest.fixture
 def reference(monkeypatch):
     """--validate with host reference outputs and no PyTorch row (no torch)."""
@@ -1035,7 +1061,7 @@ def test_graph_level_failure_sets_error_without_rows(fake, monkeypatch, patch, e
         fake.discover_error = ExecutionError("driver")
     else:
 
-        def fail(*a):
+        def fail(*args, **kwargs):
             raise ValueError("bad dims")
 
         monkeypatch.setattr(suite_runner, "generate_input_data", fail)
