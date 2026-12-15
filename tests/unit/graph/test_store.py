@@ -9,8 +9,10 @@ A fake bucket replaces HTTPS, so no test reaches the network.
 import json
 import urllib.parse
 from pathlib import Path
+from string import ascii_lowercase, digits
 
 import pytest
+from hypothesis import assume, given, strategies as st
 
 from dnn_benchmarking.common.exceptions import GraphLoadError
 from dnn_benchmarking.graph import store
@@ -81,6 +83,30 @@ def test_validate_rejects_invalid_structure(fields: dict) -> None:
     obj = {**_graph(1), "metadata": {"notes": {}}, **fields}
 
     assert store.validate_object(store.geometry_key(obj), obj)
+
+
+@pytest.mark.parametrize("tag", ["", "Model", " model ", "a=b", "model\n", "a" * 65, 1])
+def test_invalid_tag_keys_fail_validation_and_stay_out_of_inventory(tag) -> None:
+    metadata = {"notes": {}, "custom-set": ["kept"], tag: ["ignored"]}
+    obj = {**_graph(1), "metadata": metadata}
+
+    assert store.validate_object(store.geometry_key(obj), obj)
+    assert store.tag_inventory([metadata]) == {"custom-set": {"kept"}}
+
+
+@given(
+    first=st.sampled_from(ascii_lowercase + digits),
+    rest=st.text(ascii_lowercase + digits + "._+-", max_size=63),
+)
+def test_valid_tag_keys_round_trip_through_selection(first: str, rest: str) -> None:
+    tag = first + rest
+    assume(tag != "notes")
+    metadata = {"notes": {}, tag: ["value"]}
+    obj = {**_graph(1), "metadata": metadata}
+
+    assert not store.validate_object(store.geometry_key(obj), obj)
+    assert store.tag_inventory([metadata]) == {tag: {"value"}}
+    assert store.matches(metadata, store.tag_query([f"{tag}=value"]))
 
 
 def test_validate_rejects_a_key_for_different_geometry() -> None:

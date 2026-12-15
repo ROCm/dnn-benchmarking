@@ -46,9 +46,10 @@ are different. A change to a name or a tag does not change the key.
 
 ### 2. Tags
 
-- `metadata` is an object. Except for `notes`, it can contain any tag key.
+- `metadata` is an object. Except for `notes`, its keys are lowercase tokens.
+  There is no fixed list of keys.
 - Each tag is a non-empty, sorted array of unique lowercase tokens.
-  A token matches `[a-z0-9][a-z0-9._+-]{0,63}`.
+  A key or value matches `[a-z0-9][a-z0-9._+-]{0,63}`.
 - `metadata.notes` is an object with free-form provenance. It is not a tag:
   `--tag` does not read it. `notes.sets` names the old `Workloads/` sets of
   a migrated graph.

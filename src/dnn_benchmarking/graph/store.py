@@ -35,7 +35,7 @@ STORE_SCHEME = "s3://"
 #: An object key: the geometry hash plus ``.json``.
 KEY = re.compile(r"^[0-9a-f]{64}\.json$")
 
-#: One tag value: a lowercase token.
+#: One tag key or value: a lowercase token.
 TOKEN = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
 
 _CONVENTIONAL_TAGS: Dict[str, FrozenSet[str]] = {
@@ -191,7 +191,11 @@ def validate_object(key: str, obj: Mapping[str, Any]) -> List[str]:
     if not isinstance(metadata, dict) or not isinstance(metadata.get("notes"), dict):
         return problems + ["metadata or metadata.notes is not an object"]
     for tag, values in metadata.items():
-        if tag != "notes" and not _is_tag_array(values):
+        if tag == "notes":
+            continue
+        if not isinstance(tag, str) or not TOKEN.fullmatch(tag):
+            problems.append(f"tag key {tag!r} is not a lowercase token")
+        elif not _is_tag_array(values):
             problems.append(f"tag {tag!r} is not a sorted unique token array")
     return problems
 
@@ -208,7 +212,12 @@ def _is_tag_array(values: Any) -> bool:
 def _add_tags(inventory: dict[str, set[str]], metadata: Any) -> None:
     if isinstance(metadata, dict):
         for tag, values in metadata.items():
-            if tag != "notes" and _is_tag_array(values):
+            if (
+                tag != "notes"
+                and isinstance(tag, str)
+                and TOKEN.fullmatch(tag)
+                and _is_tag_array(values)
+            ):
                 inventory.setdefault(tag, set()).update(values)
 
 
