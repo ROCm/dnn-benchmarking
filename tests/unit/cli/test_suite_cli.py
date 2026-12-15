@@ -550,6 +550,8 @@ def test_run_config_records_effective_values_that_compare_checks(
         "pytorch_rocm_fa_library": "aotriton",
         "pytorch_dispatch": True,
         "aiter_rows": None,  # AITER not selected
+        "synthetic_op": None,
+        "synthetic_size": None,
         "metrics": True,
         "profiling": {
             "pmc": None,

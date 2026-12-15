@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from dnn_benchmarking.execution.cuda_stall_gate import CudaStallGate
-from dnn_benchmarking.execution.timing import _CudaRegionTimer, StallFallbackError
+from dnn_benchmarking.execution.timing import _GatedRegionTimer, StallFallbackError
 
 
 class Status(IntEnum):
@@ -82,7 +82,7 @@ def gpu(monkeypatch):
         assert state.pending and words[0] == 0
 
     events = SimpleNamespace(start=record, stop=record, elapsed_ms=elapsed)
-    return state, _CudaRegionTimer(events, stream)
+    return state, _GatedRegionTimer(events, CudaStallGate(stream), "CUDA")
 
 
 def test_staging_releases_before_wait_and_reuses_signal(gpu):

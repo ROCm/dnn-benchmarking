@@ -29,8 +29,11 @@ timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (wa
 seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
-runtime = "hipdnn"   # "hipdnn" or "pytorch"
+runtime = "hipdnn"
 exclude_engine = []
+
+# synthetic_op = ["conv", "matmul", "sdpa", "norm", "batchnorm"]
+# synthetic_size = ["small", "large"]
 
 # Plugin directory, or a list matching the [[engines]] order. setup_env.py
 # prints the selected prefix; defaults to $ROCM_PATH/lib/hipdnn_plugins/engines

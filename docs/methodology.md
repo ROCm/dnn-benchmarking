@@ -8,8 +8,8 @@ measures it. The code is `src/dnn_benchmarking/execution/timing.py`
 
 - The headline number is `kernel_med`: the median device time of one launch
   of the graph, in the table and in `ootb.kernel.median_ms`.
-- One loop implementation (`timing.measure`) times hipDNN engines, the
-  PyTorch runtime, the rocKE runtime and the AITER runtime. The runtimes get
+- One loop implementation (`timing.measure`) times hipDNN engines, cuDNN,
+  PyTorch, rocKE, AITER, and the synthetic runtime. The runtimes get
   the same warmup, stop rule, cache mode and statistics. rocKE rows launch
   with `rocke.runtime.no_fence`, because a fenced rocKE launch synchronizes
   the host after each call. AITER rows launch on the torch default stream.
@@ -44,6 +44,10 @@ the start event. The NVIDIA gate polls mapped pinned host memory and exits
 on release or after 250 ms of device time. It does not depend on a Python
 watchdog thread or on stream memory operation support. It requires compute
 capability 7.0 or later, host memory mapping, and `cuda-bindings`.
+
+The synthetic runtime uses native HIP or CUDA events without framework bindings.
+A GPU gate polls mapped host memory until release or a 250 ms deadline.
+The cache sweep, input fill, and gate start occur outside the device event span.
 
 When staging is not available, the tool uses `events` mode and records the
 reason in `timing.fallback_reason`:
