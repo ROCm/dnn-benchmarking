@@ -12,6 +12,7 @@ from typing import List
 
 import pytest
 
+from dnn_benchmarking.common.rocm_runtime import profiler_child_env
 from tests.conftest import expected_timer
 from tests.integration.conftest import GRAPHS_DIR, PROJECT_ROOT
 
@@ -51,6 +52,7 @@ def test_cli_smoke(
         capture_output=True,
         text=True,
         cwd=PROJECT_ROOT,
+        env=profiler_child_env(),
         timeout=600,
     )
     assert proc.returncode == 1, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -104,6 +106,9 @@ def test_cli_pytorch_runtime(torch_gpu, tmp_path: Path) -> None:
             "dnn_benchmarking",
             "--runtime",
             "pytorch",
+            "--oracle",
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
             "-g",
             str(GRAPHS_DIR / "sample_relu.json"),
             "--warmup",
@@ -116,6 +121,7 @@ def test_cli_pytorch_runtime(torch_gpu, tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         cwd=PROJECT_ROOT,
+        env=profiler_child_env(),
         timeout=600,
     )
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -129,6 +135,11 @@ def test_cli_pytorch_runtime(torch_gpu, tmp_path: Path) -> None:
     ), row
     assert row["ootb"]["timing"]["samples"] == 3
     assert row["ootb"]["timing"]["timer"] == expected_timer()
+    assert row["oracle"] is not None, row["oracle_error"]
+    for plan in ("ootb", "oracle"):
+        dispatch = row[plan]["dispatch"]
+        assert dispatch and dispatch["kernels"], (plan, row["warnings"], proc.stderr)
+        assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
 
 
 @pytest.mark.gpu
@@ -159,6 +170,7 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
         capture_output=True,
         text=True,
         cwd=PROJECT_ROOT,
+        env=profiler_child_env(),
         timeout=600,
     )
     assert proc.returncode == 2, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
@@ -168,7 +180,9 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
 
 
 _KERNEL_TRACE_CLI = """
+import ctypes
 import json
+import os
 import runpy
 import sys
 from collections import Counter
@@ -177,10 +191,31 @@ from pathlib import Path
 from dnn_benchmarking.execution import pytorch_dispatch
 
 profile_launch = pytorch_dispatch.profile_launch
+registration_keys = (
+    "ROCPROFILER_REGISTER_FORCE_LOAD",
+    "ROCPROFILER_REGISTER_LIBRARY",
+    "ROCP_TOOL_LIBRARIES",
+)
+startup_env = {key: os.environ.get(key) for key in registration_keys}
+
+def initialization_status():
+    if sys.platform != "linux":
+        return None
+    try:
+        sdk = ctypes.CDLL("librocprofiler-sdk.so.1", mode=os.RTLD_NOLOAD)
+        status = ctypes.c_int()
+        rc = sdk.rocprofiler_is_initialized(ctypes.byref(status))
+        return {"result": rc, "status": status.value}
+    except (AttributeError, OSError) as error:
+        return str(error)
 
 def profile_with_diagnostics(launch):
+    status = initialization_status()
     events = profile_launch(launch)
-    if not pytorch_dispatch.kernel_names(events):
+    names = pytorch_dispatch.kernel_names(events)
+    if any("<unknown kernel>" in name for name in names) or not any(
+        not name.startswith("__amd_rocclr_") for name in names
+    ):
         counts = Counter(event.get("cat", "<none>") for event in events)
         maps = Path("/proc/self/maps")
         libraries = set()
@@ -190,8 +225,12 @@ def profile_with_diagnostics(launch):
                 if any(name in path for name in ("libamdhip64", "librocprofiler", "libhipdnn")):
                     libraries.add(path)
         print("Kernel trace diagnostics:", json.dumps({
-            "categories": dict(counts), "libraries": sorted(libraries)
+            "startup_env": startup_env,
+            "sdk_before_capture": status,
+            "categories": dict(counts),
         }), file=sys.stderr, flush=True)
+        for library in sorted(libraries):
+            print("Kernel trace library:", library, file=sys.stderr, flush=True)
     return events
 
 pytorch_dispatch.profile_launch = profile_with_diagnostics
@@ -233,6 +272,7 @@ def test_hipdnn_cli_records_gpu_kernels(
         capture_output=True,
         text=True,
         cwd=PROJECT_ROOT,
+        env={**profiler_child_env(), "KINETO_LOG_LEVEL": "0"},
         timeout=180,
     )
     assert proc.returncode == 0, proc.stderr
@@ -251,6 +291,8 @@ def test_hipdnn_cli_records_gpu_kernels(
         )
         assert dispatch["sdpa_backend"] is None and dispatch["fa_library"] is None
         assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))
+        assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
+        assert any(not name.startswith("__amd_rocclr_") for name in dispatch["kernels"])
     if sample == "sample_conv_fwd.json":
         with capsys.disabled():
             print(json.dumps({"ootb": {"dispatch": rows[0]["ootb"]["dispatch"]}}))

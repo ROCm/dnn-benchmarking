@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from dnn_benchmarking.common.rocm_runtime import profiler_child_env
+
 _REPO = Path(__file__).resolve().parents[3]
 
 pytest.importorskip("torch")
@@ -52,7 +54,7 @@ def _run_with_fake_frontend(
         if extra_args == ("--runtime", "pytorch")
         else ["--plugin-path", str(plugin_path)]
     )
-    env = dict(os.environ)
+    env = profiler_child_env()
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (str(fake.parent), str(_REPO / "src"), env.get("PYTHONPATH")) if p
     )

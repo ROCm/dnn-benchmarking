@@ -97,12 +97,28 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
     return ",".join(dict.fromkeys(b for b in backends if b is not None)) or None
 
 
+def _require_inactive_profiler(torch: Any) -> None:
+    if torch._C._autograd._profiler_enabled() or getattr(
+        torch.autograd.profiler, "_is_profiler_enabled", False
+    ):
+        raise RuntimeError("a torch.profiler session is already active")
+
+
+def _prime_rocm_profiler(torch: Any) -> None:
+    _require_inactive_profiler(torch)
+    os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
+        pass
+
+
 @cache
 def preload_torch() -> Optional[str]:
     try:
         torch = import_module("torch")
         if not torch.cuda.is_available():
             return "PyTorch sees no GPU"
+        if torch.version.hip:
+            _prime_rocm_profiler(torch)
         torch.cuda.init()
     except (ImportError, OSError, RuntimeError) as e:
         return f"{type(e).__name__}: {e}"
@@ -123,10 +139,15 @@ def capture_plan_kernels(
         finally:
             synchronize()
 
+    events = profile_launch(launch)
+    if events and all(event.get("cat") in (None, "Trace") for event in events):
+        raise RuntimeError(
+            "Kineto recorded no activity; the profiler context may be inactive"
+        )
     return {
         "sdpa_backend": None,
         "fa_library": None,
-        "kernels": kernel_names(profile_launch(launch)),
+        "kernels": kernel_names(events),
     }
 
 
@@ -161,13 +182,9 @@ def profile_launch(launch: Callable[[], None]) -> List[Dict[str, Any]]:
             caller's session.
     """
     import torch
-    from torch.autograd import profiler as autograd_profiler
     from torch.profiler import ProfilerActivity, profile
 
-    if torch._C._autograd._profiler_enabled() or getattr(
-        autograd_profiler, "_is_profiler_enabled", False
-    ):
-        raise RuntimeError("a torch.profiler session is already active")
+    _require_inactive_profiler(torch)
 
     os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
     with warnings.catch_warnings():

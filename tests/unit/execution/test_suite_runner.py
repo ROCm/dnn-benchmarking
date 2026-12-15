@@ -466,7 +466,7 @@ def _validate(**config):
 
 
 @pytest.mark.parametrize(
-    "capture", ["missing-torch", "no-gpu", "success", "unavailable"]
+    "capture", ["missing-torch", "no-gpu", "success", "unavailable", "inactive"]
 )
 def test_hipdnn_records_one_native_launch_without_changing_timings(
     fake, monkeypatch, capsys, capture
@@ -485,10 +485,11 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
         if capture == "missing-torch":
             raise ImportError("No module named 'torch'")
         return SimpleNamespace(
+            version=SimpleNamespace(hip="7.0"),
             cuda=SimpleNamespace(
                 is_available=lambda: capture != "no-gpu",
                 init=init_gpu,
-            )
+            ),
         )
 
     def init_gpu():
@@ -496,6 +497,11 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
             isinstance(e, tuple) and e[0] == "benchmark" for e in fake.events
         )
         calls.append("init")
+
+    def prime_profiler(torch):
+        calls.append("prime")
+
+    monkeypatch.setattr(pytorch_dispatch, "_prime_rocm_profiler", prime_profiler)
 
     preload = cache(pytorch_dispatch.preload_torch.__wrapped__)
     monkeypatch.setattr(pytorch_dispatch, "import_module", import_torch)
@@ -514,6 +520,8 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
             if next(failures):
                 raise RuntimeError("trace export failed")
             return [{"cat": "gpu_memset", "name": "fill"}]
+        if capture == "inactive":
+            return [{"name": "Process"}, {"cat": "Trace", "name": "PyTorch Profiler"}]
         return [{"cat": "kernel", "name": f"plan-{calls[-3]}"}]
 
     monkeypatch.setattr(native, "capture_dispatch", executor.Executor.capture_dispatch)
@@ -529,7 +537,9 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
     rows = result.results
     assert [r.ootb.gpu_kernel_stats.median_ms for r in rows] == [1.0, 1.0]
     launches = ["sync", "start", 1, "sync", "stop", "sync", "start", 2, "sync", "stop"]
-    warmup = [] if capture in {"missing-torch", "no-gpu"} else ["init", *launches]
+    warmup = (
+        [] if capture in {"missing-torch", "no-gpu"} else ["prime", "init", *launches]
+    )
     assert calls == ["import", *warmup]
     dispatch = [r.ootb.dispatch for r in rows]
     warnings = [
@@ -547,6 +557,10 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
         ]
         assert any("no GPU kernel" in w for w in warnings)
         assert any("trace export failed" in w for w in warnings)
+    elif capture == "inactive":
+        assert dispatch == [None, None]
+        assert len(warnings) == 2
+        assert all("profiler context may be inactive" in w for w in warnings)
     else:
         assert dispatch == [None, None]
         reason = "No module named 'torch'" if capture == "missing-torch" else "no GPU"

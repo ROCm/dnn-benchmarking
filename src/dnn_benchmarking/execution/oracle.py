@@ -10,7 +10,6 @@ A failed tuned run sets ``row.oracle_error`` without failing the OOTB row.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionRuntime, SelectionState, kept_state, work_dir
 from ..config.benchmark_config import SuiteConfig
 from ..metrics._diagnostic import warn_once
@@ -174,7 +174,7 @@ def _hipdnn_tuned_env(config: SuiteConfig, fresh_root: Path) -> Dict[str, str]:
     """The tuned child's environment: :data:`TUNED_CHILD_ENV` and the tuned
     selection state (``HIPDNN_CACHE_DIR``, ``MIOPEN_USER_DB_PATH``). An
     inherited ``HIPDNN_DISABLE_CACHE`` stays as it is."""
-    env = dict(os.environ)
+    env = profiler_child_env()
     env.update(TUNED_CHILD_ENV)
     env.update(_tuned_state(config, "hipdnn", fresh_root).env())
     return env
