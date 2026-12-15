@@ -249,7 +249,7 @@ runpy.run_module("dnn_benchmarking", run_name="__main__", alter_sys=True)
     ],
 )
 def test_hipdnn_cli_records_gpu_kernels(
-    hipdnn, torch_gpu, plugin_path_cli_args, tmp_path, sample, capsys
+    hipdnn, torch_gpu, plugin_path_cli_args, tmp_path, sample
 ):
     output = tmp_path / "result.json"
     proc = subprocess.run(
@@ -293,6 +293,3 @@ def test_hipdnn_cli_records_gpu_kernels(
         assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))
         assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
         assert any(not name.startswith("__amd_rocclr_") for name in dispatch["kernels"])
-    if sample == "sample_conv_fwd.json":
-        with capsys.disabled():
-            print(json.dumps({"ootb": {"dispatch": rows[0]["ootb"]["dispatch"]}}))
