@@ -18,6 +18,8 @@ from ..common.work_dir import (
     benchmarks_kernels,
     graph_store_cache,
     kept_state,
+    seed_files,
+    seed_selection_state,
     work_dir,
 )
 from ..config.benchmark_config import RuntimeName, parse_runtimes
@@ -108,13 +110,46 @@ def _configure_work_dir(
         raise ValueError(
             "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
         )
-    return _configure_cache_env(
+    tuned = benchmarks_kernels(bool(args.autotune)) and (hipdnn or not uses_pytorch)
+    runtime = "pytorch" if uses_pytorch and not hipdnn else "hipdnn"
+    source = getattr(args, "seed_selection_state", None)
+    args.selection_seed_sha256 = None
+    if source:
+        source = Path(source).expanduser()
+        seed_files(source)
+        source_resolved = source.resolve()
+        paths = [work / "cache" / subdir for subdir in COMPILE_CACHE_SUBDIRS.values()]
+        if args.fresh_state:
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            if source_resolved == temp_root or source_resolved in temp_root.parents:
+                raise ValueError(
+                    "seed selection state contains the temporary directory"
+                )
+        else:
+            state = kept_state(work, runtime, tuned=tuned)
+            paths.extend((state.hipdnn_cache, state.miopen_user_db))
+        for path in paths:
+            resolved = path.resolve()
+            if (
+                source_resolved == resolved
+                or source_resolved in resolved.parents
+                or resolved in source_resolved.parents
+            ):
+                raise ValueError(
+                    "seed selection state overlaps the run's selection or cache directories"
+                )
+    lifetimes = _configure_cache_env(
         work,
-        tuned=benchmarks_kernels(bool(args.autotune)) and (hipdnn or not uses_pytorch),
+        tuned=tuned,
         fresh=bool(args.fresh_state),
         replace_compile_caches=work_arg is not None,
-        runtime="pytorch" if uses_pytorch and not hipdnn else "hipdnn",
+        runtime=runtime,
     )
+    if source:
+        args.selection_seed_sha256 = seed_selection_state(
+            source, Path(os.environ["MIOPEN_USER_DB_PATH"])
+        )
+    return lifetimes
 
 
 def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:

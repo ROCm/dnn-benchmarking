@@ -542,6 +542,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "autotune": False,
         "benchmark_work_dir": str(tmp_path / "workspace" / "work"),
         "fresh_state": False,
+        "selection_seed_sha256": None,
         "fast": False,
         "pytorch_sdpa_backend": "flash",
         "pytorch_rocm_fa_library": "aotriton",
@@ -1261,3 +1262,112 @@ def test_ignored_options_warn(tmp_path, runtime, argv, expected) -> None:
         assert "SDPA" not in _warnings(text)
     else:
         assert expected in _warnings(text)
+
+
+@pytest.mark.parametrize(
+    "fresh,explicit_work,find_mode",
+    [
+        (False, False, None),
+        (False, True, None),
+        (False, True, "5"),
+        (True, True, "5"),
+    ],
+)
+def test_seed_is_installed_before_runtime_start(
+    tmp_path, monkeypatch, capsys, fresh, explicit_work, find_mode
+):
+    from dnn_benchmarking.common.work_dir import kept_state
+
+    source = tmp_path / "seed"
+    source.mkdir()
+    original = source / "device.ufdb.txt"
+    original.write_bytes(b"frozen find records")
+    original.chmod(0o444)
+    work = tmp_path / "work" if explicit_work else tmp_path / "workspace" / "work"
+    if find_mode:
+        monkeypatch.setenv("MIOPEN_FIND_MODE", find_mode)
+    destination = kept_state(work, "hipdnn", tuned=False).create().miopen_user_db
+    (destination / "stale.udb").write_bytes(b"stale")
+    output = tmp_path / "result.json"
+    seen = []
+
+    def start(config, reporter, resources):
+        db = Path(os.environ["MIOPEN_USER_DB_PATH"])
+        assert {p.name for p in db.iterdir()} == {"device.ufdb.txt"}
+        assert (db / original.name).read_bytes() == b"frozen find records"
+        assert (db / original.name).stat().st_mode & 0o200
+        seen.append((db, config.selection_seed_sha256))
+        return lambda path, graph_json, infos: _graph(path, [_passed()])
+
+    monkeypatch.setattr(suite_runner_cli, "start_runtime", start)
+    argv = [
+        "-g",
+        str(SAMPLE_GRAPH),
+        "-o",
+        str(output),
+        "--seed-selection-state",
+        str(source),
+    ]
+    if explicit_work:
+        argv.extend(["--benchmark-work-dir", str(work)])
+    if fresh:
+        argv.append("--fresh-state")
+    assert cli_main(argv) == 0
+    assert len(seen) == 1
+    db, digest = seen[0]
+    assert (db == destination) is not fresh
+    if find_mode and not fresh:
+        assert db.parent.name.startswith("find-")
+    assert original.read_bytes() == b"frozen find records"
+    assert not original.stat().st_mode & 0o200
+    assert SuiteResult.load(output)["run"]["config"]["selection_seed_sha256"] == digest
+    assert digest in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["missing", "file", "empty", "symlink", "unreadable"])
+def test_bad_seed_is_usage_error_before_startup(tmp_path, monkeypatch, capsys, kind):
+    source = tmp_path / "seed"
+    if kind == "file":
+        source.write_text("file")
+    elif kind == "empty":
+        source.mkdir()
+        (source / "other.txt").write_text("not a database")
+    elif kind == "symlink":
+        target = tmp_path / "target"
+        target.mkdir()
+        source.symlink_to(target, target_is_directory=True)
+    elif kind == "unreadable":
+        source.mkdir()
+        source.chmod(0)
+    monkeypatch.setattr(
+        suite_runner_cli, "start_runtime", lambda *args: pytest.fail("runtime started")
+    )
+    try:
+        with pytest.raises(SystemExit) as error:
+            cli_main(["-g", str(SAMPLE_GRAPH), "--seed-selection-state", str(source)])
+        assert error.value.code == 2
+        assert "seed selection state" in capsys.readouterr().err
+    finally:
+        if kind == "unreadable":
+            source.chmod(0o700)
+
+
+def test_seed_directory_cannot_overlap_destination(tmp_path, capsys):
+    source = tmp_path / "work" / "ootb" / "hipdnn" / "miopen-user-db"
+    source.mkdir(parents=True)
+    original = source / "record.udb"
+    original.write_bytes(b"unchanged")
+    with pytest.raises(SystemExit) as error:
+        cli_main(
+            [
+                "-g",
+                str(SAMPLE_GRAPH),
+                "--benchmark-work-dir",
+                str(tmp_path / "work"),
+                "--seed-selection-state",
+                str(source),
+            ]
+        )
+    assert error.value.code == 2
+    assert original.read_bytes() == b"unchanged"
+    assert "overlaps" in capsys.readouterr().err

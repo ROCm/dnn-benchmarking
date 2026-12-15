@@ -25,6 +25,8 @@ import hashlib
 import json
 import os
 import tempfile
+import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Literal, Optional
@@ -135,3 +137,68 @@ def graph_store_cache(work: Path) -> Path:
     ``--fresh-state`` does not change it: the copies hold graphs, not state.
     """
     return work / "graph-store"
+
+
+def seed_files(source: Path) -> list[Path]:
+    """Validate a seed directory and return its matching files in name order."""
+    try:
+        if source.is_symlink() or not source.is_dir():
+            raise ValueError("must be a directory, not a symlink")
+        mode = source.stat().st_mode
+        if not mode & 0o444 or not mode & 0o111:
+            raise ValueError("directory is not readable")
+        files = sorted(
+            (
+                p
+                for p in source.iterdir()
+                if p.name.endswith((".ufdb.txt", ".udb.txt", ".udb"))
+            ),
+            key=lambda p: os.fsencode(p.name),
+        )
+        if not files:
+            raise ValueError("directory contains no MIOpen user database files")
+        for path in files:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{path.name} is not a regular file")
+            if not info.st_mode & 0o444:
+                raise ValueError(f"{path.name} is not readable")
+        return files
+    except (OSError, ValueError) as e:
+        raise ValueError(f"seed selection state {source}: {e}") from e
+
+
+def seed_selection_state(source: Path, destination: Path) -> str:
+    """Replace a user database with writable copies and return their digest."""
+    files = seed_files(source)
+    try:
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
+            staged = Path(temporary) / "miopen-user-db"
+            staged.mkdir()
+            digest = hashlib.sha256()
+            for path in files:
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                flags |= getattr(os, "O_NONBLOCK", 0)
+                fd = os.open(path, flags)
+                with os.fdopen(fd, "rb") as original:
+                    info = os.fstat(original.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError(f"{path.name} is not a regular file")
+                    copy = staged / path.name
+                    with copy.open("wb") as target:
+                        shutil.copyfileobj(original, target)
+                    copy.chmod(0o600)
+                name = os.fsencode(path.name)
+                digest.update(len(name).to_bytes(8, "big"))
+                digest.update(name)
+                digest.update(copy.stat().st_size.to_bytes(8, "big"))
+                with copy.open("rb") as copied:
+                    for block in iter(lambda: copied.read(1024 * 1024), b""):
+                        digest.update(block)
+            if destination.is_symlink():
+                raise ValueError("destination is a symlink")
+            shutil.rmtree(destination)
+            staged.replace(destination)
+            return digest.hexdigest()
+    except (OSError, ValueError) as e:
+        raise ValueError(f"seed selection state {source}: {e}") from e

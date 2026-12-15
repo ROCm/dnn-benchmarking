@@ -102,7 +102,8 @@ in the same way.
 | `--plugin-path PATHS` | see below | Plugin directory or plugin library file, or a comma list with one path for each `--engine` entry. A directory loads every plugin library in it; a file loads only that plugin. `--runtime rocke` needs directories. `--fast` needs one library file. |
 | `--autotune`, `--no-autotune` | off | Sets `HIPDNN_FORCE_BENCHMARKING=1`: each plan benchmarks its candidate kernels on the first execute and caches the winner in the tuned state of the work directory. See [Kernel selection](#kernel-selection---autotune). |
 | `--benchmark-work-dir PATH` | `$DNN_BENCH_WORKSPACE/work`, else `$XDG_CACHE_HOME/dnn-benchmark/work`, else `<system temp dir>/dnn-benchmark-<user>/work` | Work directory for the caches and the kernel-selection state. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.benchmark_work_dir`. |
-| `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
+| `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on new selection state in the system temporary directory, removed at exit. The state is empty unless seeded. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
+| `--seed-selection-state DIR` | none | Copy MIOpen user database files from `DIR` into the suite process's selection state before startup. See [Work directory](#work-directory---benchmark-work-dir). |
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
@@ -810,8 +811,9 @@ The work directory holds the caches and the kernel-selection state:
 - hipDNN can reuse its own Find records, including with `--fast`. Installed
   Find records and caller Find settings still apply. Compile caches are shared.
 - `--fresh-state` starts the suite process and OOTB PyTorch worker with
-  separate empty selection states. Each tuned child gets its own empty
-  state. The tool removes each temporary state when its process exits.
+  separate selection states. Each tuned child gets its own empty state.
+  The suite state is empty unless seeded. The tool removes each temporary
+  state when its process exits.
 - A profiling child (see [Profiling](#profiling)) uses the timed row's
   selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
@@ -822,6 +824,23 @@ The work directory holds the caches and the kernel-selection state:
 
 The tool reports the suite process's selection state on stderr, for example
 `selection state: hipDNN cache <work>/ootb/hipdnn/hipdnn-cache, ...`.
+
+`--seed-selection-state DIR` copies top-level `*.ufdb.txt`, `*.udb.txt`, and
+`*.udb` files into the suite process's MIOpen user database before startup.
+The source must be readable and contain at least one matching regular file.
+Matching symlinks and special files are rejected. The source cannot overlap
+the selection or compile cache directories. An invalid seed stops the run
+with exit code 2.
+
+The tool replaces all files in the selected MIOpen user database directory.
+It writes new copies with owner write permission and never changes the source.
+Explicit Find settings select the destination's `find-<hash>` directory.
+With `--fresh-state`, the seeded state is temporary and removed at exit.
+The option does not seed the separate PyTorch worker or `--oracle` tuned
+children. A profiling child uses its timed row's state.
+
+The selection-state message includes the seed's SHA-256 fingerprint. The
+result records it as `run.config.selection_seed_sha256`.
 
 ## Kernel selection (`--autotune`)
 

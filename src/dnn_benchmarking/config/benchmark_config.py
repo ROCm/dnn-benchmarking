@@ -471,6 +471,7 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
+    selection_seed_sha256: Optional[str] = None
     #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
@@ -574,6 +575,7 @@ class SuiteConfig:
                 str(args.benchmark_work_dir) if args.benchmark_work_dir else None
             ),
             fresh_state=args.fresh_state,
+            selection_seed_sha256=getattr(args, "selection_seed_sha256", None),
             oracle_timeout_s=args.oracle_timeout,
             fast=args.fast,
             stall_gate=args.stall_gate,

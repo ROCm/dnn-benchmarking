@@ -27,7 +27,7 @@ CONFIG_KEYS = {
     "min_time_ms", "cache_mode", "rotate_buffers", "timing_block", "seed",
     "input_recipe", "input_recipe_version", "knobs", "sweep_knobs", "validate",
     "rtol", "atol", "reference_precision", "oracle", "autotune",
-    "benchmark_work_dir", "fresh_state", "fast",
+    "benchmark_work_dir", "fresh_state", "selection_seed_sha256", "fast",
     "pytorch_sdpa_backend", "pytorch_rocm_fa_library", "pytorch_dispatch",
     "aiter_rows", "metrics",
     "profiling",

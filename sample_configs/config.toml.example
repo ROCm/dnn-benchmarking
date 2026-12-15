@@ -45,8 +45,9 @@ sweep_knobs = false  # sweep exact candidate knob tuples for explicit engines
 # else $XDG_CACHE_HOME/dnn-benchmark/work, else a directory in the system
 # temp dir.
 # benchmark_work_dir = "/tmp/dnn-bench-work"
-# Start on a new, empty hipDNN cache and MIOpen user DB in the system temp
-# dir, removed at exit: cold first-run numbers.
+# seed_selection_state = "/path/to/miopen-user-db"
+# Start with new selection state in the system temp dir, removed at exit.
+# The MIOpen user DB is empty unless seeded.
 fresh_state = false
 # All graphs through one engine in one process: one handle, only the plugin
 # under test loaded, warm caches. Needs one [[engines]] entry and plugin_path

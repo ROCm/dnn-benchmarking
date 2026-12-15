@@ -273,6 +273,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "autotune": config.autotune,
         "benchmark_work_dir": str(work_dir(config.benchmark_work_dir)),
         "fresh_state": config.fresh_state,
+        "selection_seed_sha256": config.selection_seed_sha256,
         "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
         "pytorch_rocm_fa_library": config.pytorch_rocm_fa_library if pytorch else None,
@@ -515,9 +516,14 @@ def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
             if config.fresh_state
             else f"; --oracle tuned runs use separate runtime state under {work / 'tuned'}"
         )
+    seed = (
+        f"; seeded MIOpen user database SHA-256 {config.selection_seed_sha256}"
+        if config.selection_seed_sha256
+        else ""
+    )
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
-        f"({in_effect}){oracle}"
+        f"({in_effect}){oracle}{seed}"
     )
 
 

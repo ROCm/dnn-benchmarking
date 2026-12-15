@@ -76,7 +76,8 @@ the keys below.
 | `oracle` | bool | `--oracle`. |
 | `autotune` | bool | `--autotune`. |
 | `benchmark_work_dir` | string | The work directory: `--benchmark-work-dir`, else the default. It holds compile caches and selection state (`ootb/` and `tuned/`) by runtime and Find policy. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
-| `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
+| `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on temporary selection state, removed at exit. The suite state can be seeded. |
+| `selection_seed_sha256` | string or null | SHA-256 of the copied MIOpen user database files, or `null` without a seed. For each file, sorted by filesystem-encoded filename, hash its filename length as an unsigned 8-byte big-endian integer, filename bytes, content length in the same format, and file bytes. The source path is excluded. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |

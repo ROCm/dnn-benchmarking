@@ -486,15 +486,25 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_key="benchmark_work_dir",
         config_kind=ConfigKind.PATH,
     ),
+    CliOption(
+        flags=("--seed-selection-state",),
+        dest="seed_selection_state",
+        group="Runtime/Selection",
+        parser_type=Path,
+        metavar="DIR",
+        help="copy MIOpen user database files from DIR into the selection state",
+        config_key="seed_selection_state",
+        config_kind=ConfigKind.PATH,
+    ),
     _bool_option(
         ("--fresh-state",),
         "fresh_state",
         "Runtime/Selection",
         SuiteConfig,
         "fresh_state",
-        "start this command on a new, empty hipDNN cache and MIOpen user DB in "
-        "the system temp dir, removed at exit (cold first-run numbers); "
-        "--oracle tuned runs also get fresh state",
+        "start this command on new temporary selection state, removed at exit; "
+        "the MIOpen user DB is empty unless seeded; --oracle tuned runs "
+        "also get fresh state",
     ),
     _bool_option(
         ("--fast",),

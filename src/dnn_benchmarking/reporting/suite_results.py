@@ -59,6 +59,7 @@ RUN_CONFIG_KEYS = (
     "autotune",
     "benchmark_work_dir",
     "fresh_state",
+    "selection_seed_sha256",
     "fast",
     "pytorch_sdpa_backend",
     "pytorch_rocm_fa_library",
