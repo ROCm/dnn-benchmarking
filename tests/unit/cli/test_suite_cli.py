@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, List
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.cli import internal_profiling, runtimes, suite_runner_cli
 from dnn_benchmarking.cli.config_file import apply_config_file
@@ -25,6 +26,7 @@ from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
+from dnn_benchmarking.config import SuiteConfig
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.suite_results import (
@@ -32,6 +34,7 @@ from dnn_benchmarking.reporting.suite_results import (
     GraphResult,
     PlanResult,
     ProviderEngineResult,
+    RunInfo,
     SuiteResult,
 )
 
@@ -546,6 +549,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "pytorch_sdpa_backend": "flash",
         "pytorch_rocm_fa_library": "aotriton",
         "pytorch_dispatch": True,
+        "record_kernels": False,
         "aiter_rows": None,  # AITER not selected
         "metrics": True,
         "profiling": {
@@ -558,6 +562,62 @@ def test_run_config_records_effective_values_that_compare_checks(
     capsys.readouterr()
     assert compare.main([str(warm), str(cold)]) == 2
     assert "cache_mode differs" in capsys.readouterr().err
+
+
+@given(
+    recipe=st.booleans(),
+    cli=st.none() | st.booleans(),
+    runtime=st.sampled_from(["hipdnn", "cudnn", "pytorch", "hipdnn,pytorch"]),
+)
+def test_record_kernels_serializes_the_cli_override_or_recipe_value(
+    recipe, cli, runtime
+):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "recipe.toml"
+        path.write_text(f"record_kernels = {str(recipe).lower()}\n")
+        flag = (
+            []
+            if cli is None
+            else ["--record-kernels" if cli else "--no-record-kernels"]
+        )
+        argv = ["--config", str(path), "--runtime", runtime, *flag]
+        config = SuiteConfig.from_namespace(_args(*argv))
+        run = RunInfo("", argv, suite_runner_cli._run_config(config))
+
+    assert json.loads(json.dumps(run.to_dict()))["config"]["record_kernels"] is (
+        recipe if cli is None else cli
+    )
+
+
+@pytest.mark.parametrize(
+    "selected, enabled, preloads, warns",
+    [
+        ("hipdnn,pytorch", True, True, False),
+        ("cudnn", True, True, False),
+        ("hipdnn", False, False, False),
+        ("pytorch", True, False, True),
+    ],
+)
+def test_record_kernels_preloads_before_a_supported_suite_only(
+    selected, enabled, preloads, warns, tmp_path, runtime, monkeypatch
+):
+    from dnn_benchmarking.execution import pytorch_dispatch
+
+    startup = []
+    monkeypatch.setattr(
+        pytorch_dispatch, "preload_torch", lambda: startup.append("torch")
+    )
+
+    def run(path):
+        startup.append("graph")
+        return _graph(path, [_passed()])
+
+    runtime(run)
+    flag = "--record-kernels" if enabled else "--no-record-kernels"
+    code, output = _run(_args("--runtime", selected, flag), _graphs(tmp_path, 1))
+    assert code == 0
+    assert startup == (["torch", "graph"] if preloads else ["graph"])
+    assert ("--record-kernels" in output) is warns
 
 
 def test_run_config_records_non_default_selection_and_validation(

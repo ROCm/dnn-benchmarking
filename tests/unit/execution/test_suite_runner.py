@@ -461,6 +461,69 @@ def _validate(**config):
     return _run(validation=ValidationConfig(provider="pytorch"), **config)
 
 
+@pytest.mark.parametrize("capture", ["off", "success", "unavailable"])
+def test_hipdnn_records_one_native_launch_without_changing_timings(
+    fake, monkeypatch, capsys, capture
+):
+    from dnn_benchmarking.execution import executor, pytorch_dispatch
+
+    native = suite_runner.Executor
+    calls = []
+    failures = iter([False, True])
+
+    def enqueue(self, handle, variant_pack):
+        assert ("benchmark", self.engine_id, self.policy.stall_gate) in fake.events
+        calls.append(self.engine_id)
+
+    def profile(launch):
+        calls.append("start")
+        launch()
+        calls.append("stop")
+        if capture == "unavailable":
+            if next(failures):
+                raise RuntimeError("trace export failed")
+            return [{"cat": "gpu_memset", "name": "fill"}]
+        return [{"cat": "kernel", "name": f"plan-{calls[-3]}"}]
+
+    monkeypatch.setattr(
+        native, "capture_dispatch", executor.Executor.capture_dispatch, raising=False
+    )
+    monkeypatch.setattr(
+        native, "_get_execution_stream", lambda self, handle: 0, raising=False
+    )
+    monkeypatch.setattr(native, "enqueue", enqueue, raising=False)
+    monkeypatch.setattr(executor, "device_sync", lambda backend: calls.append("sync"))
+    monkeypatch.setattr(pytorch_dispatch, "preload_torch", lambda: None)
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
+
+    result, _ = _run(record_kernels=capture != "off")
+
+    rows = result.results
+    assert [r.ootb.gpu_kernel_stats.median_ms for r in rows] == [1.0, 1.0]
+    launches = ["sync", "start", 1, "sync", "stop", "sync", "start", 2, "sync", "stop"]
+    assert calls == ([] if capture == "off" else launches)
+    dispatch = [r.ootb.dispatch for r in rows]
+    warnings = [
+        w for r in rows for w in r.warnings or [] if "dispatch not recorded" in w
+    ]
+    if capture == "success":
+        assert dispatch == [
+            {"sdpa_backend": None, "fa_library": None, "kernels": ["plan-1"]},
+            {"sdpa_backend": None, "fa_library": None, "kernels": ["plan-2"]},
+        ]
+    elif capture == "unavailable":
+        assert dispatch == [
+            {"sdpa_backend": None, "fa_library": None, "kernels": None},
+            None,
+        ]
+        assert len(warnings) == 2
+        assert capsys.readouterr().err.count("dispatch not recorded") == 1
+    else:
+        assert dispatch == [None, None]
+    if capture != "unavailable":
+        assert not warnings
+
+
 @pytest.fixture
 def reference(monkeypatch):
     """--validate with host reference outputs and no PyTorch row (no torch)."""

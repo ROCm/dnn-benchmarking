@@ -87,7 +87,7 @@ from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRe
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .pytorch_dispatch import DISPATCH_NOTICE, try_capture_dispatch
 from .pytorch_worker import PyTorchWorker
 from .worker_process import WorkerError
 from .rocke_sdpa import (
@@ -664,7 +664,7 @@ def _time_pytorch_row(
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
             if config.pytorch_dispatch:
-                _record_dispatch(row, ctx, executor)
+                _record_dispatch(row, executor.capture_dispatch)
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -753,26 +753,12 @@ def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineRes
 
 
 def _record_dispatch(
-    row: ProviderEngineResult, ctx: _GraphContext, executor: Any
+    row: ProviderEngineResult, capture: Callable[[], Dict[str, Any]]
 ) -> None:
-    """Set ``row.ootb.dispatch`` from one profiled launch; never fails the row.
-
-    A failed capture leaves ``dispatch`` null; a trace without GPU kernels
-    leaves ``dispatch.kernels`` null. Each adds a row warning.
-    """
-    try:
-        dispatch = executor.capture_dispatch()
-    except Exception as e:
-        reason = f"{type(e).__name__}: {e}"
-    else:
-        row.ootb.dispatch = dispatch
-        if dispatch["kernels"]:
-            return
-        dispatch["kernels"] = None
-        reason = "the profiler saw no GPU kernel"
-    warning = f"{DISPATCH_NOT_RECORDED}: {reason}"
-    warn_once("dispatch", f"{ctx.graph_name}: {warning}")
-    row.warnings = (row.warnings or []) + [warning]
+    row.ootb.dispatch, warning = try_capture_dispatch(capture)
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [warning]
 
 
 class EnginePrimer:
@@ -884,6 +870,11 @@ def run_single_provider_engine(
                 )
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
+
+            if config.record_kernels:
+                _record_dispatch(
+                    row, lambda: executor.capture_dispatch(handle, variant_pack)
+                )
 
             def execute() -> None:
                 executor.execute_once(handle, variant_pack)
@@ -2088,6 +2079,8 @@ def _run_executor_row(
                 )
             else:
                 _measure_row(row, ctx, executor.benchmark)
+            if runtime == "cudnn" and ctx.config.record_kernels:
+                _record_dispatch(row, executor.capture_dispatch)
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.

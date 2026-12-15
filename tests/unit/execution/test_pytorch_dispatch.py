@@ -6,8 +6,10 @@ library and GPU kernels, read from a Chrome trace of one launch."""
 
 import enum
 import threading
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.config import PyTorchSdpaBackendName
 from dnn_benchmarking.execution import pytorch_dispatch
@@ -53,6 +55,43 @@ def test_kernels_are_the_distinct_gpu_kernels_in_order_of_first_launch():
 
 def test_copies_fills_and_host_events_are_not_kernels():
     assert pytorch_dispatch.kernel_names(FLASH_FORWARD_TRACE) == ["attn_fwd"]
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["kernel", "Kernel", "gpu_memset", "cpu_op", "gpu_memcpy"]),
+            st.sampled_from(["gemm", "reduce", "transpose"]),
+            st.integers(0, 10),
+        )
+    )
+)
+def test_native_dispatch_keeps_only_first_gpu_occurrences_in_launch_order(records):
+    events = [{"cat": cat, "name": name, "ts": ts} for cat, name, ts in records]
+    names = {name for cat, name, _ in records if cat in {"kernel", "Kernel"}}
+
+    def first_launch(name):
+        return min(
+            (ts, i)
+            for i, (cat, candidate, ts) in enumerate(records)
+            if candidate == name and cat in {"kernel", "Kernel"}
+        )
+
+    def profile(launch):
+        launch()
+        return events
+
+    with (
+        patch.object(pytorch_dispatch, "preload_torch", return_value=None),
+        patch.object(pytorch_dispatch, "profile_launch", profile),
+    ):
+        dispatch = pytorch_dispatch.capture_plan_kernels(lambda: None, lambda: None)
+
+    assert dispatch == {
+        "sdpa_backend": None,
+        "fa_library": None,
+        "kernels": sorted(names, key=first_launch),
+    }
 
 
 @pytest.mark.parametrize(

@@ -165,3 +165,60 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
     assert "bogus.nonexistent" in proc.stderr, proc.stderr
     data = json.loads(output.read_text())
     assert data["run"]["complete"] is False
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "sample_conv_fwd.json",
+        "sample_matmul.json",
+        "sample_sdpa.json",
+        "sample_batchnorm_inference.json",
+    ],
+)
+def test_hipdnn_cli_records_gpu_kernels(
+    hipdnn, torch_gpu, plugin_path_cli_args, tmp_path, sample
+):
+    output = tmp_path / "result.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dnn_benchmarking",
+            "--graph",
+            str(GRAPHS_DIR / sample),
+            "--record-kernels",
+            "--warmup",
+            "1",
+            "--iters",
+            "3",
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
+            "-o",
+            str(output),
+            *plugin_path_cli_args,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=PROJECT_ROOT,
+        timeout=180,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(output.read_text())
+    assert data["run"]["config"]["record_kernels"] is True
+    (graph,) = data["graphs"]
+    rows = [row for row in graph["results"] if row["status"] == "success"]
+    if not rows and sample != "sample_conv_fwd.json":
+        pytest.skip(f"No installed hipDNN engine supports {sample}")
+    assert rows, graph
+    for row in rows:
+        assert row["ootb"]["timing"]["samples"] == 3
+        dispatch = row["ootb"]["dispatch"]
+        assert dispatch and dispatch["kernels"], (
+            row["engine"]["id"],
+            row["warnings"],
+            proc.stderr,
+        )
+        assert dispatch["sdpa_backend"] is None and dispatch["fa_library"] is None
+        assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))

@@ -32,7 +32,7 @@ from ..reporting.suite_results import (
     ProviderEngineResult,
 )
 from ..validation import ReferenceOutput
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .pytorch_dispatch import DISPATCH_NOT_RECORDED, DISPATCH_NOTICE
 from .timing import (
     STALL_RERUN_REASON,
     Measurement,
@@ -157,6 +157,8 @@ def _hipdnn_tuned_argv(
         argv += ["--plugin-path", str(plugin_path)]
     if save_outputs:
         argv.append("--save-outputs")
+    if config.record_kernels:
+        argv.append("--record-kernels")
     if rotate_count > 1:
         argv += ["--rotate-count", str(rotate_count)]
     if knobs:
@@ -236,6 +238,7 @@ def run_hipdnn_tuned(
                 workspace_bytes=(
                     result["workspace_bytes"] if config.metrics.basic else None
                 ),
+                dispatch=result.get("dispatch"),
             )
             _set_throughputs(oracle, row)
             if validate is not None:
@@ -252,6 +255,16 @@ def run_hipdnn_tuned(
             _record_error(row, what, e)
             return
     row.oracle = oracle
+    _record_tuned_dispatch_warning(row, result)
+
+
+def _record_tuned_dispatch_warning(
+    row: ProviderEngineResult, result: Dict[str, Any]
+) -> None:
+    warning = result.get("dispatch_warning")
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [f"tuned run: {warning}"]
 
 
 def _run_hipdnn_tuned_child(
@@ -344,6 +357,8 @@ def run_cudnn_tuned(
             ]
             if validate is not None:
                 argv.append("--save-outputs")
+            if config.record_kernels:
+                argv.append("--record-kernels")
             if reference_outputs:
                 precisions = {}
                 for uid, reference in reference_outputs.items():
@@ -388,12 +403,14 @@ def run_cudnn_tuned(
                 workspace_bytes=(
                     result["workspace_bytes"] if config.metrics.basic else None
                 ),
+                dispatch=result.get("dispatch"),
                 selection=result["selection"],
             )
             _set_throughputs(oracle, row)
             if validate is not None:
                 oracle.correctness = validate(_SavedOutputs(out_dir))
             row.oracle = oracle
+            _record_tuned_dispatch_warning(row, result)
         except StallFallbackError:
             raise
         except Exception as e:

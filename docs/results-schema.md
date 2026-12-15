@@ -81,6 +81,7 @@ the keys below.
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
 | `pytorch_dispatch` | bool or null | `--pytorch-dispatch`: PyTorch plans record [dispatch](#dispatch). `null` unless PyTorch is selected. Files written before this key do not have it; read it as `null`. |
+| `record_kernels` | bool | `--record-kernels`: hipDNN and cuDNN plans record GPU kernel names. Older files can omit this key. |
 | `aiter_rows` | string or null | `all` for `--runtime aiter`, `auto` for `--runtime aiter:auto`. `null` unless AITER is selected. |
 | `metrics` | bool | `--metrics`: the always-on probes ran. |
 | `profiling` | object | Requested profiling passes: `pmc` (set name or null), `trace` (bool), `perf` (bool), `roofline` (bool). |
@@ -239,7 +240,7 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 | `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
 | `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
-| `dispatch` | object or null | PyTorch rows with `--pytorch-dispatch`: see [dispatch](#dispatch). Otherwise `null`. |
+| `dispatch` | object or null | See [dispatch](#dispatch). `null` when capture is off or the profiler fails. |
 | `selection` | object or null | cuDNN plan provenance. `null` on other runtimes. |
 
 For cuDNN, `selection` contains the source (`heuristic` or `search`),
@@ -325,11 +326,11 @@ gives the reason.
 
 ### dispatch
 
-With `--pytorch-dispatch`, a PyTorch plan records what one untimed launch of
-its timed path ran. The launch runs after the timed loop and outside it. See
-[methodology.md](methodology.md#pytorch-dispatch-record). In `oracle`, the
-tuned child process recorded the object with the tuned state, so tuning
-(MIOpen find, TunableOp) can show other kernels there.
+The tool records one untimed launch after the timed loop. `--pytorch-dispatch`
+records PyTorch dispatch. `--record-kernels` records GPU kernels for hipDNN and
+cuDNN. On hipDNN and cuDNN plans, `sdpa_backend` and `fa_library` are `null`.
+The tuned child process records `oracle.dispatch` for the tuned plan.
+See [methodology.md](methodology.md#dispatch-record).
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -367,8 +368,8 @@ plan's timed loop. Paths are relative to the row:
 | `<mode> timing: <reason>` | `ootb.timing.fallback_reason` is set. `<mode>` is `events` or `block` (`ootb.timing.mode`). stderr also shows the same text one time per process. |
 | `throttled` | `metrics.clocks_after.throttle_status` is nonzero or `metrics.clocks_after.throttle_any` is `true`. |
 | `profiling failed: <error>` | A profiling pass raised an exception. The timed values stay in the row. |
-| `dispatch not recorded: <reason>` | PyTorch rows only. The [dispatch](#dispatch) capture failed (`ootb.dispatch` is `null`), or the profiler recorded no GPU kernel (`ootb.dispatch.kernels` is `null`). stderr also shows it one time per process. The timed values stay in the row. |
-| `tuned run: dispatch not recorded: <reason>` | PyTorch rows with `--oracle` only. The same failure in the tuned child process, for `oracle.dispatch`. |
+| `dispatch not recorded: <reason>` | The [dispatch](#dispatch) capture failed (`ootb.dispatch` is `null`), or the profiler recorded no GPU kernel (`ootb.dispatch.kernels` is `null`). The tool keeps the timed values and writes at most one dispatch notice per process. |
+| `tuned run: dispatch not recorded: <reason>` | The same failure in the tuned child process, for `oracle.dispatch`. |
 | `float64 reference not used (<reason>); using the graph data types` | `reference` row only. The float64 reference failed or did not fit in memory, so the engine rows of the graph met the native reference. |
 
 The tool never removes samples because of a warning.

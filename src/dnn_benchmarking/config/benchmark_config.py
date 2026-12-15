@@ -442,6 +442,8 @@ class SuiteConfig:
             launch. Off by default: torch.profiler runs one session per
             process, and PyTorch has no public check that sees a session
             that another thread started.
+        record_kernels: Record GPU kernels of each hipDNN and cuDNN plan
+            with one untimed torch.profiler launch.
     """
 
     warmup_iters: int = 10
@@ -460,6 +462,7 @@ class SuiteConfig:
     pytorch_sdpa_backend: PyTorchSdpaBackendName = PyTorchSdpaBackendName.DEFAULT
     pytorch_rocm_fa_library: Optional[str] = None
     pytorch_dispatch: bool = False
+    record_kernels: bool = False
     #: Sample every knob-filtered candidate on first execute and cache the
     #: winner (HIPDNN_FORCE_BENCHMARKING=1). Off, an engine serves its cold
     #: heuristic's rank-0 pick, so the table measures the heuristic rather than
@@ -569,6 +572,7 @@ class SuiteConfig:
             pytorch_sdpa_backend=args.pytorch_sdpa_backend,
             pytorch_rocm_fa_library=args.pytorch_rocm_fa_library,
             pytorch_dispatch=args.pytorch_dispatch,
+            record_kernels=args.record_kernels,
             autotune=args.autotune,
             benchmark_work_dir=(
                 str(args.benchmark_work_dir) if args.benchmark_work_dir else None

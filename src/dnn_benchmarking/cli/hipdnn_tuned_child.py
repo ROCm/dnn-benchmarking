@@ -49,6 +49,7 @@ from ..execution.oracle import (
     TUNED_CHILD_ENV,
     output_file,
 )
+from ..execution.pytorch_dispatch import preload_torch, try_capture_dispatch
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import StallFallbackError
@@ -72,6 +73,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--plugin-path", type=Path)
     parser.add_argument("--save-outputs", action="store_true")
+    parser.add_argument("--record-kernels", action="store_true")
     parser.add_argument("--rotate-count", type=int, default=1)
     parser.add_argument("--inputs", type=Path)
     parser.add_argument(
@@ -117,6 +119,8 @@ def _run(args: argparse.Namespace) -> dict:
     import hipdnn_frontend as hipdnn
 
     set_plugin_path(hipdnn, args.plugin_path)
+    if args.record_kernels:
+        preload_torch()
     handle = hipdnn.Handle()
     try:
         return _measure(args, handle)
@@ -169,6 +173,11 @@ def _measure(args: argparse.Namespace, handle) -> dict:
             )
         else:
             m = executor.benchmark(handle, variant_pack)
+        dispatch = warning = None
+        if args.record_kernels:
+            dispatch, warning = try_capture_dispatch(
+                lambda: executor.capture_dispatch(handle, variant_pack)
+            )
         if args.save_outputs:
             # An engine that does not write its rng_dump then leaves NaN,
             # which the parent's dump check rejects.
@@ -186,6 +195,8 @@ def _measure(args: argparse.Namespace, handle) -> dict:
         "build_ms": executor.build_time_ms,
         "workspace_bytes": executor.workspace_size,
         "tuning_available": tuning_available,
+        "dispatch": dispatch,
+        "dispatch_warning": warning,
     }
 
 

@@ -29,7 +29,7 @@ CONFIG_KEYS = {
     "rtol", "atol", "reference_precision", "oracle", "autotune",
     "benchmark_work_dir", "fresh_state", "fast",
     "pytorch_sdpa_backend", "pytorch_rocm_fa_library", "pytorch_dispatch",
-    "aiter_rows", "metrics",
+    "record_kernels", "aiter_rows", "metrics",
     "profiling",
 }  # fmt: skip
 PROFILING_KEYS = {"pmc", "trace", "perf", "roofline"}

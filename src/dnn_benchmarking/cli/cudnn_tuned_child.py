@@ -16,6 +16,7 @@ from ..execution.buffer_manager import buffer_set_bytes, generate_input_data
 from ..execution.correctness import check_correctness
 from ..execution.cudnn_executor import CudnnExecutor, require_cuda_frontend
 from ..execution.oracle import FAILURE_FILE, RESULT_FILE, output_file, reference_file
+from ..execution.pytorch_dispatch import try_capture_dispatch
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.timing import MixedModeFallbackError, StallFallbackError
 from ..graph.loader import GraphLoader
@@ -75,6 +76,9 @@ def _run(args):
             raise MixedModeFallbackError(
                 "cuDNN search and tuned measurement used different timing modes"
             )
+        dispatch = warning = None
+        if args.record_kernels:
+            dispatch, warning = try_capture_dispatch(executor.capture_dispatch)
         if args.save_outputs:
             dump = find_rng_dump(graph)
             bm.zero_outputs(nan_uids={dump.uid} if dump is not None else ())
@@ -87,6 +91,8 @@ def _run(args):
             "workspace_bytes": executor.workspace_size,
             "selection": executor.selection,
             "tuning_available": executor.selection["candidates_timed"] > 1,
+            "dispatch": dispatch,
+            "dispatch_warning": warning,
         }
     (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
 
@@ -102,6 +108,7 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--rotate-count", required=True, type=int)
     parser.add_argument("--save-outputs", action="store_true")
+    parser.add_argument("--record-kernels", action="store_true")
     parser.add_argument("--reference", type=json.loads)
     args = parser.parse_args(argv)
     try:

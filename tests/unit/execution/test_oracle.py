@@ -275,6 +275,31 @@ def test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy
     assert fake.plugin_paths == [tmp_path / "libmiopen_plugin.so"]
 
 
+@pytest.mark.parametrize("outcome", ["off", "success", "error"])
+def test_tuned_dispatch_travels_with_its_timing(fake, tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(hipdnn_tuned_child, "preload_torch", lambda: None)
+    dispatch = {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned-kernel"]}
+
+    def capture(self, handle, variant_pack):
+        assert fake.calls[-1][0] == "benchmark"
+        if outcome == "error":
+            raise RuntimeError("no profiler")
+        return dispatch
+
+    monkeypatch.setattr(
+        hipdnn_tuned_child.Executor, "capture_dispatch", capture, raising=False
+    )
+    row = _run(tmp_path, config=_config(record_kernels=outcome != "off"))
+
+    assert row.oracle_error is None
+    assert row.oracle.gpu_kernel_stats.median_ms == 0.5
+    assert row.oracle.dispatch == (dispatch if outcome == "success" else None)
+    assert row.ootb.dispatch is None
+    assert any(
+        w.startswith("tuned run: dispatch not recorded") for w in row.warnings or []
+    ) is (outcome == "error")
+
+
 def test_tuned_hipdnn_child_keeps_its_own_selection_state(
     fake, tmp_path, monkeypatch, tuned
 ):

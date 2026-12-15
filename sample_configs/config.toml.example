@@ -59,6 +59,7 @@ pytorch_sdpa_backend = "default"  # default, flash, math, efficient, cudnn, over
 # torch.profiler launch). Off: it would cancel a torch.profiler session that
 # another thread of the process runs.
 pytorch_dispatch = false
+record_kernels = false
 
 # --- Validation --------------------------------------------------------------
 validate = "none"    # "none" or "pytorch"
