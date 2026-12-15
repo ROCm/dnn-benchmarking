@@ -552,10 +552,12 @@ set or lock clocks.
 
 ## Dispatch record
 
-`--pytorch-dispatch` records the SDPA backend and GPU kernels of a PyTorch
-plan. `--record-kernels` records only GPU kernels of a hipDNN or cuDNN plan.
-Both options are off by default. See [the `dispatch` schema](results-schema.md#dispatch).
-For hipDNN and cuDNN, the tool loads PyTorch before any timed row.
+hipDNN, cuDNN and PyTorch plans record GPU kernel names by default.
+For hipDNN, the command loads PyTorch before it loads the hipDNN bindings.
+If PyTorch cannot use the GPU, hipDNN still runs and adds a row warning.
+PyTorch plans also record the SDPA backend and Flash Attention library
+when applicable.
+See [the `dispatch` schema](results-schema.md#dispatch).
 After timing, the tool records one launch with `torch.profiler`:
 
 1. The tool synchronizes the device. No input-fill, warmup or cache-flush
@@ -584,7 +586,9 @@ it. The first profiler start in a process can take about one second.
   session of the same thread. It finds a Python `torch.profiler` session of
   another thread only through a private PyTorch flag
   (`torch.autograd.profiler._is_profiler_enabled`). PyTorch has no public
-  check for this case, so the capture is opt-in.
+  check for this case. Run the benchmark in a separate process when you
+  profile a caller that uses its Python API.
+
 ## Profiling child process
 
 `--pmc`, `--trace`, `--perf` and `--roofline` do not alter the parent's buffer

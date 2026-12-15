@@ -313,8 +313,7 @@ def test_tuning_rejects_mixed_spans(executor, monkeypatch):
     assert executor.selection is None
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch, enabled):
+def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
     calls = []
     pack = {1: object()}
     cuda = executor._torch.cuda
@@ -365,7 +364,7 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch, enabl
     monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
     executor.build()
     ctx = SimpleNamespace(
-        config=SuiteConfig(record_kernels=enabled, metrics=MetricsConfig(basic=False)),
+        config=SuiteConfig(metrics=MetricsConfig(basic=False)),
         tensor_infos=[],
         input_data={},
         philox=None,
@@ -379,10 +378,9 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch, enabl
 
     assert row.status == "success", row.error_message
     assert row.ootb.gpu_kernel_stats.median_ms == 0.5
-    extra = ["sync", "start", (pack, 16), "sync", "stop"] if enabled else []
-    assert calls == ["zero", (pack, 16), *extra]
-    assert row.ootb.dispatch == (
-        {"sdpa_backend": None, "fa_library": None, "kernels": ["cudnn-gemm"]}
-        if enabled
-        else None
-    )
+    assert calls == ["zero", (pack, 16), "sync", "start", (pack, 16), "sync", "stop"]
+    assert row.ootb.dispatch == {
+        "sdpa_backend": None,
+        "fa_library": None,
+        "kernels": ["cudnn-gemm"],
+    }

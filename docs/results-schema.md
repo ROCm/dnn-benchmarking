@@ -80,8 +80,7 @@ the keys below.
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
-| `pytorch_dispatch` | bool or null | `--pytorch-dispatch`: PyTorch plans record [dispatch](#dispatch). `null` unless PyTorch is selected. Files written before this key do not have it; read it as `null`. |
-| `record_kernels` | bool | `--record-kernels`: hipDNN and cuDNN plans record GPU kernel names. Older files can omit this key. |
+| `pytorch_dispatch` | bool or null | `true` when PyTorch runs as a runtime or reference provider. `null` otherwise. Older files can use `false` or omit this key. |
 | `aiter_rows` | string or null | `all` for `--runtime aiter`, `auto` for `--runtime aiter:auto`. `null` unless AITER is selected. |
 | `metrics` | bool | `--metrics`: the always-on probes ran. |
 | `profiling` | object | Requested profiling passes: `pmc` (set name or null), `trace` (bool), `perf` (bool), `roofline` (bool). |
@@ -240,7 +239,7 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 | `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
 | `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
-| `dispatch` | object or null | See [dispatch](#dispatch). `null` when capture is off or the profiler fails. |
+| `dispatch` | object or null | See [dispatch](#dispatch). `null` when capture does not apply or the profiler fails. |
 | `selection` | object or null | cuDNN plan provenance. `null` on other runtimes. |
 
 For cuDNN, `selection` contains the source (`heuristic` or `search`),
@@ -326,9 +325,9 @@ gives the reason.
 
 ### dispatch
 
-The tool records one untimed launch after the timed loop. `--pytorch-dispatch`
-records PyTorch dispatch. `--record-kernels` records GPU kernels for hipDNN and
-cuDNN. On hipDNN and cuDNN plans, `sdpa_backend` and `fa_library` are `null`.
+The tool records one untimed launch after the timed loop. hipDNN, cuDNN
+and PyTorch plans record GPU kernels by default. Only PyTorch plans record
+`sdpa_backend` and `fa_library`.
 The tuned child process records `oracle.dispatch` for the tuned plan.
 See [methodology.md](methodology.md#dispatch-record).
 

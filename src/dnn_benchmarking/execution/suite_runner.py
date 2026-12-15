@@ -42,6 +42,7 @@ from ..config.benchmark_config import (
     AiterRows,
     PyTorchSdpaBackendName,
     ReferencePrecision,
+    RuntimeName,
     SuiteConfig,
     TimingPolicy,
 )
@@ -87,7 +88,7 @@ from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRe
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
-from .pytorch_dispatch import DISPATCH_NOTICE, try_capture_dispatch
+from .pytorch_dispatch import DISPATCH_NOTICE, preload_torch, try_capture_dispatch
 from .pytorch_worker import PyTorchWorker
 from .worker_process import WorkerError
 from .rocke_sdpa import (
@@ -663,8 +664,7 @@ def _time_pytorch_row(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
-            if config.pytorch_dispatch:
-                _record_dispatch(row, executor.capture_dispatch)
+            _record_dispatch(row, executor.capture_dispatch)
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -871,10 +871,9 @@ def run_single_provider_engine(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
-            if config.record_kernels:
-                _record_dispatch(
-                    row, lambda: executor.capture_dispatch(handle, variant_pack)
-                )
+            _record_dispatch(
+                row, lambda: executor.capture_dispatch(handle, variant_pack)
+            )
 
             def execute() -> None:
                 executor.execute_once(handle, variant_pack)
@@ -1493,6 +1492,8 @@ def run_graph(
     stall-gate failure reruns the whole graph without stalling
     (``_with_stall_fallback``), so all rows share one timing mode.
     """
+    if RuntimeName.HIPDNN in config.runtimes or RuntimeName.CUDNN in config.runtimes:
+        preload_torch()
 
     def attempt(cfg: SuiteConfig) -> GraphResult:
         with ExitStack() as resources:
@@ -2079,7 +2080,7 @@ def _run_executor_row(
                 )
             else:
                 _measure_row(row, ctx, executor.benchmark)
-            if runtime == "cudnn" and ctx.config.record_kernels:
+            if runtime == "cudnn":
                 _record_dispatch(row, executor.capture_dispatch)
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:

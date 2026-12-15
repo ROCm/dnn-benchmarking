@@ -1,12 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""hipDNN bindings must load before a PyTorch reference probe imports torch.
-
-ROCm torch and an external hipDNN prefix can provide different copies of
-libhipdnn_backend. The subprocesses exercise the real CLI startup order, so a
-torch import in the test runner cannot hide a regression.
-"""
+"""The CLI preloads PyTorch for kernel capture before hipDNN bindings."""
 
 import os
 import subprocess
@@ -92,7 +87,7 @@ def _run_with_fake_frontend(
     [(), ("--validate", "pytorch")],
     ids=("hipdnn", "hipdnn-with-pytorch-reference"),
 )
-def test_bindings_are_imported_before_torch(
+def test_torch_is_loaded_before_hipdnn_bindings(
     tmp_path: Path, extra_args: tuple[str, ...]
 ) -> None:
     result, record = _run_with_fake_frontend(tmp_path, *extra_args)
@@ -100,7 +95,7 @@ def test_bindings_are_imported_before_torch(
     assert "hipDNN handle creation failed: synthetic handle has no GPU" in (
         result.stdout + result.stderr
     )
-    assert record.read_text() == "False"
+    assert record.read_text() == "True"
 
 
 def test_pytorch_runtime_imports_torch_before_optional_hip_timer(
@@ -127,4 +122,4 @@ def test_native_binding_import_error_is_reported(tmp_path: Path) -> None:
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert symbol in result.stdout + result.stderr
-    assert record.read_text() == "False"
+    assert record.read_text() == "True"

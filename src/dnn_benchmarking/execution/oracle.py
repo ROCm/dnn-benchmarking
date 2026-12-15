@@ -157,8 +157,6 @@ def _hipdnn_tuned_argv(
         argv += ["--plugin-path", str(plugin_path)]
     if save_outputs:
         argv.append("--save-outputs")
-    if config.record_kernels:
-        argv.append("--record-kernels")
     if rotate_count > 1:
         argv += ["--rotate-count", str(rotate_count)]
     if knobs:
@@ -357,8 +355,6 @@ def run_cudnn_tuned(
             ]
             if validate is not None:
                 argv.append("--save-outputs")
-            if config.record_kernels:
-                argv.append("--record-kernels")
             if reference_outputs:
                 precisions = {}
                 for uid, reference in reference_outputs.items():
@@ -469,8 +465,6 @@ def _pytorch_tuned_argv(
     ]
     if config.pytorch_rocm_fa_library is not None:
         argv += ["--pytorch-rocm-fa-library", config.pytorch_rocm_fa_library]
-    if config.pytorch_dispatch:
-        argv.append("--pytorch-dispatch")
     if config.fresh_state:
         argv.append("--fresh-state")
     if not config.timing_policy.stall_gate:

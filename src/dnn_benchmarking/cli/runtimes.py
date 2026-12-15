@@ -57,10 +57,6 @@ def start_runtime(
         RuntimeStartupError: a runtime is unavailable (exit 1) or an explicit
             ``--engine`` that no loaded plugin provides (exit 2).
     """
-    # The reference-provider check and the other runtimes import torch. A ROCm
-    # torch wheel may preload another libhipdnn_backend, so bind the selected
-    # hipDNN frontend first. Defer reporting load errors until after the
-    # reference check, preserving its startup error when both are unavailable.
     _check_plugin_paths(config)
     if RuntimeName.HIPDNN in config.runtimes:
         hipdnn, load_error = _load_hipdnn_bindings()
@@ -216,7 +212,7 @@ def _check_reference_provider(config: SuiteConfig) -> None:
 
 
 def _load_hipdnn_bindings() -> tuple[Any, Optional[Exception]]:
-    """Load bindings before a ROCm torch reference probe can load its backend."""
+    """Load the hipDNN bindings and preserve the native loader error."""
     try:
         initialize_pip_rocm_runtime()
         import hipdnn_frontend as hipdnn

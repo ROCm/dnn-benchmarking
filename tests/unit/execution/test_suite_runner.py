@@ -6,6 +6,7 @@
 import io
 import os
 import sys
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -215,6 +216,9 @@ def fake(monkeypatch):
             if self.engine_id in f.bench_errors:
                 raise f.bench_errors[self.engine_id]
             return _stall_aware(f, self.engine_id, self.policy)
+
+        def capture_dispatch(self, handle, variant_pack):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["hipdnn"]}
 
         def execute_once(self, handle, variant_pack):
             self._call("execute_once", handle)
@@ -461,7 +465,9 @@ def _validate(**config):
     return _run(validation=ValidationConfig(provider="pytorch"), **config)
 
 
-@pytest.mark.parametrize("capture", ["off", "success", "unavailable"])
+@pytest.mark.parametrize(
+    "capture", ["missing-torch", "no-gpu", "success", "unavailable"]
+)
 def test_hipdnn_records_one_native_launch_without_changing_timings(
     fake, monkeypatch, capsys, capture
 ):
@@ -470,6 +476,31 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
     native = suite_runner.Executor
     calls = []
     failures = iter([False, True])
+
+    def import_torch(name):
+        assert not any(
+            isinstance(e, tuple) and e[0] == "benchmark" for e in fake.events
+        )
+        calls.append("import")
+        if capture == "missing-torch":
+            raise ImportError("No module named 'torch'")
+        return SimpleNamespace(
+            cuda=SimpleNamespace(
+                is_available=lambda: capture != "no-gpu",
+                init=init_gpu,
+            )
+        )
+
+    def init_gpu():
+        assert not any(
+            isinstance(e, tuple) and e[0] == "benchmark" for e in fake.events
+        )
+        calls.append("init")
+
+    preload = cache(pytorch_dispatch.preload_torch.__wrapped__)
+    monkeypatch.setattr(pytorch_dispatch, "import_module", import_torch)
+    monkeypatch.setattr(pytorch_dispatch, "preload_torch", preload)
+    monkeypatch.setattr(suite_runner, "preload_torch", preload)
 
     def enqueue(self, handle, variant_pack):
         assert ("benchmark", self.engine_id, self.policy.stall_gate) in fake.events
@@ -485,23 +516,21 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
             return [{"cat": "gpu_memset", "name": "fill"}]
         return [{"cat": "kernel", "name": f"plan-{calls[-3]}"}]
 
-    monkeypatch.setattr(
-        native, "capture_dispatch", executor.Executor.capture_dispatch, raising=False
-    )
+    monkeypatch.setattr(native, "capture_dispatch", executor.Executor.capture_dispatch)
     monkeypatch.setattr(
         native, "_get_execution_stream", lambda self, handle: 0, raising=False
     )
     monkeypatch.setattr(native, "enqueue", enqueue, raising=False)
     monkeypatch.setattr(executor, "device_sync", lambda backend: calls.append("sync"))
-    monkeypatch.setattr(pytorch_dispatch, "preload_torch", lambda: None)
     monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
 
-    result, _ = _run(record_kernels=capture != "off")
+    result, _ = _run()
 
     rows = result.results
     assert [r.ootb.gpu_kernel_stats.median_ms for r in rows] == [1.0, 1.0]
     launches = ["sync", "start", 1, "sync", "stop", "sync", "start", 2, "sync", "stop"]
-    assert calls == ([] if capture == "off" else launches)
+    warmup = [] if capture in {"missing-torch", "no-gpu"} else ["init", *launches]
+    assert calls == ["import", *warmup]
     dispatch = [r.ootb.dispatch for r in rows]
     warnings = [
         w for r in rows for w in r.warnings or [] if "dispatch not recorded" in w
@@ -516,12 +545,17 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
             {"sdpa_backend": None, "fa_library": None, "kernels": None},
             None,
         ]
-        assert len(warnings) == 2
-        assert capsys.readouterr().err.count("dispatch not recorded") == 1
+        assert any("no GPU kernel" in w for w in warnings)
+        assert any("trace export failed" in w for w in warnings)
     else:
         assert dispatch == [None, None]
-    if capture != "unavailable":
+        reason = "No module named 'torch'" if capture == "missing-torch" else "no GPU"
+        assert all(reason in w for w in warnings)
+    if capture == "success":
         assert not warnings
+    else:
+        assert len(warnings) == 2
+        assert capsys.readouterr().err.count("dispatch not recorded") == 1
 
 
 @pytest.fixture
@@ -1156,7 +1190,8 @@ def test_reference_outputs_come_from_math_sdpa_and_timing_does_not(
     monkeypatch.setattr(executor_cls, "execute_once", execute_once)
     monkeypatch.setattr(executor_cls, "capture_dispatch", capture_dispatch)
 
-    _validate(pytorch_dispatch=True)
+    result, _ = _validate()
+    assert result.results[0].ootb.dispatch == fake_torch.torch_dispatch
 
     assert calls == {
         "benchmark": False,
@@ -2045,31 +2080,12 @@ class TestPytorchRuntime:
         a null list says "unknown", an empty one would say "none ran"."""
         fake_torch.torch_dispatch = outcome
 
-        (row,) = self._run(pytorch_dispatch=True).results
+        (row,) = self._run().results
 
         assert row.status == "success"
         assert row.ootb.gpu_kernel_stats is not None
         assert row.ootb.dispatch == expected
         assert warning in row.warnings
-
-    def test_no_capture_without_the_option(self, fake_torch, monkeypatch):
-        """Capture starts a torch.profiler session, which can cancel a session
-        that the caller runs in another thread. Off by default, it must never
-        start, and the row records no dispatch and no warning about it."""
-        from dnn_benchmarking.execution import pytorch_executor
-
-        def capture_dispatch(self):
-            raise AssertionError("capture_dispatch ran without --pytorch-dispatch")
-
-        monkeypatch.setattr(
-            pytorch_executor.PyTorchCudaExecutor, "capture_dispatch", capture_dispatch
-        )
-
-        (row,) = self._run().results
-
-        assert row.status == "success"
-        assert row.ootb.dispatch is None
-        assert not any("dispatch" in w for w in row.warnings or [])
 
 
 def _run_with(other, **config):

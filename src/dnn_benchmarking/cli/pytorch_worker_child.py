@@ -48,7 +48,6 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
         validation=ValidationConfig(**job["validation"]),
         pytorch_sdpa_backend=job["sdpa_backend"],
         pytorch_rocm_fa_library=job["fa_library"],
-        pytorch_dispatch=job["dispatch"],
     )
     config.timing_policy = policy
     graph_path, root = Path(job["graph"]), Path(job["root"])

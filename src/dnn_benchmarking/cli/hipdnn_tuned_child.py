@@ -73,7 +73,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--plugin-path", type=Path)
     parser.add_argument("--save-outputs", action="store_true")
-    parser.add_argument("--record-kernels", action="store_true")
     parser.add_argument("--rotate-count", type=int, default=1)
     parser.add_argument("--inputs", type=Path)
     parser.add_argument(
@@ -115,12 +114,11 @@ def _run(args: argparse.Namespace) -> dict:
             wrong.append(f"{name}={path!r} is not a directory")
     if wrong:
         raise RuntimeError(f"tuned child environment not set by the parent: {wrong}")
+    preload_torch()
     initialize_pip_rocm_runtime()
     import hipdnn_frontend as hipdnn
 
     set_plugin_path(hipdnn, args.plugin_path)
-    if args.record_kernels:
-        preload_torch()
     handle = hipdnn.Handle()
     try:
         return _measure(args, handle)
@@ -173,11 +171,9 @@ def _measure(args: argparse.Namespace, handle) -> dict:
             )
         else:
             m = executor.benchmark(handle, variant_pack)
-        dispatch = warning = None
-        if args.record_kernels:
-            dispatch, warning = try_capture_dispatch(
-                lambda: executor.capture_dispatch(handle, variant_pack)
-            )
+        dispatch, warning = try_capture_dispatch(
+            lambda: executor.capture_dispatch(handle, variant_pack)
+        )
         if args.save_outputs:
             # An engine that does not write its rng_dump then leaves NaN,
             # which the parent's dump check rejects.

@@ -100,8 +100,11 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
 @cache
 def preload_torch() -> Optional[str]:
     try:
-        import_module("torch")
-    except Exception as e:
+        torch = import_module("torch")
+        if not torch.cuda.is_available():
+            return "PyTorch sees no GPU"
+        torch.cuda.init()
+    except (ImportError, OSError, RuntimeError) as e:
         return f"{type(e).__name__}: {e}"
     return None
 
@@ -111,7 +114,7 @@ def capture_plan_kernels(
 ) -> Dict[str, Any]:
     error = preload_torch()
     if error is not None:
-        raise RuntimeError(f"cannot import torch ({error})")
+        raise RuntimeError(f"cannot initialize torch ({error})")
     synchronize()
 
     def launch() -> None:
@@ -150,7 +153,7 @@ def profile_launch(launch: Callable[[], None]) -> List[Dict[str, Any]]:
     The check below sees a session of this thread, and a Python
     ``torch.profiler`` session of any thread on the PyTorch versions that keep
     the private ``torch.autograd.profiler._is_profiler_enabled`` flag. PyTorch
-    has no public process-wide check, so dispatch capture is opt-in.
+    has no public process-wide check.
 
     Raises:
         RuntimeError: A profiler session is already active in this process.

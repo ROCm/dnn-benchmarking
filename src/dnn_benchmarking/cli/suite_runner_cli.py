@@ -29,6 +29,7 @@ from ..config.benchmark_config import (
     ReferenceProviderName,
     SuiteConfig,
 )
+from ..execution.pytorch_dispatch import preload_torch
 from ..graph.loader import GraphLoader
 from ..metrics.gpu_smi import is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
@@ -42,8 +43,6 @@ from ..reporting.suite_results import (
     graph_id_for,
 )
 from .runtimes import RuntimeStartupError, GraphRunner, start_runtime
-
-_KERNEL_CAPTURE_RUNTIMES = {RuntimeName.HIPDNN, RuntimeName.CUDNN}
 
 #: Minimum seconds between intermediate result writes.
 WRITE_INTERVAL_S = 10.0
@@ -191,18 +190,13 @@ def run_suite_cli(
         # importing torch first can load a bundled libamd_smi that makes
         # amdsmi_get_processor_handles() return empty.
         is_amdsmi_available()
+        if RuntimeName.HIPDNN in config.runtimes:
+            preload_torch()
         try:
             run_graph = start_runtime(config, reporter, resources)
         except RuntimeStartupError as e:
             reporter.error(str(e))
             return e.exit_code
-
-        if config.record_kernels and _KERNEL_CAPTURE_RUNTIMES.intersection(
-            config.runtimes
-        ):
-            from ..execution.pytorch_dispatch import preload_torch
-
-            preload_torch()
 
         if tarball_source:
             reporter.info(f"Graphs from {tarball_source}")
@@ -285,8 +279,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
         "pytorch_rocm_fa_library": config.pytorch_rocm_fa_library if pytorch else None,
-        "pytorch_dispatch": config.pytorch_dispatch if pytorch else None,
-        "record_kernels": config.record_kernels,
+        "pytorch_dispatch": True if pytorch else None,
         "aiter_rows": (
             config.aiter_rows.value if RuntimeName.AITER in config.runtimes else None
         ),
@@ -464,17 +457,6 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
         reporter.warning(
             "PyTorch SDPA options have no effect without --runtime pytorch or "
             "--validate pytorch"
-        )
-    if config.pytorch_dispatch and not pytorch_selected:
-        reporter.warning(
-            "--pytorch-dispatch has no effect without --runtime pytorch or "
-            "--validate pytorch"
-        )
-    if config.record_kernels and not _KERNEL_CAPTURE_RUNTIMES.intersection(
-        config.runtimes
-    ):
-        reporter.warning(
-            "--record-kernels has no effect without --runtime hipdnn or cudnn"
         )
 
 

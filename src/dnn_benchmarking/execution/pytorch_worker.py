@@ -95,7 +95,6 @@ class PyTorchWorker:
                     "validation": asdict(config.validation),
                     "sdpa_backend": config.pytorch_sdpa_backend.value,
                     "fa_library": config.pytorch_rocm_fa_library,
-                    "dispatch": config.pytorch_dispatch,
                     "expected_fingerprint": expected_fingerprint,
                     "inputs_path": (
                         str(inputs_path) if inputs_path is not None else None

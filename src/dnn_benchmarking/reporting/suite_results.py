@@ -63,7 +63,6 @@ RUN_CONFIG_KEYS = (
     "pytorch_sdpa_backend",
     "pytorch_rocm_fa_library",
     "pytorch_dispatch",
-    "record_kernels",
     "aiter_rows",
     "metrics",
     "profiling",

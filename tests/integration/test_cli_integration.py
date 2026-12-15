@@ -167,6 +167,38 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
     assert data["run"]["complete"] is False
 
 
+_KERNEL_TRACE_CLI = """
+import json
+import runpy
+import sys
+from collections import Counter
+from pathlib import Path
+
+from dnn_benchmarking.execution import pytorch_dispatch
+
+profile_launch = pytorch_dispatch.profile_launch
+
+def profile_with_diagnostics(launch):
+    events = profile_launch(launch)
+    if not pytorch_dispatch.kernel_names(events):
+        counts = Counter(event.get("cat", "<none>") for event in events)
+        maps = Path("/proc/self/maps")
+        libraries = set()
+        if maps.exists():
+            for line in maps.read_text().splitlines():
+                path = line.split(maxsplit=5)[-1]
+                if any(name in path for name in ("libamdhip64", "librocprofiler", "libhipdnn")):
+                    libraries.add(path)
+        print("Kernel trace diagnostics:", json.dumps({
+            "categories": dict(counts), "libraries": sorted(libraries)
+        }), file=sys.stderr, flush=True)
+    return events
+
+pytorch_dispatch.profile_launch = profile_with_diagnostics
+runpy.run_module("dnn_benchmarking", run_name="__main__", alter_sys=True)
+"""
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "sample",
@@ -178,17 +210,16 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
     ],
 )
 def test_hipdnn_cli_records_gpu_kernels(
-    hipdnn, torch_gpu, plugin_path_cli_args, tmp_path, sample
+    hipdnn, torch_gpu, plugin_path_cli_args, tmp_path, sample, capsys
 ):
     output = tmp_path / "result.json"
     proc = subprocess.run(
         [
             sys.executable,
-            "-m",
-            "dnn_benchmarking",
+            "-c",
+            _KERNEL_TRACE_CLI,
             "--graph",
             str(GRAPHS_DIR / sample),
-            "--record-kernels",
             "--warmup",
             "1",
             "--iters",
@@ -206,7 +237,6 @@ def test_hipdnn_cli_records_gpu_kernels(
     )
     assert proc.returncode == 0, proc.stderr
     data = json.loads(output.read_text())
-    assert data["run"]["config"]["record_kernels"] is True
     (graph,) = data["graphs"]
     rows = [row for row in graph["results"] if row["status"] == "success"]
     if not rows and sample != "sample_conv_fwd.json":
@@ -216,9 +246,11 @@ def test_hipdnn_cli_records_gpu_kernels(
         assert row["ootb"]["timing"]["samples"] == 3
         dispatch = row["ootb"]["dispatch"]
         assert dispatch and dispatch["kernels"], (
-            row["engine"]["id"],
-            row["warnings"],
-            proc.stderr,
+            f"Engine {row['engine']['id']}: dispatch={dispatch!r}, "
+            f"warnings={row['warnings']!r}\n{proc.stderr}"
         )
         assert dispatch["sdpa_backend"] is None and dispatch["fa_library"] is None
         assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))
+    if sample == "sample_conv_fwd.json":
+        with capsys.disabled():
+            print(json.dumps({"ootb": {"dispatch": rows[0]["ootb"]["dispatch"]}}))

@@ -142,7 +142,6 @@ def test_cuda_cli_collects_both_plans_and_validates_outputs(tmp_path, sample):
             "--validate",
             "pytorch",
             "--oracle",
-            "--record-kernels",
             "--warmup",
             "2",
             "--iters",
@@ -165,16 +164,17 @@ def test_cuda_cli_collects_both_plans_and_validates_outputs(tmp_path, sample):
     assert cudnn["verdict"] == "passed"
     assert cudnn["oracle"] is not None, cudnn["oracle_error"]
     assert cudnn["oracle"]["correctness"]["match"] is True, cudnn["oracle"]
-    assert ref["ootb"]["dispatch"] is None
+    assert ref["oracle"] is not None, ref["oracle_error"]
     for key in ("ootb", "oracle"):
         dispatch = cudnn[key]["dispatch"]
         assert dispatch and dispatch["kernels"], (key, cudnn["warnings"])
         assert dispatch["sdpa_backend"] is None and dispatch["fa_library"] is None
         assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))
+        ref_dispatch = ref[key]["dispatch"]
+        assert ref_dispatch and ref_dispatch["kernels"], (key, ref["warnings"])
     assert cudnn["ootb"]["selection"]["source"] == "heuristic"
     assert cudnn["oracle"]["selection"]["source"] == "search"
     assert cudnn["oracle"]["selection"]["candidates_timed"] >= 1
-    assert ref["oracle"] is not None, ref["oracle_error"]
     modes = {
         row[mode]["timing"]["mode"]
         for row in (ref, cudnn)

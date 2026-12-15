@@ -76,9 +76,7 @@ def _run(args):
             raise MixedModeFallbackError(
                 "cuDNN search and tuned measurement used different timing modes"
             )
-        dispatch = warning = None
-        if args.record_kernels:
-            dispatch, warning = try_capture_dispatch(executor.capture_dispatch)
+        dispatch, warning = try_capture_dispatch(executor.capture_dispatch)
         if args.save_outputs:
             dump = find_rng_dump(graph)
             bm.zero_outputs(nan_uids={dump.uid} if dump is not None else ())
@@ -108,7 +106,6 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True, type=Path)
     parser.add_argument("--rotate-count", required=True, type=int)
     parser.add_argument("--save-outputs", action="store_true")
-    parser.add_argument("--record-kernels", action="store_true")
     parser.add_argument("--reference", type=json.loads)
     args = parser.parse_args(argv)
     try:
