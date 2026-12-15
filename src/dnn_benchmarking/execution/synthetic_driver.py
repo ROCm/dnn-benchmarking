@@ -72,7 +72,7 @@ class _HipDevicePropertiesR0600(ct.Structure):
 
 
 def _load(stem, *paths):
-    candidates = (find_library(stem), f"lib{stem}.so", *paths)
+    candidates = (*paths, f"lib{stem}.so", find_library(stem))
     errors = []
     for path in dict.fromkeys(filter(None, candidates)):
         try:
@@ -83,12 +83,15 @@ def _load(stem, *paths):
 
 
 def _rocm_paths(stem):
-    root = Path(os.environ.get("ROCM_PATH", "/opt/rocm"))
-    yield from sorted((root / "lib").glob(f"lib{stem}.so*"))
+    root = os.environ.get("ROCM_PATH")
+    if root:
+        yield from sorted((Path(root) / "lib").glob(f"lib{stem}.so*"))
     sdk = find_spec("_rocm_sdk_core")
     if sdk is not None:
         for path in sdk.submodule_search_locations or ():
             yield from sorted((Path(path) / "lib").glob(f"lib{stem}.so*"))
+    if not root:
+        yield from sorted(Path("/opt/rocm/lib").glob(f"lib{stem}.so*"))
     yield f"lib{stem}.so.7"
     yield f"lib{stem}.so.6"
 
@@ -410,13 +413,15 @@ def open_driver(resources):
         ("hiprtc", "amdhip64", _rocm_paths("amdhip64"), _rocm_paths("hiprtc")),
         ("nvrtc", "cuda", ("libcuda.so.1",), _nvrtc_paths()),
     ):
+        library_name = driver
         with ExitStack() as stack:
             try:
                 lib = _load(driver, *paths)
+                library_name = getattr(lib, "_name", driver)
                 compiler = RtcCompiler(backend, _load(backend, *rtc_paths))
                 session = NativeDriver(lib, compiler, stack)
             except (OSError, AttributeError, ExecutionError) as exc:
-                errors.append(f"{backend}: {exc}")
+                errors.append(f"{backend} ({library_name}): {exc}")
             else:
                 resources.enter_context(stack.pop_all())
                 return session

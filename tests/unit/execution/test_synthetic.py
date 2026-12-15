@@ -9,6 +9,7 @@ import json
 from math import prod
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 from hypothesis import given, settings, strategies as st
 import pytest
@@ -498,3 +499,46 @@ def test_compile_cache_separates_architecture_and_source(tmp_path, monkeypatch):
     rtc.binary = b".version 8.2\n\0"
     assert executor._compiled_image(compiler, "compute_90", tmp_path) == rtc.binary
     assert len(list(tmp_path.rglob("module.bin"))) == 3
+
+
+@pytest.mark.parametrize("use_sdk", [False, True])
+def test_native_rocm_prefers_configured_install_over_system(
+    tmp_path, monkeypatch, use_sdk
+):
+    prefix = tmp_path / "prefix"
+    sdk = tmp_path / "_rocm_sdk_core"
+    lib = (sdk if use_sdk else prefix) / "lib"
+    lib.mkdir(parents=True)
+    hip = FakeDriver(True)
+    rtc = FakeRtc("hiprtc")
+    stale = FakeDriver(True)
+    stale.hipInit = _symbol("hipInit", lambda *_: 100, "Init")
+    libraries = {"libamdhip64.so.7": hip, "libhiprtc.so.7": rtc}
+    for name in libraries:
+        (lib / name).touch()
+    monkeypatch.setenv("ROCM_PATH", str(prefix))
+    monkeypatch.setattr(
+        driver,
+        "find_spec",
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=[str(sdk)])
+            if use_sdk and name == "_rocm_sdk_core"
+            else None
+        ),
+    )
+    monkeypatch.setattr(driver, "find_library", lambda name: f"lib{name}.so.7")
+
+    def cdll(path):
+        if Path(path).parent == lib:
+            return libraries[Path(path).name]
+        if path.startswith("libamdhip64.so"):
+            return stale
+        if path.startswith("libhiprtc.so"):
+            return rtc
+        raise OSError(path)
+
+    monkeypatch.setattr(driver.ct, "CDLL", cdll)
+    rc, doc = _result(tmp_path / "result.json", "--synthetic-size", "small")
+    assert rc == 0
+    assert doc["summary"]["unchecked"] == 5
+    assert doc["environment"]["gpu_arch"] == "gfx950"

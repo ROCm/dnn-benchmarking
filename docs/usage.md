@@ -485,6 +485,8 @@ The runtime compiles one built-in C++ module through HIP Runtime Compilation
 (HIPRTC) on AMD or NVIDIA Runtime Compilation (NVRTC) on NVIDIA.
 It needs the runtime compiler and GPU driver libraries, not PyTorch or hipDNN.
 On a host with both, the runtime tries HIPRTC first.
+For HIPRTC, the runtime checks `ROCM_PATH` and the installed ROCm SDK wheel
+before it uses system library names.
 It launches one fixed kernel per problem, with no library or solver selection.
 The seeded input fill runs on the device before timing. The tool does not read
 or validate the outputs.
