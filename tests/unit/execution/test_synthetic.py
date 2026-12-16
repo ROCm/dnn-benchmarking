@@ -14,7 +14,9 @@ from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 import pytest
 
+from dnn_benchmarking.cli import suite_runner_cli
 from dnn_benchmarking.cli.main import main
+from dnn_benchmarking.execution import pytorch_dispatch
 from dnn_benchmarking.execution import synthetic_driver as driver
 from dnn_benchmarking.execution import synthetic_executor as executor
 from dnn_benchmarking.execution.synthetic_kernels import (
@@ -97,7 +99,6 @@ def test_launch_geometry_covers_output_once(spec):
         ["--synthetic-op", "gemm"],
         ["--synthetic-size", "small,"],
         ["--trace"],
-        ["--pytorch-dispatch"],
         ["--fresh-state"],
         ["--input-recipe", "zeros"],
     ],
@@ -325,6 +326,11 @@ def test_native_cli_catalog_and_compile_cache(
             raise AssertionError(f"unexpected framework import: {name}")
         return real_import(name, *args, **kwargs)
 
+    def reject_kernel_capture(*args, **kwargs):
+        pytest.fail("synthetic runtime must not start Torch or Kineto")
+
+    monkeypatch.setattr(suite_runner_cli, "preload_torch", reject_kernel_capture)
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", reject_kernel_capture)
     monkeypatch.setattr(builtins, "__import__", import_without_frameworks)
     rtc, native = _install(monkeypatch, backend)
     path = tmp_path / "results.json"
@@ -366,10 +372,16 @@ def test_native_cli_catalog_and_compile_cache(
     assert rtc.compiles == [(b"--std=c++14", f"--gpu-architecture={target}".encode())]
     (compiled,) = (tmp_path / "work" / "cache" / "synthetic").glob("*/module.bin")
     assert compiled.read_bytes() == rtc.binary
-    assert (
-        _result(path, *flags, "--synthetic-op", "conv", "--synthetic-size", "small")[0]
-        == 0
+    rc, _ = _result(
+        path,
+        *flags,
+        "--synthetic-op",
+        "conv",
+        "--synthetic-size",
+        "small",
+        "--pytorch-dispatch",
     )
+    assert rc == 0
     assert len(rtc.compiles) == 1
     assert not any(
         (native.allocations, native.events, native.modules, native.mapped, rtc.programs)
@@ -395,11 +407,13 @@ def test_filtered_schema_round_trip(ops, size):
         assert doc["run"]["config"]["synthetic_size"] == [size]
 
 
-def test_config_filters_replace_with_cli(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sizes", [[], ["small"]])
+def test_config_filters_replace_with_cli(tmp_path, monkeypatch, sizes):
     _install(monkeypatch, "hiprtc")
     config = tmp_path / "synthetic.toml"
     config.write_text(
-        'runtime = "synthetic"\nsynthetic_op = ["norm,sdpa", "matmul"]\nsynthetic_size = ["small"]\n'
+        'runtime = "synthetic"\nsynthetic_op = ["norm,sdpa", "matmul"]\n'
+        f"synthetic_size = {json.dumps(sizes)}\n"
     )
     rc, doc = _result(
         tmp_path / "report.json",
@@ -412,8 +426,9 @@ def test_config_filters_replace_with_cli(tmp_path, monkeypatch):
     )
     assert rc == 0
     assert [g["graph_id"] for g in doc["graphs"]] == [
-        "synthetic:conv:small",
-        "synthetic:batchnorm:small",
+        f"synthetic:{op}:{size}"
+        for op in ("conv", "batchnorm")
+        for size in (sizes or SIZES)
     ]
 
 

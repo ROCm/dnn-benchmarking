@@ -266,7 +266,7 @@ plan compare key by key. `oracle` adds the keys in [oracle](#oracle).
 | `tflops` | float or null | Graph-normalized rate `metrics.flops / (kernel.median_ms * 1e9)`, in decimal 10^12 FLOP/s. `null` when `metrics.flops` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.flops == 0`. |
 | `gbps` | float or null | Graph-footprint rate `metrics.io_bytes / (kernel.median_ms * 1e6)`, in decimal 10^9 bytes/s. `null` when `metrics.io_bytes` is `null` or `kernel.median_ms` is missing, non-finite, or `<= 0`; `0.0` when `metrics.io_bytes == 0`. |
 | `correctness` | object or null | See [correctness](#correctness). `null` when validation did not run. |
-| `dispatch` | object or null | See [dispatch](#dispatch) and [synthetic results](#synthetic-results). `null` when capture does not apply, `--fast` is set, or the profiler fails. |
+| `dispatch` | object or null | See [dispatch](#dispatch) for profiled plans and [synthetic results](#synthetic-results) for the static kernel name. `null` when capture does not apply, `--fast` is set, or the profiler fails. |
 | `selection` | object or null | cuDNN plan provenance. `null` on other runtimes. |
 
 For cuDNN, `selection` contains the source (`heuristic` or `search`),

@@ -488,10 +488,13 @@ On a host with both, the runtime tries HIPRTC first.
 For HIPRTC, the runtime checks `ROCM_PATH` and the installed ROCm SDK wheel
 before it uses system library names.
 It launches one fixed kernel per problem, with no library or solver selection.
+The runtime reports the fixed kernel name without starting PyTorch or Kineto.
 The seeded input fill runs on the device before timing. The tool does not read
 or validate the outputs.
 
 Each operation runs `small` first, then `large`. Filters keep this order.
+In a TOML recipe, an empty list for `synthetic_op` or `synthetic_size`
+selects all values for that filter.
 
 | Operation | Kernel and shape axes | Small | Large |
 |---|---|---|---|

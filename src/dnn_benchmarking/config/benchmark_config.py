@@ -632,7 +632,6 @@ class SuiteConfig:
                 )
             unsupported = [
                 ("--fresh-state", self.fresh_state),
-                ("--pytorch-dispatch", self.pytorch_dispatch),
                 (
                     "--pytorch-sdpa-backend",
                     self.pytorch_sdpa_backend != PyTorchSdpaBackendName.DEFAULT,
