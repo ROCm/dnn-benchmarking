@@ -149,8 +149,10 @@ def _normalize_pytorch_sdpa_settings(
             _one_of("--pytorch-sdpa-backend", PyTorchSdpaBackendName)
         ) from e
 
-    if rocm_fa_library is not None and not isinstance(rocm_fa_library, str):
-        raise ValueError("--pytorch-rocm-fa-library must be a string when set")
+    if rocm_fa_library is not None and (
+        not isinstance(rocm_fa_library, str) or not rocm_fa_library.strip()
+    ):
+        raise ValueError("--pytorch-rocm-fa-library must be a nonblank string when set")
     if rocm_fa_library is not None and selection not in (
         PyTorchSdpaBackendName.DEFAULT,
         PyTorchSdpaBackendName.FLASH,

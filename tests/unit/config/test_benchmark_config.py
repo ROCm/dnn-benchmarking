@@ -217,6 +217,22 @@ class TestSuiteConfigValidation:
         assert config.pytorch_sdpa_backend.value == backend
         assert config.pytorch_rocm_fa_library == "ck"
 
+    @pytest.mark.parametrize("library", ["", " \t"])
+    def test_rocm_fa_library_rejects_blank_values(self, library: str) -> None:
+        with pytest.raises(ValueError, match="--pytorch-rocm-fa-library"):
+            SuiteConfig.from_namespace(
+                _namespace(["-r", "pytorch", "--pytorch-rocm-fa-library", library])
+            )
+
+    @pytest.mark.parametrize("backend", ["cudnn", "overrideable"])
+    def test_rocm_fa_library_rejects_other_fused_backends(self, backend: str) -> None:
+        with pytest.raises(ValueError, match="--pytorch-rocm-fa-library"):
+            SuiteConfig(
+                runtime="pytorch",
+                pytorch_sdpa_backend=backend,
+                pytorch_rocm_fa_library="ck",
+            )
+
     def test_runtime_string_is_normalised(self) -> None:
         assert SuiteConfig(runtime="pytorch").runtime is RuntimeName.PYTORCH
 

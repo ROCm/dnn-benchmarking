@@ -523,6 +523,8 @@ PyTorch can use a different library if the preferred library does not
 support an input. With `default`, PyTorch can also fall back to `math`.
 Use `--pytorch-dispatch` to record the backend and kernel names. Select
 strict `flash` or `efficient` to prevent a fallback to `math`.
+If a timed forward falls back to `math`, the row warns even without
+`--pytorch-dispatch` or a library preference.
 
 ### PyTorch dispatch record
 
@@ -1259,12 +1261,16 @@ pairs each hipDNN engine with the same baseline, regardless of engine name.
 In that mode, the summary counts each engine pair separately.
 
 A speedup above 1 means hipDNN is faster. `REGRESSION` means hipDNN is
-slower than the baseline beyond the noise band. The timing and validation
-compatibility checks still apply. Do not use `--by ref` with this flag.
+slower than the baseline beyond the noise band. The timing compatibility
+checks still apply. An unchecked PyTorch baseline can pair with a validated
+hipDNN row that passed. Failed validation still excludes the pair.
+For matching graphs, reversed files give exit code 2. Do not use `--by ref`
+with this flag.
 
 If A records a backend, the baseline label shows it, for example
-`pytorch[flash/ck]`. A known non-fused baseline shows `A not fused` and
-does not enter the geometric mean or regression count. With
+`pytorch[flash/ck]`. A baseline that runs math or a manual attention formula
+shows `A not fused`, even if another call in the graph uses fused attention.
+It does not enter the geometric mean or regression count. With
 `--strict-coverage`, this exclusion counts as lost coverage. The JSON
 report always includes the boolean `hipdnn_vs_pytorch`.
 

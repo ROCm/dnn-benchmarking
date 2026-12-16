@@ -262,16 +262,6 @@ def strict_sdpa_selection() -> Optional[PyTorchSdpaBackendName]:
     return state.selection
 
 
-def has_default_rocm_fa_preference() -> bool:
-    state = _ACTIVE_SDPA_BACKEND.get()
-    return (
-        state is not None
-        and state.selection is PyTorchSdpaBackendName.DEFAULT
-        and state.rocm_fa_library is not None
-        and not _REFERENCE_PASS.get()
-    )
-
-
 @contextmanager
 def native_sdpa_call() -> Iterator[None]:
     """Apply the ROCm Flash preference to a default forward or fused backward.
@@ -314,33 +304,24 @@ def default_sdpa_avoids_math(
     scale: Optional[float],
     enable_gqa: bool,
 ) -> bool:
-    """Whether default dispatch picks a fused (Flash/Efficient) kernel.
-
-    Default dispatch falls back to the math backend only when no fused kernel
-    accepts the call, so this runs the call once restricted to the fused
-    kernels. cuDNN is left out: its default priority relative to math varies
-    across torch releases, so its acceptance proves nothing about the default.
-    """
-    from torch.nn.attention import SDPBackend, sdpa_kernel
+    """Whether PyTorch selects a backend other than math for these inputs."""
+    from torch.nn.attention import SDPBackend
 
     state = _ACTIVE_SDPA_BACKEND.get()
     library = state.rocm_fa_library if state is not None else None
     with _SDPA_SELECTION_LOCK, _prefer_rocm_fa_library(library):
         try:
-            with sdpa_kernel(
-                [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
-            ):
-                torch.nn.functional.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    **_sdpa_kwargs(attn_mask, dropout_p, is_causal, scale, enable_gqa),
-                )
+            backend = torch._fused_sdp_choice(
+                query,
+                key,
+                value,
+                **_sdpa_kwargs(attn_mask, dropout_p, is_causal, scale, enable_gqa),
+            )
         except RuntimeError as error:
             if _is_backend_unavailable_error(error):
                 return False
             raise
-    return True
+    return backend != SDPBackend.MATH.value
 
 
 # Where each fused forward saves its log-sum-exp for backward: Flash (GPU and

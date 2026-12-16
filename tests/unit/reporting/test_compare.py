@@ -8,11 +8,12 @@ import io
 import json
 
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import assume, given, strategies as st
 
 from dnn_benchmarking.execution.pytorch_dispatch import (
     MATH_BACKWARD_NOTE,
     MATH_FORWARD_NOTE,
+    MANUAL_FORWARD_NOTE,
 )
 from dnn_benchmarking.reporting.compare import compare, main
 from dnn_benchmarking.reporting.statistics import BenchmarkStats
@@ -667,7 +668,9 @@ def test_cross_file_polarity(
     tmp_path, capsys, by, candidate_ms, speedup, label, exit_code
 ):
     a = _write(
-        tmp_path, "pytorch.json", [("g", "id", [_row("pytorch", 2, runtime="pytorch")])]
+        tmp_path,
+        "pytorch.json",
+        [("g", "id", [_row("pytorch", 2, runtime="pytorch", validated=False)])],
     )
     b = _write(tmp_path, "hipdnn.json", [("g", "id", [_row("hipdnn", candidate_ms)])])
     argv = [a, b, "--hipdnn-vs-pytorch", "--by", by]
@@ -675,8 +678,20 @@ def test_cross_file_polarity(
     (pair,) = report["pairs"]
     assert (code, pair["speedup"], pair["label"]) == (exit_code, speedup, label)
     assert report["regressions"] == exit_code
+    assert pair["in_geomean"]
+    assert report["mixed_validation"] == 0
     assert main(argv) == exit_code
     assert f"{speedup:.2f}x  {label}" in capsys.readouterr().out
+
+
+def test_cross_file_comparison_rejects_reversed_inputs(tmp_path, capsys):
+    a = _write(tmp_path, "hipdnn.json", [("g", "id", [_row("hipdnn", 4)])])
+    b = _write(
+        tmp_path, "pytorch.json", [("g", "id", [_row("pytorch", 2, runtime="pytorch")])]
+    )
+
+    assert main([a, b, "--hipdnn-vs-pytorch"]) == 2
+    assert "compare pytorch.json hipdnn.json" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -684,9 +699,20 @@ def test_cross_file_polarity(
     [
         ("flash", "ck", None, "pytorch[flash/ck]", True),
         ("efficient", "ck", None, "pytorch[efficient/ck]", True),
-        ("math,efficient", "ck", MATH_FORWARD_NOTE, "pytorch[math,efficient/ck]", True),
+        ("math,efficient", "ck", None, "pytorch[math,efficient/ck]", False),
+        ("efficient", "ck", MATH_FORWARD_NOTE, "pytorch[efficient/ck]", False),
+        (
+            None,
+            None,
+            f"{MATH_FORWARD_NOTE} with a ROCm Flash Attention library preference",
+            "pytorch",
+            False,
+        ),
         ("math", None, None, "pytorch[math]", False),
-        ("cudnn", None, None, "pytorch[cudnn]", False),
+        ("cudnn", None, None, "pytorch[cudnn]", True),
+        ("overrideable", None, None, "pytorch[overrideable]", True),
+        ("flash", "ck", MANUAL_FORWARD_NOTE, "pytorch[flash/ck]", False),
+        (None, None, MANUAL_FORWARD_NOTE, "pytorch", False),
         (None, None, MATH_BACKWARD_NOTE, "pytorch", False),
         (None, None, MATH_FORWARD_NOTE, "pytorch", False),
     ],
@@ -726,6 +752,7 @@ def test_cross_file_baseline_dispatch(
     )
 )
 def test_cross_file_tuned_pairing_properties(by, cases):
+    assume(any(tuned_times for _, _, tuned_times in cases))
     a, b = (
         {"schema_version": 3, "run": {"config": {}}, "graphs": []} for _ in range(2)
     )

@@ -190,7 +190,7 @@ class PyTorchCudaExecutor:
             torch.cuda.synchronize()
             events = pytorch_dispatch.profile_launch(launch)
         backend = pytorch_dispatch.sdpa_backend(events)
-        rocm_fused = pytorch_dispatch.has_fused_sdpa(backend)
+        rocm_fused = pytorch_dispatch.uses_rocm_fa_library(backend)
         return {
             "sdpa_backend": backend,
             "fa_library": (

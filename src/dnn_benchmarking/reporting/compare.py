@@ -29,7 +29,8 @@ from ..cli.parser import _at_least
 from ..execution.pytorch_dispatch import (
     MATH_BACKWARD_NOTE,
     MATH_FORWARD_NOTE,
-    has_fused_sdpa,
+    MANUAL_FORWARD_NOTE,
+    is_fused_sdpa,
 )
 from .reporter import _clip, _fmt_time, _render_table, _width
 from .suite_results import SuiteResult
@@ -124,8 +125,11 @@ def _pytorch_baseline(row: Dict[str, Any]) -> Tuple[str, bool]:
     if backend:
         label += f"[{backend}{f'/{library}' if library else ''}]"
     warnings = row.get("warnings") or ()
-    not_fused = MATH_BACKWARD_NOTE in warnings or (
-        not has_fused_sdpa(backend) if backend else MATH_FORWARD_NOTE in warnings
+    not_fused = (
+        (bool(backend) and not is_fused_sdpa(backend))
+        or MATH_BACKWARD_NOTE in warnings
+        or MANUAL_FORWARD_NOTE in warnings
+        or any(warning.startswith(MATH_FORWARD_NOTE) for warning in warnings)
     )
     return label, not_fused
 
@@ -336,7 +340,12 @@ def _pair(
         if launch_a is not None and launch_b is not None and launch_a != launch_b:
             pair.label = f"mixed launch ({launch_a} vs {launch_b})"
             return pair
-    if not allow_mismatch and {ra["verdict"], rb["verdict"]} == {"passed", "unchecked"}:
+    verdicts = (ra["verdict"], rb["verdict"])
+    expected_baseline = hipdnn_vs_pytorch and verdicts == ("unchecked", "passed")
+    if not (allow_mismatch or expected_baseline) and set(verdicts) == {
+        "passed",
+        "unchecked",
+    }:
         pair.speedup = a_ms / b_ms
         pair.label = f"mixed validation (A {ra['verdict']}, B {rb['verdict']})"
         return pair
@@ -428,6 +437,22 @@ def compare(
     if hipdnn_vs_pytorch and by == "ref":
         raise ValueError("--hipdnn-vs-pytorch cannot be used with --by ref")
     matched, only_a, only_b, ambiguous = _match_graphs(a, b, _join_key(a, b))
+    if hipdnn_vs_pytorch:
+        for side, runtime, other in (
+            (0, "pytorch", "hipdnn"),
+            (1, "hipdnn", "pytorch"),
+        ):
+            runtimes = {
+                row["runtime"]
+                for graphs in matched
+                for row in graphs[side]["results"]
+                if row["role"] == "engine"
+            }
+            if runtime not in runtimes and other in runtimes:
+                raise ValueError(
+                    "--hipdnn-vs-pytorch expects a PyTorch baseline in A and "
+                    "a hipDNN candidate in B: compare pytorch.json hipdnn.json"
+                )
     pairs: List[Pair] = []
     timer_mismatches = 0
     for ga, gb in matched:

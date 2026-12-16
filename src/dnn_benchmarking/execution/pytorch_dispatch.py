@@ -63,10 +63,8 @@ SDPA_BACKEND_OPS: Dict[str, str] = {
 #: kernel list. The oracle pass copies such warnings from the tuned child.
 DISPATCH_NOT_RECORDED = "dispatch not recorded"
 
-MATH_FORWARD_NOTE = (
-    "PyTorch SDPA: default dispatch fell back to math with a ROCm Flash "
-    "Attention library preference"
-)
+MATH_FORWARD_NOTE = "PyTorch SDPA: default dispatch fell back to math"
+MANUAL_FORWARD_NOTE = "PyTorch SDPA: the forward runs as a manual fp32 formula"
 MATH_BACKWARD_NOTE = (
     "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
     "neither the Flash nor the memory-efficient kernel, or the graph uses "
@@ -107,9 +105,16 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
     return ",".join(dict.fromkeys(b for b in backends if b is not None)) or None
 
 
-def has_fused_sdpa(backend: Optional[str]) -> bool:
+def uses_rocm_fa_library(backend: Optional[str]) -> bool:
     return bool(backend) and any(
         name in ("flash", "efficient") for name in backend.split(",")
+    )
+
+
+def is_fused_sdpa(backend: str) -> bool:
+    return all(
+        name in ("flash", "efficient", "cudnn", "overrideable")
+        for name in backend.split(",")
     )
 
 
