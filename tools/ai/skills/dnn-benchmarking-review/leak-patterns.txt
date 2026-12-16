@@ -1,0 +1,31 @@
+# Python regexes, one per line; each matches a whole token. Adapted from the baseline list in
+# hipdnn-deep-review lanes/leaks.md (POSIX classes rewritten for Python `re`).
+# Patterns above the `#@credentials-end` line are credential patterns: leak_sweep.py prints a hit
+# as its first 4 characters, `...` and the pattern's line number here, never the full match.
+-----BEGIN [A-Z ]*PRIVATE KEY
+(ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{20,}
+AKIA[0-9A-Z]{16}
+xox[abprs]-[A-Za-z0-9-]+
+(?i:api[_-]?key|secret|token|passw(or)?d)["']?\s*[:=]\s*["']?[^\s"',;]+
+(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@
+(?i)(?<![A-Za-z0-9])authorization["']?\s*[:=]\s*["']?bearer\s+[A-Za-z0-9._~+/=-]{8,}
+(?i)(?<![A-Za-z0-9])(ocp-apim-)?subscription-key["']?\s*[:=]\s*["']?[^\s"',;&]+
+(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}
+(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}
+(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}
+(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*
+#@credentials-end
+(?<![0-9.])(10\.[0-9]+|192\.168|172\.(1[6-9]|2[0-9]|3[01]))\.[0-9]+\.[0-9]+
+(?i)(?<![A-Za-z0-9.-])([a-z0-9-]+\.)+amd\.com(?![A-Za-z0-9-])
+(?<![a-z0-9.-])([a-z0-9-]+\.)+(local|lan|corp|internal|intranet|intra)\b
+(?<![^\s"'`()<>])[^\s"'`()<>]*(sbatch|srun|salloc|squeue|#SBATCH|--partition|qsub|bsub|enroot|pyxis|apptainer|singularity)[^\s"'`()<>]*
+(?<![\w/.])(/home|/Users|/var/tmp|/scratch|/nfs|/mnt|/tmp|/cluster|/lustre|/data|/opt|/proj|/work|/shared|/dockerx)/[^\s"'`)>]+
+(?<![\w/.])~/[^\s"'`)>]+
+\$HOME/[^\s"'`)>]+
+(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'`)>]+
+(?<![\w/.])/[a-z]/[^\s"'`)>]+
+(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}
+https?://[^\s)>"'`]+
+(?<![^\s"'`()<>])[^\s"'`()<>]*([Cc]onfluence|[Ss]harepoint|[Aa]tlassian|[Jj]ira|teams\.microsoft|slack\.com|wiki\.)[^\s"'`()<>]*
+(?<![A-Za-z0-9])[A-Z][A-Z0-9]+-[0-9]{2,}
+(?<![^\s"'`()<>])[^\s"'`()<>]*(TODO|FIXME|XXX|[Hh]andoff|[Kk]ickoff|[Ww]orktree|CLAUDE\.md|AGENTS\.md|\.cursor)[^\s"'`()<>]*
