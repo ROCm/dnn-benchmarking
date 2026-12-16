@@ -397,11 +397,18 @@ def test_pytorch_flash_ck_backward_matches_reference_with_unaligned_heads(
         assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == ("flash", "ck")
         assert dispatch["kernels"]
         assert "head_padding" in measurement.timed_work_notes
+        executor.execute_once(buffers.get_tensors())
         for uid in graph["nodes"][0]["outputs"].values():
             if uid is not None:
                 actual = buffers.get_output_tensor(uid).float().cpu()
                 expected = rocm_ck.from_numpy(reference[uid].host_data()).float()
-                rocm_ck.testing.assert_close(actual, expected, rtol=3e-2, atol=3e-3)
+                rocm_ck.testing.assert_close(
+                    actual,
+                    expected,
+                    rtol=3e-2,
+                    atol=3e-3,
+                    msg=lambda detail: f"Gradient tensor {uid}: {detail}",
+                )
 
 
 def test_nondefault_sdpa_backend_errors_without_native_sdpa(torch_gpu) -> None:
