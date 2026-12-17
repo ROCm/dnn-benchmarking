@@ -1,21 +1,21 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Which SDPA backend and GPU kernels one PyTorch launch ran.
+"""Dispatch data from one untimed launch of a prepared plan.
 
-Under default dispatch, PyTorch picks the SDPA backend for each call, and
-tuning (MIOpen find, TunableOp) can pick other kernels. A PyTorch row records
-what one untimed launch of its timed path ran, as the plan's ``dispatch``
-object (docs/results-schema.md).
+PyTorch records the SDPA backend and GPU kernels. hipDNN and cuDNN record
+only GPU kernels. See docs/results-schema.md.
 
-This module imports torch only inside :func:`profile_launch`.
+This module imports torch only when kernel capture needs it.
 """
 
 import json
 import os
 import tempfile
 import warnings
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
+from functools import cache
+from importlib import import_module
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 #: The ATen ops that name the SDPA backend of a call, forward and backward.
 #: The outer ``scaled_dot_product_attention`` op calls one of them.
@@ -62,6 +62,7 @@ SDPA_BACKEND_OPS: Dict[str, str] = {
 #: Start of the row warning when a launch gives no dispatch record or no
 #: kernel list. The oracle pass copies such warnings from the tuned child.
 DISPATCH_NOT_RECORDED = "dispatch not recorded"
+DISPATCH_NOTICE = f"{DISPATCH_NOT_RECORDED}; see row warnings for details"
 
 MATH_FORWARD_NOTE = "PyTorch SDPA: default dispatch fell back to math"
 MANUAL_FORWARD_NOTE = "PyTorch SDPA: the forward runs as a manual fp32 formula"
@@ -118,17 +119,93 @@ def is_fused_sdpa(backend: str) -> bool:
     )
 
 
+def _require_inactive_profiler(torch: Any) -> None:
+    if torch._C._autograd._profiler_enabled() or getattr(
+        torch.autograd.profiler, "_is_profiler_enabled", False
+    ):
+        raise RuntimeError("a torch.profiler session is already active")
+
+
+def _prime_rocm_profiler(torch: Any) -> None:
+    _require_inactive_profiler(torch)
+    os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
+            pass
+
+
+@cache
+def _preload_torch() -> Optional[str]:
+    try:
+        torch = import_module("torch")
+    except (ImportError, OSError) as e:
+        return f"{type(e).__name__}: {e}"
+    if not torch.cuda.is_available():
+        return "PyTorch sees no GPU"
+    if torch.version.hip:
+        _prime_rocm_profiler(torch)
+    torch.cuda.init()
+    return None
+
+
+def preload_torch() -> Optional[str]:
+    try:
+        return _preload_torch()
+    except (OSError, RuntimeError) as e:
+        return f"{type(e).__name__}: {e}"
+
+
+def capture_plan_kernels(
+    enqueue: Callable[[], None], synchronize: Callable[[], None]
+) -> Dict[str, Any]:
+    error = preload_torch()
+    if error is not None:
+        raise RuntimeError(f"cannot initialize torch ({error})")
+    synchronize()
+
+    def launch() -> None:
+        try:
+            enqueue()
+        finally:
+            synchronize()
+
+    events = profile_launch(launch)
+    if events and all(event.get("cat") in (None, "Trace") for event in events):
+        raise RuntimeError(
+            "Kineto recorded no activity; the profiler context may be inactive"
+        )
+    return {
+        "sdpa_backend": None,
+        "fa_library": None,
+        "kernels": kernel_names(events),
+    }
+
+
+def try_capture_dispatch(
+    capture: Callable[[], Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    try:
+        dispatch = capture()
+    except Exception as e:
+        return None, f"{DISPATCH_NOT_RECORDED}: {type(e).__name__}: {e}"
+    if dispatch["kernels"]:
+        return dispatch, None
+    dispatch["kernels"] = None
+    return dispatch, f"{DISPATCH_NOT_RECORDED}: the profiler saw no GPU kernel"
+
+
 def profile_launch(launch: Callable[[], None]) -> List[Dict[str, Any]]:
     """Chrome trace events of one ``launch()``: CPU ops and GPU kernels.
 
-    ``launch`` must synchronize its stream, so every kernel it starts ends
-    inside the profiled span.
+    ``launch`` must synchronize the GPU work it submits, so every kernel it
+    starts ends inside the profiled span.
 
     Kineto runs one session per process, and a second one cancels the first.
     The check below sees a session of this thread, and a Python
     ``torch.profiler`` session of any thread on the PyTorch versions that keep
     the private ``torch.autograd.profiler._is_profiler_enabled`` flag. PyTorch
-    has no public process-wide check, so ``--pytorch-dispatch`` is opt-in.
+    has no public process-wide check.
 
     Raises:
         RuntimeError: A profiler session is already active in this process.
@@ -136,13 +213,9 @@ def profile_launch(launch: Callable[[], None]) -> List[Dict[str, Any]]:
             caller's session.
     """
     import torch
-    from torch.autograd import profiler as autograd_profiler
     from torch.profiler import ProfilerActivity, profile
 
-    if torch._C._autograd._profiler_enabled() or getattr(
-        autograd_profiler, "_is_profiler_enabled", False
-    ):
-        raise RuntimeError("a torch.profiler session is already active")
+    _require_inactive_profiler(torch)
 
     os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
     with warnings.catch_warnings():

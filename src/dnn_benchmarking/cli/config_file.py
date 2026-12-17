@@ -136,7 +136,7 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                 )
             return [_path_from_config(base_dir, item) for item in value]
         case ConfigKind.STRING_LIST:
-            if key == "exclude_engine":
+            if key in {"exclude_engine", "synthetic_op", "synthetic_size"}:
                 if not isinstance(value, list) or not all(
                     isinstance(item, str) and item for item in value
                 ):

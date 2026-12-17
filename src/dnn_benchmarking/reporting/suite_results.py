@@ -65,11 +65,12 @@ RUN_CONFIG_KEYS = (
     "pytorch_rocm_fa_library",
     "pytorch_dispatch",
     "aiter_rows",
+    "synthetic_op",
+    "synthetic_size",
     "metrics",
     "profiling",
 )
 PROFILING_KEYS = ("pmc", "trace", "perf", "roofline")
-# Keys of a plan's ``dispatch`` object (PyTorch rows only).
 DISPATCH_KEYS = ("sdpa_backend", "fa_library", "kernels")
 ENVIRONMENT_KEYS = (
     "hostname",
@@ -273,9 +274,8 @@ class PlanResult:
         derived_tflops_per_s: Graph FLOPs over the kernel median.
         derived_gbytes_per_s: Graph I/O bytes over the kernel median.
         correctness: Comparison of this plan's outputs with the reference.
-        dispatch: PyTorch rows: what one untimed launch of the timed path
-            ran (keys per :data:`DISPATCH_KEYS`). None on other rows, or
-            when the capture failed.
+        dispatch: What one untimed launch of a PyTorch, hipDNN or cuDNN plan
+            ran (keys per :data:`DISPATCH_KEYS`). None when not recorded.
         selection: cuDNN rows: provenance of the selected execution plan.
     """
 
@@ -575,13 +575,14 @@ class GraphResult:
     """
 
     graph_name: str
-    graph_path: str
+    graph_path: Optional[str]
     results: List[ProviderEngineResult]
-    engine_ids: List[int] = field(default_factory=list)
+    engine_ids: List[Union[int, str]] = field(default_factory=list)
     graph_id: Optional[str] = None
     error: Optional[str] = None
     message: Optional[str] = None
     input_fingerprint: Optional[str] = None
+    operation: Optional[str] = None
 
     @property
     def status(self) -> Literal["ok", "no_engines", "error"]:
@@ -598,6 +599,7 @@ class GraphResult:
             "graph_id": self.graph_id,
             "graph_name": self.graph_name,
             "graph_path": self.graph_path,
+            "operation": self.operation,
             "status": self.status,
             "error": self.error,
             "message": self.message,

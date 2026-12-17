@@ -10,6 +10,7 @@ from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from ..config.benchmark_config import TimingPolicy
 from ..reporting.suite_results import engine_id_hex
 from .knob_sweep import validate_knobs_strict
+from .pytorch_dispatch import capture_plan_kernels
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
 
 
@@ -324,6 +325,14 @@ class Executor:
             device_sync("hip")
         except RuntimeError as e:
             raise ExecutionError(str(e)) from e
+
+    def capture_dispatch(
+        self, handle: Any, variant_pack: Dict[int, int]
+    ) -> Dict[str, Any]:
+        self._get_execution_stream(handle)
+        return capture_plan_kernels(
+            lambda: self.enqueue(handle, variant_pack), lambda: device_sync("hip")
+        )
 
     def enqueue(self, handle: Any, variant_pack: Dict[int, int]) -> None:
         """Submit one graph execution: no workspace reset, no device sync."""

@@ -140,3 +140,11 @@ def initialize_pip_rocm_runtime() -> bool:
 
     _INITIALIZED_PIP_ROCM = True
     return True
+
+
+def profiler_child_env() -> dict[str, str]:
+    """Give the child its own ROCm profiler registration state."""
+    env = dict(os.environ)
+    env.pop("ROCPROFILER_REGISTER_FORCE_LOAD", None)
+    env.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+    return env

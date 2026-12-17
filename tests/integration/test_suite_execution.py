@@ -156,6 +156,10 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
     assert ootb["build_ms"] > 0 and oracle["build_ms"] > 0
     assert oracle["kernel"]["median_ms"] > 0
     assert oracle["tuning_available"] is True
+    for plan in (ootb, oracle):
+        dispatch = plan["dispatch"]
+        assert dispatch and dispatch["kernels"], (row["warnings"], proc.stderr)
+        assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
     # The provider logs no tuning line for plain convolution plans, so the
     # knob is pinned by the unit test
     # test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy.
@@ -259,7 +263,6 @@ def test_pytorch_sdpa_row_records_its_backend_and_kernels(
         benchmark_iters=2,
         runtime=RuntimeName.PYTORCH,
         pytorch_sdpa_backend=selection,
-        pytorch_dispatch=True,
     )
     result = run_graph(
         path,
@@ -277,6 +280,7 @@ def test_pytorch_sdpa_row_records_its_backend_and_kernels(
     dispatch = json.loads(json.dumps(row.to_dict()))["ootb"]["dispatch"]
     kernels = dispatch["kernels"]
     assert kernels and len(set(kernels)) == len(kernels), (dispatch, row.warnings)
+    assert all("<unknown kernel>" not in name for name in kernels)
     if selection is not PyTorchSdpaBackendName.DEFAULT:
         assert dispatch["sdpa_backend"] == selection.value, dispatch
     backends = (dispatch["sdpa_backend"] or "").split(",")

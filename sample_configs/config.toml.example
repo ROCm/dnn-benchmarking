@@ -29,9 +29,12 @@ timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (wa
 seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
-runtime = "hipdnn"   # "hipdnn" or "pytorch"
+runtime = "hipdnn"
 exclude_engine = []
 # Case-sensitive glob example: exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
+
+synthetic_op = []
+synthetic_size = []
 
 # Plugin directory, or a list matching the [[engines]] order. setup_env.py
 # prints the selected prefix; defaults to $ROCM_PATH/lib/hipdnn_plugins/engines
@@ -55,11 +58,8 @@ fresh_state = false
 fast = false
 
 pytorch_sdpa_backend = "default"  # default, flash, math, efficient, cudnn, overrideable
-# pytorch_rocm_fa_library = "aotriton"  # requires default, flash, or efficient
-# Record the SDPA backend and GPU kernels of each PyTorch row (one untimed
-# torch.profiler launch). Off: it would cancel a torch.profiler session that
-# another thread of the process runs.
-pytorch_dispatch = false
+# pytorch_rocm_fa_library = "ck"  # requires default, flash, or efficient
+pytorch_dispatch = true
 
 # --- Validation --------------------------------------------------------------
 validate = "none"    # "none" or "pytorch"

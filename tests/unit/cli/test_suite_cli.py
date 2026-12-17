@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, List
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.cli import internal_profiling, runtimes, suite_runner_cli
 from dnn_benchmarking.cli.config_file import apply_config_file
@@ -26,6 +27,7 @@ from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
 from dnn_benchmarking.common.engine_ids import engine_name_id
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
+from dnn_benchmarking.config import SuiteConfig
 from dnn_benchmarking.execution import suite_runner
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
@@ -34,6 +36,7 @@ from dnn_benchmarking.reporting.suite_results import (
     GraphResult,
     PlanResult,
     ProviderEngineResult,
+    RunInfo,
     SuiteResult,
 )
 from tests.unit.execution.test_suite_runner import fake as fake
@@ -551,6 +554,8 @@ def test_run_config_records_effective_values_that_compare_checks(
         "pytorch_rocm_fa_library": "aotriton",
         "pytorch_dispatch": True,
         "aiter_rows": None,  # AITER not selected
+        "synthetic_op": None,
+        "synthetic_size": None,
         "metrics": True,
         "profiling": {
             "pmc": None,
@@ -562,6 +567,26 @@ def test_run_config_records_effective_values_that_compare_checks(
     capsys.readouterr()
     assert compare.main([str(warm), str(cold)]) == 2
     assert "cache_mode differs" in capsys.readouterr().err
+
+
+@given(
+    recipe=st.none() | st.booleans(),
+    flag=st.sampled_from([None, "--pytorch-dispatch", "--no-pytorch-dispatch"]),
+    use=st.sampled_from([(), ("--runtime", "pytorch"), ("--validate", "pytorch")]),
+)
+def test_legacy_pytorch_dispatch_settings_do_not_change_run_config(recipe, flag, use):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "recipe.toml"
+        path.write_text(
+            "" if recipe is None else f"pytorch_dispatch = {str(recipe).lower()}\n"
+        )
+        argv = ["--config", str(path), *use, *([flag] if flag else [])]
+        config = SuiteConfig.from_namespace(_args(*argv))
+        run = RunInfo("", argv, suite_runner_cli._run_config(config))
+
+    assert json.loads(json.dumps(run.to_dict()))["config"]["pytorch_dispatch"] is (
+        True if use else None
+    )
 
 
 def test_run_config_records_non_default_selection_and_validation(

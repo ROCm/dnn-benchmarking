@@ -105,6 +105,20 @@ class TestRunCapped:
             libc.unsetenv(b"DNN_BENCH_NATIVE_ONLY")
         assert proc.stdout.split() == ["None", "1"]
 
+    def test_child_does_not_inherit_profiler_registration(self, monkeypatch):
+        monkeypatch.setenv("ROCPROFILER_REGISTER_FORCE_LOAD", "1")
+        monkeypatch.setenv("ROCPROFILER_REGISTER_LIBRARY", "registered-tool")
+        proc = run_capped(
+            [
+                sys.executable,
+                "-c",
+                "import os; print(os.getenv('ROCPROFILER_REGISTER_FORCE_LOAD'), "
+                "os.getenv('ROCPROFILER_REGISTER_LIBRARY'))",
+            ],
+            60,
+        )
+        assert proc.stdout.split() == ["None", "None"]
+
     def test_missing_binary_raises_oserror(self, tmp_path):
         with pytest.raises(OSError):
             run_capped([str(tmp_path / "definitely-not-a-binary")], 10)

@@ -6,6 +6,7 @@ dnn_benchmarking` is the same command.
 
 ```text
 dnn-benchmark -g PATH [PATH ...] [options]
+dnn-benchmark --runtime synthetic [options]
 dnn-benchmark --config FILE [options]
 dnn-benchmark compare A.json B.json [options]
 ```
@@ -20,7 +21,7 @@ override a config file.
 
 | Option | Default | Description |
 |---|---|---|
-| `-g`, `--graph PATH [PATH ...]` | required | Graph JSON files, directories, globs, tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) or graph store prefixes (`s3://BUCKET/PREFIX/`). Quote globs so the shell does not expand them. See [Graph store](#graph-store). |
+| `-g`, `--graph PATH [PATH ...]` | required except for `synthetic` | Graph JSON files, directories, globs, tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) or graph store prefixes (`s3://BUCKET/PREFIX/`). Quote globs so the shell does not expand them. See [Graph store](#graph-store). |
 | `--tag KEY=VALUE` | none | Run only the graphs whose `metadata` has this tag. Repeat the option for more terms: the terms of different keys must all match (AND), and one term of a key is sufficient (OR). Applies to every `--graph` source. |
 | `--config PATH` | none | TOML recipe. Explicit CLI flags override its values. See [Config files](#config-files). |
 
@@ -93,7 +94,9 @@ in the same way.
 
 | Option | Default | Description |
 |---|---|---|
-| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. See [Several runtimes](#several-runtimes). |
+| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. `synthetic` runs [built-in FP32 kernels](#synthetic-runtime). |
+| `--synthetic-op OP` | all | Select `conv`, `matmul`, `sdpa`, `norm`, or `batchnorm`. Repeat the option or separate values with commas. |
+| `--synthetic-size SIZE` | all | Select `small` or `large`. Repeat the option or separate values with commas. |
 | `-e`, `--engine ENGINES` | all discovered | Comma list of engine names, IDs or globs. See [Engine selection](#engine-selection). |
 | `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engine names, IDs or globs. Repeat to add more. See [Engine selection](#engine-selection). |
 | `--knob KEY=VAL[,...]` | none | Comma list of explicit hipDNN knob settings (requires `--engine`). Validated strictly against the engine's exposed knobs. |
@@ -106,7 +109,7 @@ in the same way.
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
-| `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
+| `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
@@ -486,6 +489,57 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
 - `run.config.runtime` is the first runtime, and `run.config.runtimes` lists
   all of them (see [results-schema.md](results-schema.md)).
 
+## Synthetic runtime
+
+Use `--runtime synthetic` to measure a fixed set of single-precision (FP32)
+kernels. Do not give `--graph` or select another runtime.
+
+```bash
+dnn-benchmark --runtime synthetic --warmup 2 --iters 10 -o synthetic.json
+dnn-benchmark --runtime synthetic --synthetic-op matmul,sdpa --synthetic-size small \
+  --benchmark-work-dir /tmp/dnn-work -o small.json
+```
+
+The runtime compiles one built-in C++ module through HIP Runtime Compilation
+(HIPRTC) on AMD or NVIDIA Runtime Compilation (NVRTC) on NVIDIA.
+It needs the runtime compiler and GPU driver libraries, not PyTorch or hipDNN.
+On a host with both, the runtime tries HIPRTC first.
+For HIPRTC, the runtime checks `ROCM_PATH` and the installed ROCm SDK wheel
+before it uses system library names.
+It launches one fixed kernel per problem, with no library or solver selection.
+The runtime reports the fixed kernel name without starting PyTorch or Kineto.
+The seeded input fill runs on the device before timing. The tool does not read
+or validate the outputs.
+
+Each operation runs `small` first, then `large`. Filters keep this order.
+In a TOML recipe, an empty list for `synthetic_op` or `synthetic_size`
+selects all values for that filter.
+
+| Operation | Kernel and shape axes | Small | Large |
+|---|---|---|---|
+| `conv` | Tiled 3×3 convolution, stride 1 and padding 1; batch, height, width, input channels, output channels | 2 × 32 × 32 × 16 × 32 | 4 × 128 × 128 × 64 × 64 |
+| `matmul` | Tiled matrix multiplication; M, N, K | 384 × 384 × 384 | 1536 × 1536 × 1536 |
+| `sdpa` | Tiled scaled dot-product attention with online softmax; heads, sequence length, head dimension | 8 × 128 × 32 | 16 × 1024 × 32 |
+| `norm` | Two-pass row layer normalization; rows, hidden dimension | 1024 × 512 | 65536 × 1024 |
+| `batchnorm` | Inference batch normalization; batch, channels, height, width | 16 × 64 × 32 × 32 | 320 × 128 × 32 × 32 |
+
+Small problems target cache-resident runs. Large problems stress memory
+bandwidth or run sustained compute. Times depend on the GPU and its clocks.
+The runtime uses the shared device timer, including `--warmup`, `--iters`,
+`--min-time-ms`, `--timing-block`, and all three `--cache-mode` values.
+
+`--benchmark-work-dir` enables a cache at
+`<work>/cache/synthetic/<arch>-<compiler>-<source_sha12>/`.
+Without this option, each run compiles the module again. On NVIDIA, the
+cache stores PTX. The driver can still compile PTX when it loads the module.
+
+Synthetic mode does not support graph inputs, `--tag`, `--validate pytorch`,
+`--oracle`, `--autotune`, `--fast`, or `--fresh-state`. Engine selection,
+profiling passes, PyTorch SDPA options, and non-default input recipes also
+return exit code 2. The synthetic input generator uses `--seed`.
+
+The result uses [schema v3](results-schema.md#synthetic-results).
+
 ## cuDNN runtime
 
 On an NVIDIA GPU, install CUDA PyTorch and cuDNN Frontend. To collect both
@@ -542,34 +596,38 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 rejects `ck` if the build or GPU does not support it.
 PyTorch can use a different library if the preferred library does not
 support an input. With `default`, PyTorch can also fall back to `math`.
-Use `--pytorch-dispatch` to record the backend and kernel names. Select
-strict `flash` or `efficient` to prevent a fallback to `math`.
-If a timed forward falls back to `math`, the row warns even without
-`--pytorch-dispatch` or a library preference.
+Select strict `flash` or `efficient` to prevent a fallback to `math`.
+If a timed forward falls back to `math`, the row includes a warning.
 
 ### PyTorch dispatch record
 
-`--pytorch-dispatch` records what each PyTorch row ran: the SDPA backend, the
-preferred ROCm Flash Attention library and the GPU kernel names. The tool
-runs one more launch under `torch.profiler` after the timed loop. The
-launch gives no sample. See
-[PyTorch dispatch record](methodology.md#pytorch-dispatch-record).
+PyTorch rows record the scaled dot-product attention (SDPA) backend, the
+preferred ROCm Flash Attention library, and GPU kernel names by default.
+The tool runs one more launch with `torch.profiler` after the timed loop.
+This launch gives no sample. See [Dispatch record](methodology.md#dispatch-record).
 
 ```bash
-dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch --pytorch-dispatch -v
+dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch -o result.json
 ```
 
-The option is off by default. `torch.profiler` runs one session for each
-process, and a second session cancels the first. The tool does not start a
-capture when it finds an active session. PyTorch has no public check that
-finds a session of another thread. Thus, do not use `--pytorch-dispatch` when
-the process runs its own `torch.profiler` session, for example when you call
-the tool from Python under a profiler. Without the option, `dispatch` is
-`null` on all rows.
+This also applies to timed reference rows from `--validate pytorch`.
+With `--oracle`, the tuned child records `oracle.dispatch`.
+The legacy flags and the `pytorch_dispatch` recipe key are accepted but
+do not change this behavior.
 
-The option has an effect only with `--runtime pytorch` or
-`--validate pytorch`. Otherwise the tool shows a warning. With `--oracle`,
-the tuned child process records `oracle.dispatch` too.
+### GPU kernel names for hipDNN and cuDNN
+
+The tool records GPU kernel names by default in `ootb.dispatch.kernels`
+for hipDNN and cuDNN. With `--oracle`, the tuned child records
+`oracle.dispatch.kernels` for its plan.
+
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json -o result.json
+```
+
+If the profiler cannot record the kernels, the tool keeps the timing
+results and adds a row warning. See
+[Dispatch record](methodology.md#dispatch-record).
 
 ### PyTorch kernel selection
 
@@ -877,6 +935,9 @@ value in the environment without `--autotune`.
 
 `--fast` benchmarks a single engine. It keeps the hipDNN handle and plugin
 loaded between graphs, including for `MIOPEN_ENGINE`.
+It does not load PyTorch or record GPU kernel names.
+The plan's `dispatch` field is `null`, with no capture warning.
+For SDPA backward graphs, the tool uses NumPy to prepare the inputs.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
@@ -1038,6 +1099,7 @@ differences:
 | `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
 | `exclude_engine` (list of engine names, IDs or globs, with optional commas) | `--exclude-engine` |
 | `[[engines]]` tables with `id` and optional `plugin_path` and `knobs` | `--engine`, `--plugin-path` and per-entry knob settings |
+| `synthetic_op`, `synthetic_size` (lists of strings, with optional commas) | `--synthetic-op`, `--synthetic-size` |
 
 `sample_configs/config.toml.example` lists every key. An unknown key, a
 wrong type or a value outside the choices stops the run with exit code 2.
@@ -1124,9 +1186,8 @@ A graph with no applicable engine shows the reason from hipDNN.
 
 `-v` adds a block for each row with the plugin path, costs (build, first
 call, row total), timing mode, a statistics table for kernel and submit time,
-clocks before and after the loop, FLOPs, I/O and VRAM, correctness, the
-PyTorch SDPA backend and GPU kernels (`dispatch` lines, with
-`--pytorch-dispatch`), oracle and profiling results, and all warnings.
+clocks before and after the loop, FLOPs, I/O and VRAM, correctness,
+dispatch data when available, oracle and profiling results, and all warnings.
 
 ### Result files
 
@@ -1146,7 +1207,7 @@ with code 143 without it. The file then holds the last periodic write.
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. A run where every row is skipped also exits 0. |
-| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, a tarball that cannot be read, a graph store that cannot be listed or read, or a runtime that is not available at startup (hipDNN, PyTorch, rocKE or the reference provider). |
+| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
 | 2 | Usage error: a bad flag (a `--tag` without `KEY=VALUE`, a store URL without a bucket), a bad config file, an option that the runtime does not support, an unknown `--engine`, an unknown `--knob` ID or wrong `--knob` value type, an unreadable or malformed `--knob-candidates` file, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. If `-o` is set and a fatal `--knob` fails mid-run, the written file holds the graphs finished so far with `run.complete = false`. Per-graph `--knob` domain or range mismatches skip that row instead. |
 | 3 | At least one engine row failed validation. |
 | 130 | Interrupted by SIGINT (Ctrl-C). |
@@ -1280,7 +1341,7 @@ To compare hipDNN with a separate PyTorch baseline, collect both files
 back-to-back on the same node. Put the PyTorch-only baseline in A and the
 hipDNN result in B. B can contain other runtimes. For a strict CK Flash
 baseline, collect A with `--runtime pytorch --pytorch-sdpa-backend flash
---pytorch-rocm-fa-library ck --pytorch-dispatch`.
+--pytorch-rocm-fa-library ck`.
 
 ```bash
 dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default

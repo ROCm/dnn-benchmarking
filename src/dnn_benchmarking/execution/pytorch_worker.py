@@ -3,7 +3,6 @@
 
 """Run PyTorch rows and references outside the hipDNN process."""
 
-import os
 import tempfile
 from dataclasses import asdict
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionState, kept_state, work_dir
 from ..config.benchmark_config import RuntimeName, SuiteConfig
 from ..reporting.statistics import BenchmarkStats, TimingInfo
@@ -52,7 +52,7 @@ def row_from_worker(data: dict[str, Any]) -> ProviderEngineResult:
 class PyTorchWorker:
     def __init__(self, config: SuiteConfig):
         def env(root: Path) -> dict[str, str]:
-            return {**os.environ, **_ootb_state(config, root).env()}
+            return {**profiler_child_env(), **_ootb_state(config, root).env()}
 
         self.process = WorkerProcess(
             "dnn_benchmarking.cli.pytorch_worker_child",
@@ -95,7 +95,6 @@ class PyTorchWorker:
                     "validation": asdict(config.validation),
                     "sdpa_backend": config.pytorch_sdpa_backend.value,
                     "fa_library": config.pytorch_rocm_fa_library,
-                    "dispatch": config.pytorch_dispatch,
                     "expected_fingerprint": expected_fingerprint,
                     "inputs_path": (
                         str(inputs_path) if inputs_path is not None else None
