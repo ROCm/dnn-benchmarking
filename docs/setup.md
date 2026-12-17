@@ -228,6 +228,10 @@ every setup run, lets each architecture advance independently as its Quartz
 tests pass, and isolates upstream regressions to gated bump PRs
 (`tools/bump_rocm_pin.py` and `.github/workflows/bump-rocm-pin.yml`).
 
+The manifest has explicit entries for `gfx90a`, `gfx942`, `gfx950`,
+`gfx1100`, `gfx1101`, `gfx1150`, `gfx1151` and `gfx1201`. Their minimum
+version is `10.3.0a20261123`, which includes the kpack table-of-contents fix.
+
 To pull the newest passing nightly directly from
 [Quartz](https://github.com/ROCm/Quartz), pass `--rocm-version latest`:
 

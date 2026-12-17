@@ -64,6 +64,15 @@ SDPA_BACKEND_OPS: Dict[str, str] = {
 DISPATCH_NOT_RECORDED = "dispatch not recorded"
 DISPATCH_NOTICE = f"{DISPATCH_NOT_RECORDED}; see row warnings for details"
 
+MATH_FORWARD_NOTE = "PyTorch SDPA: default dispatch fell back to math"
+MANUAL_FORWARD_NOTE = "PyTorch SDPA: the forward runs as a manual fp32 formula"
+MATH_BACKWARD_NOTE = (
+    "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
+    "neither the Flash nor the memory-efficient kernel, or the graph uses "
+    "ALiBi, variable lengths or dropout), so the backward runs as a manual "
+    "fp32 flash-attention formula"
+)
+
 #: Kineto level above all of its messages. Kineto prints its own lines on
 #: stderr at each profiler start and stop, which the console reserves for
 #: progress, warnings and errors. A failed capture gets a row warning instead.

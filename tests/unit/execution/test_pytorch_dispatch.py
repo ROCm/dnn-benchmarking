@@ -341,10 +341,11 @@ def test_default_dispatch_records_the_process_preference(rocm, process, expected
     assert _sdpa_backend.rocm_fa_library(_state()) == expected
 
 
-def test_strict_flash_with_a_library_records_it_and_restores_the_process(rocm):
-    flash = _state(PyTorchSdpaBackendName.FLASH, "ck")
-
-    assert _sdpa_backend.rocm_fa_library(flash) == "ck"
+@pytest.mark.parametrize("selection", ["default", "flash", "efficient"])
+def test_explicit_library_is_attributed_and_process_preference_restored(
+    rocm, selection
+):
+    assert _sdpa_backend.rocm_fa_library(_state(selection, "ck")) == "ck"
     assert rocm.value is _FaBackend.Default
 
 
