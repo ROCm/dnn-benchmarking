@@ -682,6 +682,7 @@ def measure(
     rotated_bytes: Optional[int] = None,
     timed_work_notes: Optional[Sequence[str]] = None,
     native: Any = None,
+    hip_staging_unavailable_reason: Optional[Callable[[], Optional[str]]] = None,
 ) -> Measurement:
     """Prime, warm up, then time ``enqueue`` per ``policy`` (a ``TimingPolicy``).
 
@@ -714,6 +715,8 @@ def measure(
         rotated_bytes: Total bytes across rotated I/O sets when rotating.
         timed_work_notes: Extra non-core work inside the timed closure.
         native: Native events, synchronization, gate, and cache sweep adapter.
+        hip_staging_unavailable_reason: Optional engine check after HIP staging
+            capability checks. Return a reason to use events, or None to stage.
 
     Raises:
         ExecutionError: If the cold-cache flush buffer cannot be allocated.
@@ -791,6 +794,8 @@ def measure(
             reason = policy.stall_fallback_reason or STALL_RERUN_REASON
         else:
             reason = _staged_unavailable_reason()
+            if reason is None and hip_staging_unavailable_reason is not None:
+                reason = hip_staging_unavailable_reason()
             if reason is None:
                 try:
                     staged = StalledRegionTimer(stream)

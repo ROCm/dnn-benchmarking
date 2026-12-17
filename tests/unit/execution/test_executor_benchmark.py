@@ -3,6 +3,7 @@
 
 """hipDNN Executor.benchmark / execute_once against a fake HIP runtime."""
 
+import sys
 import types
 from typing import Any, Dict, List
 
@@ -12,6 +13,9 @@ import dnn_benchmarking.execution.executor as executor_module
 import dnn_benchmarking.execution.timing as timing_module
 from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.config.benchmark_config import TimingPolicy
+
+
+_CAPTURE_NOTE = object()
 
 
 class _Result:
@@ -29,6 +33,12 @@ class _Graph:
     def __init__(self, log: List[Any], fail: str = "") -> None:
         self._log = log
         self._fail = fail
+
+    def get_execution_plan_engine_id(self) -> int:
+        return 7
+
+    def get_behavior_notes_for_engine(self, engine_id: int) -> list:
+        return [_CAPTURE_NOTE] if engine_id == 7 else []
 
     def execute(self, handle: Any, variant_pack: Dict[int, int], ws: int) -> _Result:
         self._log.append("execute")
@@ -67,17 +77,16 @@ def hip_log(monkeypatch) -> List[Any]:
         def timed_out(self) -> bool:
             return False
 
-    monkeypatch.setattr(
-        timing_module,
-        "hipdnn",
-        types.SimpleNamespace(
-            HipEvent=Event,
-            HipStallGate=Gate,
-            hip_get_device_count=lambda: 1,
-            hip_device_synchronize=lambda: log.append("device_sync"),
-            hip_can_use_stream_wait_value=lambda: True,
-        ),
+    hipdnn = types.SimpleNamespace(
+        BehaviorNote=types.SimpleNamespace(SUPPORTS_GRAPH_CAPTURE=_CAPTURE_NOTE),
+        HipEvent=Event,
+        HipStallGate=Gate,
+        hip_get_device_count=lambda: 1,
+        hip_device_synchronize=lambda: log.append("device_sync"),
+        hip_can_use_stream_wait_value=lambda: True,
     )
+    monkeypatch.setattr(timing_module, "hipdnn", hipdnn)
+    monkeypatch.setitem(sys.modules, "hipdnn_frontend", hipdnn)
     return log
 
 
@@ -87,12 +96,47 @@ def _executor(log: List[Any], fail: str = "", **policy) -> executor_module.Execu
     return executor
 
 
-def test_benchmark_times_on_the_handle_stream(hip_log) -> None:
+@pytest.mark.parametrize(
+    "capture_note,device_support",
+    [(True, True), (False, True), (None, True), (None, False)],
+)
+def test_benchmark_times_on_the_handle_stream(
+    hip_log, monkeypatch, capture_note, device_support
+) -> None:
     executor = _executor(hip_log, warmup_iters=2, iters=3)
+    monkeypatch.setattr(
+        timing_module.hipdnn, "hip_can_use_stream_wait_value", lambda: device_support
+    )
+    if not capture_note:
+
+        def notes(_engine_id):
+            if capture_note is None:
+                raise RuntimeError("notes unavailable")
+            return []
+
+        monkeypatch.setattr(executor._graph, "get_behavior_notes_for_engine", notes)
 
     m = executor.benchmark(_Handle(123), {})
 
-    assert m.mode == "staged" and m.timer == "hip"
+    assert m.timer == "hip"
+    arms = [
+        entry for entry in hip_log if isinstance(entry, tuple) and entry[0] == "arm"
+    ]
+    if capture_note:
+        assert m.mode == "staged"
+        assert len(arms) == 4
+        assert m.fallback_reason is None
+    else:
+        assert m.mode == "events"
+        assert not arms
+        if not device_support:
+            assert m.fallback_reason == "device does not support hipStreamWaitValue32"
+        else:
+            expected = (
+                "could not query" if capture_note is None else "does not advertise"
+            )
+            assert f"{expected} SUPPORTS_GRAPH_CAPTURE" in m.fallback_reason
+            assert "host launch gaps" in m.fallback_reason
     assert m.kernel_ms == [0.5, 0.5, 0.5]
     assert hip_log.count("execute") == 2 + 3
     streams = {entry[1] for entry in hip_log if isinstance(entry, tuple)}

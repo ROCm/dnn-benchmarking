@@ -148,6 +148,61 @@ def test_compare_excludes_mixed_timing_modes_by_default(tmp_path, capsys) -> Non
     assert report_allowed["pairs"][0]["label"] == "REGRESSION"
 
 
+def test_compare_best_does_not_rank_engines_across_modes(tmp_path, capsys) -> None:
+    rows = [_row("E1", 0.08, mode="staged"), _row("E2", 0.12, mode="events")]
+    path = _write_suite(tmp_path, "mixed.json", [("g", "id", rows)])
+
+    assert compare.main([path, path, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["mixed_timing"] == 1
+    assert report["geomean_speedup"] is None
+    assert report["pairs"][0]["engine_a"] is None
+
+    assert compare.main([path, path, "--by", "engine", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [pair["speedup"] for pair in report["pairs"]] == [1.0, 1.0]
+
+    assert compare.main([path, path, "--allow-mismatch", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["geomean_speedup"] == 1.0
+
+
+def test_compare_best_reports_validation_failure_alongside_mixed_timing(
+    tmp_path, capsys
+) -> None:
+    mixed = _write_suite(
+        tmp_path,
+        "mixed.json",
+        [
+            (
+                "g",
+                "id",
+                [
+                    _row("E1", 0.08, mode="staged", match=True),
+                    _row("E2", 0.12, mode="events", match=True),
+                ],
+            )
+        ],
+    )
+    failed = _write_suite(
+        tmp_path,
+        "failed.json",
+        [("g", "id", [_row("E1", 0.09, mode="staged", match=False)])],
+    )
+
+    for a_path, b_path, expected_label in (
+        (mixed, failed, "B failed"),
+        (failed, mixed, "A failed"),
+    ):
+        assert compare.main([a_path, b_path, "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["validation_failures"] == 1
+        assert report["mixed_timing"] == 0
+        assert report["geomean_speedup"] is None
+        assert report["pairs"][0]["label"] == expected_label
+        assert report["pairs"][0]["speedup"] is None
+
+
 def test_compare_excludes_mixed_launch_modes(tmp_path, capsys) -> None:
     a = _write_suite(
         tmp_path, "a.json", [("g", "id", [_row("E", 0.08, launch_mode="raw")])]
@@ -1350,10 +1405,20 @@ def test_aiter_opus_env_flags_scope_and_int_parsing(monkeypatch) -> None:
     assert "auto" not in names and "opus" not in names
 
 
+@pytest.mark.parametrize("opt_out_kind", [None, "not_advertised", "query_failed"])
 def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, opt_out_kind
 ) -> None:
-    """Mixed staged/events rows trigger a graph rerun with MIXED_MODE_RERUN_REASON in timing and warnings."""
+    """Keep hipDNN graph-capture opt-outs; rerun other mixed-mode graphs."""
+    from dnn_benchmarking.execution.executor import (
+        GRAPH_CAPTURE_NOT_ADVERTISED,
+        GRAPH_CAPTURE_QUERY_FAILED_PREFIX,
+    )
+
+    opt_out_reasons = {
+        "not_advertised": GRAPH_CAPTURE_NOT_ADVERTISED,
+        "query_failed": f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} (binding error)",
+    }
     calls: List[bool] = []
     emitted_warnings: List[str] = []
     monkeypatch.setattr(
@@ -1380,9 +1445,14 @@ def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
         def rows(ctx):
             calls.append(cfg.timing_policy.stall_gate)
             if cfg.timing_policy.stall_gate:
+                events_row = _row("E2", 0.08, mode="events")
+                if opt_out_kind is not None:
+                    events_row.ootb.timing.fallback_reason = opt_out_reasons[
+                        opt_out_kind
+                    ]
                 return [
                     _row("E1", 0.05, mode="staged"),
-                    _row("E2", 0.08, mode="events"),
+                    events_row,
                 ]
             r1 = ProviderEngineResult("hipdnn", 1, "success", engine_name="E1")
             suite_runner._measure_row(
@@ -1411,6 +1481,13 @@ def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
         Reporter(quiet=True),
         [planner],
     )
+    if opt_out_kind is not None:
+        assert calls == [True]
+        assert [r.ootb.timing.mode for r in gr.results] == ["staged", "events"]
+        assert (
+            gr.results[1].ootb.timing.fallback_reason == opt_out_reasons[opt_out_kind]
+        )
+        return
     assert calls == [True, False]
     assert [r.ootb.timing.mode for r in gr.results] == ["events", "events"]
     assert gr.results[0].ootb.timing.fallback_reason == timing.MIXED_MODE_RERUN_REASON

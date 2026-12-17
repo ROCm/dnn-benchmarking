@@ -1251,6 +1251,10 @@ Rules:
   When no passing row exists but a `failed` row exists, `best` reports
   `A failed` / `B failed` rather than `no A/B row`. A nonpositive median never
   preempts a positive-median sibling.
+- With `--by best --metric kernel`, if eligible rows for a graph in either run
+  use different timing or launch modes, `compare` excludes the graph from the
+  geometric mean and reports `mixed timing or launch modes within a run`.
+  Use `--by engine` for like-for-like pairs or `--allow-mismatch` to override.
 - Pairs whose kernel `timing.mode` (`staged` vs `events` vs `block`) or
   `timing.launch_mode` (`raw` vs `graph_replay`) differ are excluded from the
   geometric mean with label `mixed timing (...)` / `mixed launch (...)` unless
