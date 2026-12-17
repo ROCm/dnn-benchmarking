@@ -114,10 +114,10 @@ def _run(args: argparse.Namespace) -> dict:
             wrong.append(f"{name}={path!r} is not a directory")
     if wrong:
         raise RuntimeError(f"tuned child environment not set by the parent: {wrong}")
-    preload_torch()
     initialize_pip_rocm_runtime()
     import hipdnn_frontend as hipdnn
 
+    preload_torch()
     set_plugin_path(hipdnn, args.plugin_path)
     handle = hipdnn.Handle()
     try:

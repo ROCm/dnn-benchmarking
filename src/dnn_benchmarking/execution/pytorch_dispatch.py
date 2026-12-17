@@ -107,22 +107,31 @@ def _require_inactive_profiler(torch: Any) -> None:
 def _prime_rocm_profiler(torch: Any) -> None:
     _require_inactive_profiler(torch)
     os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
-        pass
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
+            pass
 
 
 @cache
-def preload_torch() -> Optional[str]:
+def _preload_torch() -> Optional[str]:
     try:
         torch = import_module("torch")
-        if not torch.cuda.is_available():
-            return "PyTorch sees no GPU"
-        if torch.version.hip:
-            _prime_rocm_profiler(torch)
-        torch.cuda.init()
-    except (ImportError, OSError, RuntimeError) as e:
+    except (ImportError, OSError) as e:
         return f"{type(e).__name__}: {e}"
+    if not torch.cuda.is_available():
+        return "PyTorch sees no GPU"
+    if torch.version.hip:
+        _prime_rocm_profiler(torch)
+    torch.cuda.init()
     return None
+
+
+def preload_torch() -> Optional[str]:
+    try:
+        return _preload_torch()
+    except (OSError, RuntimeError) as e:
+        return f"{type(e).__name__}: {e}"
 
 
 def capture_plan_kernels(

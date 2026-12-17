@@ -29,7 +29,6 @@ from ..config.benchmark_config import (
     ReferenceProviderName,
     SuiteConfig,
 )
-from ..execution.pytorch_dispatch import preload_torch
 from ..graph.loader import GraphLoader
 from ..metrics.gpu_smi import is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
@@ -190,8 +189,6 @@ def run_suite_cli(
         # importing torch first can load a bundled libamd_smi that makes
         # amdsmi_get_processor_handles() return empty.
         is_amdsmi_available()
-        if not config.fast and RuntimeName.HIPDNN in config.runtimes:
-            preload_torch()
         try:
             run_graph = start_runtime(config, reporter, resources)
         except RuntimeStartupError as e:

@@ -6,6 +6,10 @@ library and GPU kernels, read from a Chrome trace of one launch."""
 
 import enum
 import threading
+import warnings
+from contextlib import contextmanager
+from functools import cache
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -230,6 +234,57 @@ def test_a_session_of_another_thread_is_left_running():
 
     assert errors == ["a torch.profiler session is already active"]
     assert "aten::neg" in {event.name for event in outer.events()}
+
+
+def test_native_capture_recovers_when_the_caller_stops_profiling(monkeypatch):
+    active = True
+    launches = []
+
+    @contextmanager
+    def prime(**kwargs):
+        warnings.warn("Kineto priming diagnostic")
+        yield
+
+    def profile_launch(launch):
+        launch()
+        return [_kernel("native_kernel", 1.0)]
+
+    torch = SimpleNamespace(
+        _C=SimpleNamespace(_autograd=SimpleNamespace(_profiler_enabled=lambda: active)),
+        autograd=SimpleNamespace(profiler=SimpleNamespace()),
+        cuda=SimpleNamespace(is_available=lambda: True, init=lambda: None),
+        version=SimpleNamespace(hip="7.0"),
+        profiler=SimpleNamespace(
+            profile=prime, ProfilerActivity=SimpleNamespace(CUDA="CUDA")
+        ),
+    )
+    monkeypatch.setattr(pytorch_dispatch, "import_module", lambda name: torch)
+    monkeypatch.setattr(
+        pytorch_dispatch,
+        "_preload_torch",
+        cache(pytorch_dispatch._preload_torch.__wrapped__),
+    )
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile_launch)
+
+    def capture():
+        return pytorch_dispatch.capture_plan_kernels(
+            lambda: launches.append("native_kernel"), lambda: None
+        )
+
+    dispatch, warning = pytorch_dispatch.try_capture_dispatch(capture)
+    assert dispatch is None
+    assert "already active" in warning
+    assert launches == []
+
+    active = False
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        dispatch, warning = pytorch_dispatch.try_capture_dispatch(capture)
+
+    assert dispatch["kernels"] == ["native_kernel"]
+    assert warning is None
+    assert launches == ["native_kernel"]
+    assert not emitted
 
 
 class _FaBackend(enum.Enum):

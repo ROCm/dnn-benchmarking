@@ -554,9 +554,9 @@ set or lock clocks.
 
 hipDNN, cuDNN and PyTorch plans record GPU kernel names by default.
 Fast mode does not load PyTorch or record dispatch.
-For hipDNN, the command loads PyTorch before it loads the hipDNN bindings.
-On ROCm, an empty profiler session registers Kineto before hipDNN builds
-plans. This lets Kineto see the kernel names when the GPU code loads.
+For hipDNN, the command loads the hipDNN bindings before it loads PyTorch.
+On ROCm, an empty profiler session registers Kineto before hipDNN creates
+a handle or builds plans. This lets Kineto see kernel names when GPU code loads.
 If PyTorch cannot use the GPU, hipDNN still runs and adds a row warning.
 PyTorch plans also record the SDPA backend and Flash Attention library
 when applicable.
