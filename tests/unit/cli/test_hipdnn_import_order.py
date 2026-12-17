@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""The CLI preloads PyTorch for kernel capture before hipDNN bindings."""
+"""The hipDNN CLI loads bindings before PyTorch and preloads before timing."""
 
 import os
 import subprocess
@@ -23,7 +23,7 @@ def _run_with_fake_frontend(
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     fake = tmp_path / "fake" / "hipdnn_frontend"
     fake.mkdir(parents=True)
-    record = tmp_path / "torch_loaded_at_frontend_import.txt"
+    record = tmp_path / "torch_load_order.txt"
     code = textwrap.dedent(
         f"""
         import sys
@@ -39,6 +39,8 @@ def _run_with_fake_frontend(
 
         class Handle:
             def __init__(self):
+                path = Path({str(record)!r})
+                path.write_text(path.read_text() + "\\n" + str("torch" in sys.modules))
                 raise RuntimeError("synthetic handle has no GPU")
         """
     )
@@ -93,7 +95,7 @@ def _run_with_fake_frontend(
     [(), ("--validate", "pytorch")],
     ids=("hipdnn", "hipdnn-with-pytorch-reference"),
 )
-def test_torch_is_loaded_before_hipdnn_bindings(
+def test_hipdnn_bindings_load_first_and_torch_loads_before_handle_creation(
     tmp_path: Path, extra_args: tuple[str, ...]
 ) -> None:
     result, record = _run_with_fake_frontend(tmp_path, *extra_args)
@@ -101,15 +103,15 @@ def test_torch_is_loaded_before_hipdnn_bindings(
     assert "hipDNN handle creation failed: synthetic handle has no GPU" in (
         result.stdout + result.stderr
     )
-    assert record.read_text() == "True"
+    assert record.read_text().splitlines() == ["False", "True"]
 
 
-def test_fast_does_not_load_torch_before_hipdnn(tmp_path: Path) -> None:
+def test_fast_does_not_import_torch_during_startup(tmp_path: Path) -> None:
     result, record = _run_with_fake_frontend(
         tmp_path, "--fast", "--engine", "MIOPEN_ENGINE"
     )
     assert result.returncode == 1, result.stderr
-    assert record.read_text() == "False"
+    assert record.read_text().splitlines() == ["False", "False"]
 
 
 def test_pytorch_runtime_imports_torch_before_optional_hip_timer(
@@ -136,4 +138,4 @@ def test_native_binding_import_error_is_reported(tmp_path: Path) -> None:
     )
     assert result.returncode == 1, result.stdout + result.stderr
     assert symbol in result.stdout + result.stderr
-    assert record.read_text() == "True"
+    assert record.read_text() == "False"

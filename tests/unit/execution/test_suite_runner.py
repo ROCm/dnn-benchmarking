@@ -503,10 +503,9 @@ def test_hipdnn_records_one_native_launch_without_changing_timings(
 
     monkeypatch.setattr(pytorch_dispatch, "_prime_rocm_profiler", prime_profiler)
 
-    preload = cache(pytorch_dispatch.preload_torch.__wrapped__)
+    preload = cache(pytorch_dispatch._preload_torch.__wrapped__)
     monkeypatch.setattr(pytorch_dispatch, "import_module", import_torch)
-    monkeypatch.setattr(pytorch_dispatch, "preload_torch", preload)
-    monkeypatch.setattr(suite_runner, "preload_torch", preload)
+    monkeypatch.setattr(pytorch_dispatch, "_preload_torch", preload)
 
     def enqueue(self, handle, variant_pack):
         assert ("benchmark", self.engine_id, self.policy.stall_gate) in fake.events

@@ -64,6 +64,15 @@ SDPA_BACKEND_OPS: Dict[str, str] = {
 DISPATCH_NOT_RECORDED = "dispatch not recorded"
 DISPATCH_NOTICE = f"{DISPATCH_NOT_RECORDED}; see row warnings for details"
 
+MATH_FORWARD_NOTE = "PyTorch SDPA: default dispatch fell back to math"
+MANUAL_FORWARD_NOTE = "PyTorch SDPA: the forward runs as a manual fp32 formula"
+MATH_BACKWARD_NOTE = (
+    "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
+    "neither the Flash nor the memory-efficient kernel, or the graph uses "
+    "ALiBi, variable lengths or dropout), so the backward runs as a manual "
+    "fp32 flash-attention formula"
+)
+
 #: Kineto level above all of its messages. Kineto prints its own lines on
 #: stderr at each profiler start and stop, which the console reserves for
 #: progress, warnings and errors. A failed capture gets a row warning instead.
@@ -97,6 +106,19 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
     return ",".join(dict.fromkeys(b for b in backends if b is not None)) or None
 
 
+def uses_rocm_fa_library(backend: Optional[str]) -> bool:
+    return bool(backend) and any(
+        name in ("flash", "efficient") for name in backend.split(",")
+    )
+
+
+def is_fused_sdpa(backend: str) -> bool:
+    return all(
+        name in ("flash", "efficient", "cudnn", "overrideable")
+        for name in backend.split(",")
+    )
+
+
 def _require_inactive_profiler(torch: Any) -> None:
     if torch._C._autograd._profiler_enabled() or getattr(
         torch.autograd.profiler, "_is_profiler_enabled", False
@@ -107,22 +129,31 @@ def _require_inactive_profiler(torch: Any) -> None:
 def _prime_rocm_profiler(torch: Any) -> None:
     _require_inactive_profiler(torch)
     os.environ.setdefault("KINETO_LOG_LEVEL", _KINETO_SILENT)
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
-        pass
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
+            pass
 
 
 @cache
-def preload_torch() -> Optional[str]:
+def _preload_torch() -> Optional[str]:
     try:
         torch = import_module("torch")
-        if not torch.cuda.is_available():
-            return "PyTorch sees no GPU"
-        if torch.version.hip:
-            _prime_rocm_profiler(torch)
-        torch.cuda.init()
-    except (ImportError, OSError, RuntimeError) as e:
+    except (ImportError, OSError) as e:
         return f"{type(e).__name__}: {e}"
+    if not torch.cuda.is_available():
+        return "PyTorch sees no GPU"
+    if torch.version.hip:
+        _prime_rocm_profiler(torch)
+    torch.cuda.init()
     return None
+
+
+def preload_torch() -> Optional[str]:
+    try:
+        return _preload_torch()
+    except (OSError, RuntimeError) as e:
+        return f"{type(e).__name__}: {e}"
 
 
 def capture_plan_kernels(

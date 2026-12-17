@@ -57,7 +57,7 @@ fresh_state = false
 fast = false
 
 pytorch_sdpa_backend = "default"  # default, flash, math, efficient, cudnn, overrideable
-# pytorch_rocm_fa_library = "aotriton"  # requires pytorch_sdpa_backend = "flash"
+# pytorch_rocm_fa_library = "ck"  # requires default, flash, or efficient
 pytorch_dispatch = true
 
 # --- Validation --------------------------------------------------------------

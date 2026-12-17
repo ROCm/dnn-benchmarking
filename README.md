@@ -89,6 +89,13 @@ before using `--validate pytorch` with that setup.
    dnn-benchmark compare base.json results.json
    ```
 
+   To compare hipDNN rows in a mixed-runtime result with a separate
+   PyTorch baseline, add `--hipdnn-vs-pytorch`:
+
+   ```bash
+   dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
+   ```
+
 More examples:
 
 ```bash

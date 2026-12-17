@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional
 from ..common import torch_support
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import ReferenceProviderName, RuntimeName, SuiteConfig
+from ..execution.pytorch_dispatch import preload_torch
 from ..execution.pytorch_worker import PyTorchWorker, isolate_pytorch
 from ..execution.worker_process import WorkerError
 from ..execution.suite_runner import (
@@ -60,6 +61,8 @@ def start_runtime(
     _check_plugin_paths(config)
     if RuntimeName.HIPDNN in config.runtimes:
         hipdnn, load_error = _load_hipdnn_bindings()
+        if hipdnn is not None and not config.fast:
+            preload_torch()
     gpu = RuntimeName.PYTORCH in config.runtimes
     reference = config.validation.provider is ReferenceProviderName.PYTORCH
     worker = None

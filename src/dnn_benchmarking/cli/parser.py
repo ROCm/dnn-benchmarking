@@ -554,7 +554,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         default=_default(SuiteConfig, "pytorch_rocm_fa_library"),
         metavar="LIBRARY",
         help="ROCm Flash Attention implementation passed to PyTorch "
-        "(e.g. aotriton); requires --pytorch-sdpa-backend flash",
+        "(e.g. ck); accepts SDPA backends default, flash, and efficient",
         config_key="pytorch_rocm_fa_library",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
