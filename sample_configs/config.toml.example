@@ -31,6 +31,7 @@ input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
 runtime = "hipdnn"
 exclude_engine = []
+# Case-sensitive glob example: exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
 
 synthetic_op = []
 synthetic_size = []
@@ -92,10 +93,11 @@ roofline = false
 profiling_timeout = 600  # seconds per profiler subprocess; 0 disables
 
 # --- Engine matrix -------------------------------------------------------------
-# Ordered engine selections: id is an engine name, a decimal ID, or a "0x..."
-# hex ID. If any entry sets plugin_path, every entry must, and top-level
-# plugin_path must be unset. --engine or --plugin-path on the CLI replaces the
-# whole matrix; a top-level plugin_path is kept when only --engine is given.
+# Ordered engine selections: id is an engine name, a decimal or "0x..."
+# hex ID, or a case-sensitive glob. If any entry sets plugin_path, every
+# entry must, and top-level plugin_path must be unset.
+# --engine or --plugin-path on the CLI replaces the whole matrix. A top-level
+# plugin_path is kept when only --engine is given.
 #
 # [[engines]]
 # id = "MIOPEN_ENGINE"
@@ -104,3 +106,10 @@ profiling_timeout = 600  # seconds per profiler subprocess; 0 disables
 # [[engines]]
 # id = "MIOPEN_ENGINE"
 # plugin_path = "/path/to/alternate/hipdnn_plugins/engines"
+#
+# [[engines]]
+# id = "hipkernel:flydsl_*"
+#
+# [[engines]]
+# id = "hipkernel:Gfx*Attention*"
+# knobs = { "global.workspace_size_limit" = 1048576 }

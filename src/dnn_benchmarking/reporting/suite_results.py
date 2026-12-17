@@ -50,6 +50,7 @@ RUN_CONFIG_KEYS = (
     "input_recipe",
     "input_recipe_version",
     "knobs",
+    "engine_knobs",
     "sweep_knobs",
     "validate",
     "rtol",

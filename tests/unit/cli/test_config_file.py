@@ -69,7 +69,9 @@ def test_engine_tokens_resolve_identically_from_cli_and_config(
     assert config_args.engine == [expected, 7]
 
 
-@pytest.mark.parametrize("token", [str(2**64), "0x1" + "0" * 16, ","])
+@pytest.mark.parametrize(
+    "token", [str(2**64), "0x1" + "0" * 16, "", " ", ",", "hipkernel:[abc"]
+)
 def test_invalid_engine_tokens_are_usage_errors(token: str) -> None:
     with pytest.raises(SystemExit) as exc:
         create_parser().parse_args(["--engine", token])
@@ -79,6 +81,41 @@ def test_invalid_engine_tokens_are_usage_errors(token: str) -> None:
 def test_engine_list_keeps_order_and_duplicates() -> None:
     args = create_parser().parse_args(["-e", "3, 1,3,MIOPEN_ENGINE"])
     assert args.engine == [3, 1, 3, MIOPEN_ENGINE_ID]
+
+
+def test_engine_globs_parse_from_cli_and_toml(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml",
+        'exclude_engine = ["*norm*, 7", "hipkernel:Test?", "*norm*"]\n'
+        '[[engines]]\nid = "MIOPEN_ENGINE"\n'
+        '[[engines]]\nid = "hipkernel:flydsl_*"\n'
+        '[[engines]]\nid = "hipkernel:Test?"\n',
+    )
+    cli = _parse_with_config(
+        [
+            "-e",
+            "MIOPEN_ENGINE,hipkernel:flydsl_*,hipkernel:Test?",
+            "--exclude-engine",
+            "*norm*, 7",
+            "--exclude-engine",
+            "hipkernel:Test?,*norm*",
+        ]
+    )
+    toml = _parse_with_config(["--config", str(config)])
+    for args in (cli, toml):
+        selected = SuiteConfig.from_namespace(args)
+        assert selected.engine_filter == [
+            MIOPEN_ENGINE_ID,
+            "hipkernel:flydsl_*",
+            "hipkernel:Test?",
+        ]
+        assert selected.excluded_engines == ["*norm*", 7, "hipkernel:Test?"]
+
+
+@pytest.mark.parametrize("selector", ["", " ", "hipkernel:[abc"])
+@pytest.mark.parametrize("field", ['[[engines]]\nid = "{}"', 'exclude_engine = ["{}"]'])
+def test_config_rejects_invalid_engine_selectors(tmp_path, selector, field):
+    _config_error(tmp_path, field.format(selector))
 
 
 def test_exclusions_resolve_repeatable_cli_and_config_with_cli_precedence(tmp_path):
@@ -111,7 +148,9 @@ def test_exclusion_rejects_name_and_id_overlap():
         SuiteConfig.from_namespace(args)
 
 
-@pytest.mark.parametrize("token", ["", " ", ",", str(2**64), "0x1" + "0" * 16])
+@pytest.mark.parametrize(
+    "token", ["", " ", ",", str(2**64), "0x1" + "0" * 16, "hipkernel:[abc"]
+)
 def test_invalid_exclusion_is_usage_error(token):
     with pytest.raises(SystemExit) as exc:
         create_parser().parse_args(["--exclude-engine", token])
@@ -151,6 +190,11 @@ def test_cli_engine_replaces_config_exclusions(tmp_path):
     )
     with pytest.raises(ValueError):
         SuiteConfig.from_namespace(args)
+
+
+@pytest.mark.parametrize("knobs", ['"x=1"', "{x = true}", "{x = nan}", "{x = [1]}"])
+def test_config_rejects_invalid_engine_knob_values(tmp_path, knobs):
+    _config_error(tmp_path, f'[[engines]]\nid = "MIOPEN*"\nknobs = {knobs}')
 
 
 def test_config_engine_matrix_and_exclusion_are_combined(tmp_path):

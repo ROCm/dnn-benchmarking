@@ -97,8 +97,8 @@ in the same way.
 | `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. `synthetic` runs [built-in FP32 kernels](#synthetic-runtime). |
 | `--synthetic-op OP` | all | Select `conv`, `matmul`, `sdpa`, `norm`, or `batchnorm`. Repeat the option or separate values with commas. |
 | `--synthetic-size SIZE` | all | Select `small` or `large`. Repeat the option or separate values with commas. |
-| `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
-| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engines from execution. Repeat for more engines. See [Engine selection](#engine-selection). |
+| `-e`, `--engine ENGINES` | all discovered | Comma list of engine names, IDs or globs. See [Engine selection](#engine-selection). |
+| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engine names, IDs or globs. Repeat to add more. See [Engine selection](#engine-selection). |
 | `--knob KEY=VAL[,...]` | none | Comma list of explicit hipDNN knob settings (requires `--engine`). Validated strictly against the engine's exposed knobs. |
 | `--sweep-knobs`, `--no-sweep-knobs` | off | Run the unpinned baseline plus every exact candidate knob tuple for each `--engine` (uses candidate enumeration or `--knob-candidates`). |
 | `--knob-candidates PATH` | none | JSON file listing exact candidate knob-tuple objects for `--sweep-knobs`. |
@@ -387,20 +387,21 @@ See [Profiling](#profiling) below.
 
 ## Engine selection
 
-`--engine` accepts three forms. You can mix them in one list:
+`--engine` accepts four forms. You can mix them in one list:
 
 | Form | Example | Meaning |
 |---|---|---|
 | Name | `MIOPEN_ENGINE_DETERMINISTIC` | Case-sensitive engine name. The tool calculates the ID with 64-bit FNV-1a, as hipDNN does. |
 | Hex ID | `0xA258541A6DAA1DE3` | The `engine.id` format of the result file. Values above `0x7FFF...` wrap to a negative signed ID. |
 | Decimal ID | `-6748551569128940061` | Signed 64-bit ID. |
+| Glob | `hipkernel:Gfx*Attention*` | A case-sensitive pattern over loaded engine names. `*` matches zero or more characters, and `?` matches one character. |
 
-The three examples select the same engine. A list that starts with a negative
+The first three examples select the same engine. A list that starts with a negative
 decimal ID needs the `=` form, `--engine=-6748551569128940061,0x1A`: argparse
 reads `-e -6748551569128940061,0x1A` as an option and rejects it. A single
 negative ID (`-e -6748551569128940061`) works without `=`.
 
-The tool keeps the list order and duplicate entries. Use duplicates to time
+The tool keeps list order and exact duplicates. Use exact duplicates to time
 the same engine from two plugin builds:
 
 ```bash
@@ -412,19 +413,37 @@ dnn-benchmark -g graphs/sample_conv_fwd.json \
 If no loaded plugin provides an engine in `--engine`, the run stops with exit
 code 2 and names the engine. With a comma list in `--plugin-path`, the tool
 checks each engine against its own plugin path before the first graph.
+
+Quote glob patterns so the shell does not expand them:
+
+```bash
+dnn-benchmark -g 'graphs/*.json' \
+  --engine 'hipkernel:flydsl_*' --exclude-engine 'hipkernel:flydsl_rmsnorm*'
+dnn-benchmark -g 'graphs/*.json' --engine 'hipkernel:Gfx*Attention*'
+```
+
+Each glob expands in engine name order. An inclusion glob with no match
+stops the run with exit code 2 and names the pattern. If a glob overlaps
+another selection, the tool keeps the first match. If the matches specify
+different plugin paths or knob settings, the run stops with exit code 2.
+`run.config.engine_filter` records the expanded IDs before exclusions.
+
 To list the engine names and IDs of a plugin directory, run
 `hipdnn_list_engines --plugin-dir <dir>`.
 
-`--exclude-engine` accepts a comma list of the same name and ID forms.
-Repeat it to add more engines. Duplicate IDs are removed in first-seen order.
+`--exclude-engine` accepts the same forms. Repeat it to add more engines.
+The tool removes duplicate IDs in first-seen order.
 An excluded engine is not built, timed, tuned or profiled. It adds no result
 row. Other runtimes are not affected. The run records the IDs in
 `run.config.excluded_engines`.
 
-The same engine cannot appear in both `--engine` and `--exclude-engine`,
-even when one uses a name and the other uses an ID. The run stops with exit
-code 2. An exclusion that no loaded plugin provides also stops with exit
-code 2. With multiple plugin paths, any one of them can provide the engine.
+An exclusion glob with no match does nothing. An exact exclusion that no
+loaded plugin provides stops the run with exit code 2. With multiple plugin
+paths, any one of them can provide the engine.
+
+An engine cannot be in both lists as an exact selector, even if one uses its
+name and the other uses its ID. When either match comes from a glob, the
+exclusion takes precedence.
 
 ```bash
 dnn-benchmark -g graphs/sample_conv_fwd.json \
@@ -1078,22 +1097,36 @@ differences:
 | `version` | none. Must be `1` when present. |
 | `graphs` (list of paths) | `--graph`. A `s3://` entry stays as written. |
 | `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
-| `exclude_engine` (list of engine name or ID strings, with optional commas) | `--exclude-engine` |
+| `exclude_engine` (list of engine names, IDs or globs, with optional commas) | `--exclude-engine` |
+| `[[engines]]` tables with `id` and optional `plugin_path` and `knobs` | `--engine`, `--plugin-path` and per-entry knob settings |
 | `synthetic_op`, `synthetic_size` (lists of strings, with optional commas) | `--synthetic-op`, `--synthetic-size` |
-| `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
 
 `sample_configs/config.toml.example` lists every key. An unknown key, a
 wrong type or a value outside the choices stops the run with exit code 2.
 
 Rules for `[[engines]]`:
 
-- `id` is an engine name, a decimal ID or a `"0x..."` hex ID.
+- `id` is an engine name, a decimal ID, a `"0x..."` hex ID or a case-sensitive glob.
 - If one entry sets `plugin_path`, every entry must set it, and the top-level
   `plugin_path` must be unset.
+- An entry applies its `plugin_path` and `knobs` to each engine it matches.
+  Use integers, finite floats or strings for knob values. Quote knob names
+  that contain dots. CLI `--knob` overrides those settings by knob name.
+  Config engine knobs cannot be used with `--sweep-knobs`.
 - `--engine` or `--plugin-path` on the command line replaces the whole engine
   list. A top-level `plugin_path` stays when you give only `--engine`.
 - `--engine` replaces `exclude_engine` from the config file. An explicit
-  `--exclude-engine` still applies and must not overlap `--engine`.
+  `--exclude-engine` still applies.
+
+```toml
+exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
+
+[[engines]]
+id = "hipkernel:flydsl_*"
+
+[[engines]]
+id = "hipkernel:Gfx*Attention*"
+```
 
 ## Output
 

@@ -55,9 +55,9 @@ the keys below.
 |---|---|---|
 | `runtime` | string | The first selected runtime: `hipdnn`, `pytorch`, `cudnn`, `rocke`, `aiter`, or `synthetic`. |
 | `runtimes` | array of string or null | Every selected runtime in run order, for example `["hipdnn", "rocke"]` for `--runtime hipdnn,rocke`. `null` in files written before this key. |
-| `engine_filter` | array of string or null | `--engine` selections as hex engine IDs (same format as `engine.id`). `null` means all discovered engines. |
+| `engine_filter` | array of string or null | Explicit selections as hex engine IDs, after glob expansion but before exclusions. `null` means all discovered engines. |
 | `excluded_engines` | array of string or null | Unique excluded hipDNN engine IDs in hex, in first-seen order. `null` when none were excluded. Files written before this key do not have it; read it as `null`. |
-| `plugin_paths` | array of string or null | Plugin directories. `null` for `--runtime pytorch`, `--runtime aiter` and `--runtime pytorch,aiter`. With `--runtime rocke`, the directories whose rocKE descriptors give the variant rows. |
+| `plugin_paths` | array of string or null | Plugin directories or libraries. Multiple paths for hipDNN follow `engine_filter` after glob expansion. With `--runtime rocke`, the directories supply rocKE descriptors. `null` if no paths apply. |
 | `warmup_iters` | int | `--warmup`. |
 | `iters` | int | `--iters` (minimum timed iterations). |
 | `min_time_ms` | float | `--min-time-ms`. `0` means exactly `iters` samples. |
@@ -68,6 +68,7 @@ the keys below.
 | `input_recipe` | string | `--input-recipe` (`centered`, `llm`, `heavy_tail`, `legacy`, or `zeros`); `synthetic` for the built-in generator. |
 | `input_recipe_version` | int | Version of the input-generation recipe implementation. |
 | `knobs` | object or null | Explicit `--knob` settings applied to hipDNN engines, or `null`. |
+| `engine_knobs` | array of object or null entries, or null | TOML `[[engines]].knobs` maps in `engine_filter` order after glob expansion. `null` when no entry supplies knobs. CLI `knobs` override these maps by key. |
 | `sweep_knobs` | bool | `--sweep-knobs`. |
 | `validate` | string or null | Reference runtime (`pytorch`), or `null` when validation is off. |
 | `rtol` | float or null | `--rtol` as given. When both `rtol` and `atol` are `null`, validation uses dtype-aware defaults. When only one is given, it also sets the other, which stays `null` here; each row's `correctness.rtol` and `correctness.atol` hold the values a comparison applied (see [correctness](#correctness) for rows where none ran). |

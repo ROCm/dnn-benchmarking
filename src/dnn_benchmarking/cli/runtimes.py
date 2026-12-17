@@ -5,12 +5,19 @@
 
 import importlib.util
 from contextlib import ExitStack
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..common import torch_support
+from ..common.engine_ids import loaded_engine_names
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
-from ..config.benchmark_config import ReferenceProviderName, RuntimeName, SuiteConfig
+from ..config.benchmark_config import (
+    EngineSelection,
+    ReferenceProviderName,
+    RuntimeName,
+    SuiteConfig,
+)
 from ..execution.pytorch_dispatch import preload_torch
 from ..execution.pytorch_worker import PyTorchWorker, isolate_pytorch
 from ..execution.worker_process import WorkerError
@@ -79,9 +86,7 @@ def start_runtime(
     planners: List[GraphPlanner] = []
     for runtime in config.runtimes:
         if runtime is RuntimeName.HIPDNN:
-            handle = _create_hipdnn_handle(config, hipdnn, load_error)
-            if handle is not None:
-                resources.callback(hipdnn.destroy_handle, handle)
+            handle = _create_hipdnn_handle(config, hipdnn, load_error, resources)
             planners.append(hipdnn_planner(handle, prime_once=config.fast))
         elif runtime is RuntimeName.CUDNN:
             planners.append(_start_cudnn(reporter, resources))
@@ -225,7 +230,10 @@ def _load_hipdnn_bindings() -> tuple[Any, Optional[Exception]]:
 
 
 def _create_hipdnn_handle(
-    config: SuiteConfig, hipdnn: Any, load_error: Optional[Exception]
+    config: SuiteConfig,
+    hipdnn: Any,
+    load_error: Optional[Exception],
+    resources: ExitStack,
 ) -> Any:
     """Create the shared hipDNN handle; None when plugin paths are per engine.
 
@@ -242,26 +250,67 @@ def _create_hipdnn_handle(
         raise RuntimeStartupError(
             f"hipDNN handle creation failed: {load_error}"
         ) from load_error
+
+    requested = config.engine_selections_for(config.engine_filter or [])
+    scoped_paths = len(config.plugin_paths or ()) > 1
+    exclusions = {
+        selector: [selector] if isinstance(selector, int) else []
+        for selector in config.excluded_engines or ()
+    }
+    exclusion_globs = {e: ids for e, ids in exclusions.items() if isinstance(e, str)}
+    unresolved = [e for e in exclusions if isinstance(e, int)]
+    picked: List[EngineSelection[int]] = []
+    glob_ids: set[int] = set()
+
+    def resolve(handle: Any, selections: List[EngineSelection[int | str]]) -> None:
+        nonlocal unresolved
+        exact = [s.engine_id for s in selections if isinstance(s.engine_id, int)]
+        path = selections[0].plugin_path if scoped_paths else None
+        _check_engines_loaded(hipdnn, [handle], exact, plugin_path=path)
+        unresolved = _missing_engines([handle], unresolved)
+        catalog = []
+        if len(exact) != len(selections) or exclusion_globs:
+            try:
+                catalog = sorted(loaded_engine_names(handle))
+            except (AttributeError, OSError, RuntimeError) as e:
+                raise RuntimeStartupError(
+                    f"Cannot enumerate loaded hipDNN engines: {e}"
+                ) from e
+            for pattern, ids in exclusion_globs.items():
+                ids.extend(e for name, e in catalog if fnmatchcase(name, pattern))
+        for selection in selections:
+            selector = selection.engine_id
+            if isinstance(selector, int):
+                ids = [selector]
+            else:
+                ids = [e for name, e in catalog if fnmatchcase(name, selector)]
+                if not ids:
+                    path = selection.plugin_path
+                    source = f" from {path}" if path is not None else ""
+                    raise RuntimeStartupError(
+                        f"--engine: glob {selector!r} matches no engine in loaded plugins{source}",
+                        exit_code=2,
+                    )
+                glob_ids.update(ids)
+            picked.extend(
+                EngineSelection(e, selection.plugin_path, selection.knobs) for e in ids
+            )
+
+    handle = None
     try:
-        if config.plugin_paths is not None and len(config.plugin_paths) > 1:
-            # The runner creates one handle per engine/plugin pair; check each
-            # pair now so a bad engine or directory fails before any graph.
-            unresolved = list(config.excluded_engines or ())
-            for selection in config.engine_selections_for(config.engine_filter):
+        if scoped_paths:
+            for selection in requested:
                 set_plugin_path(hipdnn, selection.plugin_path)
                 probe = hipdnn.Handle()
                 try:
-                    _check_engines_loaded(
-                        hipdnn, [probe], [selection.engine_id], selection.plugin_path
-                    )
-                    unresolved = _missing_engines([probe], unresolved)
+                    resolve(probe, [selection])
                 finally:
                     hipdnn.destroy_handle(probe)
-            if unresolved:
-                _check_engines_loaded(hipdnn, [], unresolved, option="--exclude-engine")
-            return None
-        set_plugin_path(hipdnn, config.plugin_path)
-        handle = hipdnn.Handle()
+        else:
+            set_plugin_path(hipdnn, config.plugin_path)
+            handle = hipdnn.Handle()
+            resources.callback(hipdnn.destroy_handle, handle)
+            resolve(handle, requested)
     except ImportError as e:
         raise RuntimeStartupError(
             f"hipdnn_frontend is not importable ({e}); install the hipDNN "
@@ -269,13 +318,47 @@ def _create_hipdnn_handle(
         ) from e
     except (OSError, RuntimeError) as e:
         raise RuntimeStartupError(f"hipDNN handle creation failed: {e}") from e
-    if config.engine_filter is not None:
-        _check_engines_loaded(hipdnn, [handle], config.engine_filter)
-    if config.excluded_engines:
-        _check_engines_loaded(
-            hipdnn, [handle], config.excluded_engines, option="--exclude-engine"
+    _check_engines_loaded(hipdnn, [], unresolved, option="--exclude-engine")
+    if config.excluded_engines is not None:
+        config.excluded_engines = list(
+            dict.fromkeys(e for ids in exclusions.values() for e in ids)
         )
+    if config.engine_filter is not None:
+        config.resolved_engine_selections = _deduplicate_glob_matches(
+            hipdnn, picked, glob_ids
+        )
+        if config.fast and len(config.resolved_engine_selections) != 1:
+            raise RuntimeStartupError(
+                "--fast requires exactly one --engine match", exit_code=2
+            )
     return handle
+
+
+def _deduplicate_glob_matches(
+    hipdnn: Any, selections: List[EngineSelection[int]], glob_ids: set[int]
+) -> List[EngineSelection[int]]:
+    if not glob_ids:
+        return selections
+    unique = []
+    seen = {}
+    for selection in selections:
+        engine_id = selection.engine_id
+        if engine_id in glob_ids:
+            key = (
+                selection.plugin_path,
+                {k: (type(v), v) for k, v in (selection.knobs or {}).items()},
+            )
+            if engine_id in seen:
+                if seen[engine_id] != key:
+                    raise RuntimeStartupError(
+                        f"--engine: glob overlaps a selection with different settings for "
+                        f"{_engine_label(hipdnn, engine_id)}",
+                        exit_code=2,
+                    )
+                continue
+            seen[engine_id] = key
+        unique.append(selection)
+    return unique
 
 
 def _check_plugin_paths(config: SuiteConfig) -> None:

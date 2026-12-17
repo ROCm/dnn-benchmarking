@@ -293,3 +293,46 @@ def test_hipdnn_cli_records_gpu_kernels(
         assert len(dispatch["kernels"]) == len(set(dispatch["kernels"]))
         assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
         assert any(not name.startswith("__amd_rocclr_") for name in dispatch["kernels"])
+
+
+@pytest.mark.gpu
+def test_cli_runs_loaded_miopen_engines_from_glob(
+    hipdnn, plugin_path_cli_args: List[str], tmp_path: Path
+) -> None:
+    output = tmp_path / "results.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dnn_benchmarking",
+            "-g",
+            str(GRAPHS_DIR / "sample_conv_fwd.json"),
+            "-e",
+            "MIOPEN*",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
+            "-o",
+            str(output),
+            *plugin_path_cli_args,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=PROJECT_ROOT,
+        env=profiler_child_env(),
+        timeout=600,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    data = json.loads(output.read_text())
+    rows = data["graphs"][0]["results"]
+    assert all(row["engine"]["name"].startswith("MIOPEN") for row in rows)
+    assert any(
+        row["engine"]["name"] == "MIOPEN_ENGINE" and row["verdict"] == "unchecked"
+        for row in rows
+    )
+    assert data["run"]["config"]["engine_filter"] == [
+        row["engine"]["id"] for row in rows
+    ]

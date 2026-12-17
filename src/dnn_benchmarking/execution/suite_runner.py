@@ -40,6 +40,7 @@ from ..common.exceptions import (
 )
 from ..config.benchmark_config import (
     AiterRows,
+    EngineSelection,
     PyTorchSdpaBackendName,
     ReferencePrecision,
     RuntimeName,
@@ -1662,11 +1663,10 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
         reporter: Reporter,
     ) -> RuntimePlan:
         message = None
-        if config.engine_filter is not None:
-            # Explicit --engine is a selection, not a post-discovery filter.
-            # Keep the caller's order so per-engine plugin paths are
-            # deterministic.
-            engine_ids = list(config.engine_filter)
+        if config.resolved_engine_selections is not None:
+            selections = config.resolved_engine_selections
+        elif config.engine_filter is not None:
+            selections = config.engine_selections_for(config.engine_filter)
         else:
             try:
                 # SuiteConfig requires --engine with several plugin paths, so
@@ -1682,23 +1682,19 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 return RuntimePlan(
                     "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
                 )
+            selections = config.engine_selections_for(engine_ids)
         excluded = set(config.excluded_engines or ())
-        filtered_ids = [
-            engine_id for engine_id in engine_ids if engine_id not in excluded
-        ]
-        if engine_ids and not filtered_ids:
+        included = [s for s in selections if s.engine_id not in excluded]
+        if selections and not included:
             message = "all applicable engines excluded by --exclude-engine"
-        engine_ids = filtered_ids
-        selections = config.engine_selections_for(engine_ids)
+        engine_ids = [s.engine_id for s in included]
         return RuntimePlan(
             "hipdnn",
             engine_ids=engine_ids,
             rows=lambda ctx: [
                 row
-                for s in selections
-                for row in _run_engine_selection(
-                    ctx, handle, primer, s.engine_id, s.plugin_path
-                )
+                for selection in included
+                for row in _run_engine_selection(ctx, handle, primer, selection)
             ],
             message=message,
             needs_inputs=bool(engine_ids) or config.validation.enabled,
@@ -1711,10 +1707,10 @@ def _run_engine_selection(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
-    plugin_path: Optional[Path],
+    selection: EngineSelection[int],
 ) -> List[ProviderEngineResult]:
     """Run an engine selection and release any plugin-scoped handle."""
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
     owned_handle = handle is None
     hipdnn = None
     if owned_handle:
@@ -1740,7 +1736,7 @@ def _run_engine_selection(
                 )
             ]
     try:
-        return _measure_engine_selection(ctx, handle, primer, engine_id, plugin_path)
+        return _measure_engine_selection(ctx, handle, primer, selection)
     finally:
         if owned_handle:
             hipdnn.destroy_handle(handle)
@@ -1750,9 +1746,9 @@ def _measure_engine_selection(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
-    plugin_path: Optional[Path],
+    selection: EngineSelection[int],
 ) -> List[ProviderEngineResult]:
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
     name, version = _engine_identity(handle, engine_id)
 
     def run(label: str = name, **kwargs: Any) -> ProviderEngineResult:
@@ -1763,6 +1759,8 @@ def _measure_engine_selection(
 
     if not ctx.config.sweep_knobs:
         knobs = ctx.config.knobs
+        if selection.knobs:
+            knobs = selection.knobs | (knobs or {})
         return [
             _report_row(
                 ctx.reporter,
