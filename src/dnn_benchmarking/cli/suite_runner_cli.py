@@ -11,8 +11,9 @@ import threading
 import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
@@ -137,6 +138,9 @@ def run_suite_cli(
         return 2
 
     output_path: Optional[Path] = args.output
+    if config.runtime is RuntimeName.SYNTHETIC and graph_paths:
+        reporter.error("--runtime synthetic does not accept graph inputs")
+        return 2
     if output_path is not None:
         problem = _output_problem(output_path)
         if problem:
@@ -170,6 +174,26 @@ def run_suite_cli(
     # exit path, while the selection state that ``cli.main`` owns still
     # exists.
     with ExitStack() as resources:
+        if config.runtime is RuntimeName.SYNTHETIC:
+            from ..execution.synthetic_executor import SyntheticExecutor
+            from ..execution.synthetic_kernels import select_specs
+
+            try:
+                executor = SyntheticExecutor(config, resources)
+            except (ExecutionError, OSError) as e:
+                reporter.error(str(e))
+                return 1
+            specs = select_specs(config.synthetic_op, config.synthetic_size)
+            items = ((spec.graph_name, partial(executor.run, spec)) for spec in specs)
+            return _run_items(
+                items,
+                len(specs),
+                config,
+                output_path,
+                reporter,
+                argv or list(sys.argv),
+                collect_environment_info(native_device=executor.device_identity),
+            )
         _report_selection_state(config, reporter)
         if config.fast:
             reporter.info("--fast: one process, one handle for every graph")
@@ -232,6 +256,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         or config.validation.provider is ReferenceProviderName.PYTORCH
     )
     metrics = config.metrics
+    synthetic = config.runtime is RuntimeName.SYNTHETIC
     return {
         "runtime": config.runtime.value,
         "runtimes": [r.value for r in config.runtimes],
@@ -257,8 +282,8 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "rotate_buffers": config.rotate_buffers,
         "timing_block": config.timing_block,
         "seed": config.seed,
-        "input_recipe": config.input_recipe,
-        "input_recipe_version": INPUT_RECIPE_VERSION,
+        "input_recipe": "synthetic" if synthetic else config.input_recipe,
+        "input_recipe_version": 1 if synthetic else INPUT_RECIPE_VERSION,
         "knobs": dict(config.knobs) if config.knobs else None,
         "sweep_knobs": config.sweep_knobs,
         "validate": (
@@ -271,7 +296,11 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         ),
         "oracle": config.oracle,
         "autotune": config.autotune,
-        "benchmark_work_dir": str(work_dir(config.benchmark_work_dir)),
+        "benchmark_work_dir": (
+            str(work_dir(config.benchmark_work_dir))
+            if config.benchmark_work_dir or not synthetic
+            else None
+        ),
         "fresh_state": config.fresh_state,
         "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
@@ -280,6 +309,8 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "aiter_rows": (
             config.aiter_rows.value if RuntimeName.AITER in config.runtimes else None
         ),
+        "synthetic_op": list(dict.fromkeys(config.synthetic_op)) or None,
+        "synthetic_size": list(dict.fromkeys(config.synthetic_size)) or None,
         "metrics": metrics.basic,
         "profiling": {
             "pmc": metrics.pmc_set,
@@ -334,8 +365,24 @@ def _run_suite(
     """Run every graph, writing results as it goes; return the exit code."""
     environment = collect_environment_info()
     environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    items = (
+        (path.stem, partial(_run_one_graph, path, run_graph)) for path in graph_paths
+    )
+    return _run_items(
+        items, len(graph_paths), config, output_path, reporter, argv, environment
+    )
+
+
+def _run_items(
+    items: Iterable[tuple[str, Callable[[], GraphResult]]],
+    total: int,
+    config: SuiteConfig,
+    output_path: Optional[Path],
+    reporter: Reporter,
+    argv: List[str],
+    environment: Dict[str, Any],
+) -> int:
     run_config = _run_config(config)
-    total = len(graph_paths)
     reporter.print_suite_header(environment, run_config, total)
     suite = SuiteResult(
         run=RunInfo(started_at=_now(), argv=argv, config=run_config),
@@ -363,9 +410,9 @@ def _run_suite(
     disarm_watchdog = _arm_sigterm_watchdog()
     try:
         last_write = time.monotonic()
-        for i, graph_path in enumerate(graph_paths, start=1):
-            reporter.graph_start(i, total, graph_path.stem)
-            gr = _run_one_graph(graph_path, run_graph)
+        for i, (name, run_one) in enumerate(items, start=1):
+            reporter.graph_start(i, total, name)
+            gr = run_one()
             suite.graphs.append(gr)
             reporter.print_graph_table(gr)
             if time.monotonic() - last_write >= WRITE_INTERVAL_S:

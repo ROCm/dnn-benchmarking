@@ -37,6 +37,7 @@ class RuntimeName(str, Enum):
     CUDNN = "cudnn"
     ROCKE = "rocke"
     AITER = "aiter"
+    SYNTHETIC = "synthetic"
 
 
 #: Options that only some runtimes honour. An option is accepted when at least
@@ -65,6 +66,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     # --plugin-path locates the shipped rocKE descriptors.
     RuntimeName.ROCKE: frozenset({"--plugin-path", "--validate pytorch"}),
     RuntimeName.AITER: frozenset({"--validate pytorch"}),
+    RuntimeName.SYNTHETIC: frozenset({"--synthetic-op", "--synthetic-size"}),
 }
 
 
@@ -514,6 +516,8 @@ class SuiteConfig:
     #: The AITER rows of each graph; ``aiter:auto`` in ``--runtime`` selects
     #: :attr:`AiterRows.AUTO`.
     aiter_rows: AiterRows = field(init=False)
+    synthetic_op: Tuple[str, ...] = ()
+    synthetic_size: Tuple[str, ...] = ()
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "SuiteConfig":
@@ -577,6 +581,8 @@ class SuiteConfig:
             oracle_timeout_s=args.oracle_timeout,
             fast=args.fast,
             stall_gate=args.stall_gate,
+            synthetic_op=tuple(getattr(args, "synthetic_op", None) or ()),
+            synthetic_size=tuple(getattr(args, "synthetic_size", None) or ()),
         )
 
     def __post_init__(self) -> None:
@@ -626,6 +632,25 @@ class SuiteConfig:
         except ValueError as e:
             raise ValueError(f"--runtime {e}") from e
         self.runtime = self.runtimes[0]
+        if RuntimeName.SYNTHETIC in self.runtimes:
+            if len(self.runtimes) != 1:
+                raise ValueError(
+                    "--runtime synthetic cannot be combined with other runtimes"
+                )
+            unsupported = [
+                ("--fresh-state", self.fresh_state),
+                (
+                    "--pytorch-sdpa-backend",
+                    self.pytorch_sdpa_backend != PyTorchSdpaBackendName.DEFAULT,
+                ),
+                ("--pytorch-rocm-fa-library", self.pytorch_rocm_fa_library is not None),
+                ("--input-recipe", self.input_recipe != "centered"),
+            ]
+            flags = [flag for flag, present in unsupported if present]
+            if flags:
+                raise ValueError(
+                    f"{', '.join(flags)} not supported with --runtime synthetic"
+                )
         if self.oracle and self.autotune:
             # --autotune sets HIPDNN_FORCE_BENCHMARKING=1, which providers apply
             # over the knob, so the OOTB plan would be tuned too.
@@ -671,6 +696,8 @@ class SuiteConfig:
             ("--autotune", self.autotune),
             ("--oracle", self.oracle),
             ("--plugin-path", self.plugin_paths is not None),
+            ("--synthetic-op", bool(self.synthetic_op)),
+            ("--synthetic-size", bool(self.synthetic_size)),
             (
                 "--validate pytorch",
                 self.validation.provider is ReferenceProviderName.PYTORCH,

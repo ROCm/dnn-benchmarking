@@ -131,6 +131,7 @@ jobs:
       - name: Install test extras and run full suite on hardware
         env:
           DNN_BENCH_WORKSPACE: ${{ github.workspace }}/.ci-gpu-workspace
+          DNN_BENCH_REQUIRE_SYNTHETIC_GPU: "1"
         run: |
           source .ci-gpu-workspace/.venv/bin/activate
           pip install -e ".[test]"

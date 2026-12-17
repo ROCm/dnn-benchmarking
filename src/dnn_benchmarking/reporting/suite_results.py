@@ -64,6 +64,8 @@ RUN_CONFIG_KEYS = (
     "pytorch_rocm_fa_library",
     "pytorch_dispatch",
     "aiter_rows",
+    "synthetic_op",
+    "synthetic_size",
     "metrics",
     "profiling",
 )
@@ -572,13 +574,14 @@ class GraphResult:
     """
 
     graph_name: str
-    graph_path: str
+    graph_path: Optional[str]
     results: List[ProviderEngineResult]
-    engine_ids: List[int] = field(default_factory=list)
+    engine_ids: List[Union[int, str]] = field(default_factory=list)
     graph_id: Optional[str] = None
     error: Optional[str] = None
     message: Optional[str] = None
     input_fingerprint: Optional[str] = None
+    operation: Optional[str] = None
 
     @property
     def status(self) -> Literal["ok", "no_engines", "error"]:
@@ -595,6 +598,7 @@ class GraphResult:
             "graph_id": self.graph_id,
             "graph_name": self.graph_name,
             "graph_path": self.graph_path,
+            "operation": self.operation,
             "status": self.status,
             "error": self.error,
             "message": self.message,
