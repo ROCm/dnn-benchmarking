@@ -16,7 +16,7 @@ def engine_name_id(name: str) -> int:
     return value - (1 << 64) if value >= 1 << 63 else value
 
 
-def loaded_engine_names(hipdnn: Any, handle: Any) -> list[tuple[str, int]]:
+def loaded_engine_names(handle: Any) -> list[tuple[str, int]]:
     """Read the loaded engine catalog through the frontend's backend library."""
     if sys.platform == "win32":
         kernel32 = ctypes.WinDLL("kernel32")
@@ -28,7 +28,8 @@ def loaded_engine_names(hipdnn: Any, handle: Any) -> list[tuple[str, int]]:
             raise RuntimeError("hipdnn_backend.dll is not loaded")
         backend = ctypes.CDLL(None, handle=backend_handle)
     else:
-        backend = ctypes.CDLL(hipdnn.__file__)
+        extension = sys.modules[type(handle).__module__]
+        backend = ctypes.CDLL(extension.__file__)
 
     size_ptr = ctypes.POINTER(ctypes.c_size_t)
     get_count = backend.hipdnnGetEngineCount_ext

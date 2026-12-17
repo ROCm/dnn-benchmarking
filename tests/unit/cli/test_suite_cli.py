@@ -672,7 +672,7 @@ def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None, names=None) -> li
     monkeypatch.setattr(
         runtimes,
         "loaded_engine_names",
-        lambda frontend, handle: [(names[e], e) for e in handle.loaded],
+        lambda handle: [(names[e], e) for e in handle.loaded],
     )
     return calls
 

@@ -271,7 +271,7 @@ def _create_hipdnn_handle(
         catalog = []
         if len(exact) != len(selections) or exclusion_globs:
             try:
-                catalog = sorted(loaded_engine_names(hipdnn, handle))
+                catalog = sorted(loaded_engine_names(handle))
             except (AttributeError, OSError, RuntimeError) as e:
                 raise RuntimeStartupError(
                     f"Cannot enumerate loaded hipDNN engines: {e}"
