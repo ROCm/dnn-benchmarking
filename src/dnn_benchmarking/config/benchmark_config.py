@@ -686,6 +686,11 @@ class SuiteConfig:
             raise ValueError("--knob requires --engine")
         if self.knobs and self.sweep_knobs:
             raise ValueError("--knob cannot be combined with --sweep-knobs")
+        if self.engine_knobs is not None and (
+            self.engine_filter is None
+            or len(self.engine_knobs) != len(self.engine_filter)
+        ):
+            raise ValueError("Config engine knob entry count must match --engine count")
         if self.engine_knobs and self.sweep_knobs:
             raise ValueError(
                 "Config engine knobs cannot be combined with --sweep-knobs"

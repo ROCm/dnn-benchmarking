@@ -976,9 +976,9 @@ The tool does the following:
 
 Requirements and limits:
 
-- Exactly one `--engine`, and a `--plugin-path` that names one plugin
-  library file. A directory, two engines or no engine stop the run with exit
-  code 2.
+- Give one `--engine` selector and a `--plugin-path` that names one plugin
+  library file. The selector must match exactly one engine. A directory
+  path or a selector with zero or multiple matches gives exit code 2.
 - The hipDNN runtime only. These options stop the run with exit code 2:
   `--validate`, `--oracle`, `--pmc`, `--trace`, `--perf`, `--roofline` and a
   `--runtime` other than `hipdnn`. `--autotune`, `--fresh-state` and

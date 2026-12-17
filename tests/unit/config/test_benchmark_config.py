@@ -187,6 +187,19 @@ class TestSuiteConfigValidation:
         with pytest.raises(ValueError, match=flag):
             SuiteConfig(**kwargs)
 
+    @pytest.mark.parametrize(
+        ("engines", "knobs"),
+        [
+            (None, [{"tile": 1}]),
+            ([1, 2], [{"tile": 1}]),
+            ([1], [{"tile": 1}, None]),
+            ([1], []),
+        ],
+    )
+    def test_engine_knob_entries_must_match_engine_count(self, engines, knobs):
+        with pytest.raises(ValueError):
+            SuiteConfig(engine_filter=engines, engine_knobs=knobs)
+
     def test_max_iters_below_iters_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="max_iters must be >= iters"):
             TimingPolicy(iters=5, max_iters=4)
