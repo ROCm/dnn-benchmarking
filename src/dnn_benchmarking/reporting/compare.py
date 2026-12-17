@@ -494,9 +494,9 @@ def compare(
         row_pairs: Iterable[Tuple[Optional[dict], Optional[dict]]]
         try:
             if hipdnn_vs_pytorch:
-                ra = _pick(
-                    ga, "best", metric, allow_mismatch=allow_mismatch
-                ) or next(iter(ga["results"]), None)
+                ra = _pick(ga, "best", metric, allow_mismatch=allow_mismatch) or next(
+                    iter(ga["results"]), None
+                )
                 if by == "default":
                     rows_b = [_default(gb, b["run"]["config"])]
                 elif by == "best":
