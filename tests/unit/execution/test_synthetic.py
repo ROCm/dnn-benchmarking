@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from hypothesis import given, settings, strategies as st
 import pytest
 
-from dnn_benchmarking.cli import suite_runner_cli
+from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import main
 from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.execution import pytorch_dispatch
@@ -336,7 +336,7 @@ def test_native_cli_catalog_and_compile_cache(
     def reject_kernel_capture(*args, **kwargs):
         pytest.fail("synthetic runtime must not start Torch or Kineto")
 
-    monkeypatch.setattr(suite_runner_cli, "preload_torch", reject_kernel_capture)
+    monkeypatch.setattr(runtimes, "preload_torch", reject_kernel_capture)
     monkeypatch.setattr(pytorch_dispatch, "profile_launch", reject_kernel_capture)
     monkeypatch.setattr(builtins, "__import__", import_without_frameworks)
     rtc, native = _install(monkeypatch, backend)
