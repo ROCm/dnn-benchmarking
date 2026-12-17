@@ -20,8 +20,8 @@ measures it. The code is `src/dnn_benchmarking/execution/timing.py`
 
 ## What `kernel_med` measures
 
-The default mode is `staged`. Each timed iteration does these steps on the
-execution stream:
+When staging is available, the default mode is `staged`. Each timed
+iteration does these steps on the execution stream:
 
 1. Arm a stall gate. The stream stops at the gate.
 2. Record the start event.
@@ -49,6 +49,10 @@ The synthetic runtime uses native HIP or CUDA events without framework bindings.
 A GPU gate polls mapped host memory until release or a 250 ms deadline.
 The cache sweep, input fill, and gate start occur outside the device event span.
 
+For hipDNN, the selected engine must also advertise
+`SUPPORTS_GRAPH_CAPTURE`. The benchmark uses this note to determine whether
+it can queue work on a stalled stream. It does not capture a graph.
+
 When staging is not available, the tool uses `events` mode and records the
 reason in `timing.fallback_reason`:
 
@@ -58,6 +62,8 @@ reason in `timing.fallback_reason`:
 | `CUDA stall gate unavailable: ...` | CUDA bindings, capability, module loading or signal allocation are unavailable. |
 | `hipdnn_frontend is missing staging bindings: ...` | An old `hipdnn_frontend` (for example, one without `HipStallGate.timed_out`). |
 | `device does not support hipStreamWaitValue32` | The device or driver has no stream wait-value support. |
+| `engine does not advertise SUPPORTS_GRAPH_CAPTURE; ...` | The selected hipDNN engine does not report the note. |
+| `could not query SUPPORTS_GRAPH_CAPTURE; ...` | The hipDNN binding cannot read the selected engine's notes. |
 | `host sync in enqueue: ...` | The PyTorch graph reads a device value on the host. A stalled stream would then never complete. |
 | `stall gate failed in this graph; every row remeasured unstalled` | See below. |
 | `another row in this graph fell back to events; every row remeasured in events mode` | One row on the graph fell back to `events` mode, so every row on that graph was remeasured in `events` mode. |
@@ -76,6 +82,11 @@ rows share one timing mode. Rows that did not fail their own probe record
 
 These cases can still produce different modes:
 
+- A hipDNN engine without the graph capture note uses `events` without
+  forcing other rows to rerun. The output warns about host launch gaps
+  and does not rank event-timed rows against staged rows.
+  `compare --by best` also excludes mixed graphs for the kernel metric unless
+  you pass `--allow-mismatch`. Use `compare --by engine` for like-for-like rows.
 - On ROCm, the tuned child can use a different mode than the OOTB plan.
   The oracle verdict is then `mixed-timing`. On CUDA, this triggers a
   graph-wide `events` rerun, including the tuned search.

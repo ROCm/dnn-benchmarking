@@ -162,8 +162,17 @@ def _stat(row: Dict[str, Any], metric: str) -> Tuple[Optional[float], Optional[f
     return median, (p75 - p25) / median
 
 
+class _MixedBestTiming(ValueError):
+    """No best kernel time can be picked from unlike event spans."""
+
+
 def _pick(
-    graph: Dict[str, Any], by: str, metric: str, *, tuned: bool = False
+    graph: Dict[str, Any],
+    by: str,
+    metric: str,
+    *,
+    tuned: bool = False,
+    allow_mismatch: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Row to compare for ``best``/``ref``: fastest usable positive-median row.
 
@@ -187,6 +196,16 @@ def _pick(
         r for r in eligible if (ms := _stat(r, metric)[0]) is not None and ms > 0
     ]
     if positive:
+        if by == "best" and metric == "kernel" and not allow_mismatch:
+            modes, launches = set(), set()
+            for row in positive:
+                mode, _, launch = _timing_meta(row)
+                if mode is not None:
+                    modes.add(mode)
+                if launch is not None:
+                    launches.add(launch)
+            if len(modes) > 1 or len(launches) > 1:
+                raise _MixedBestTiming
         return min(positive, key=lambda r: _stat(r, metric)[0])
 
     nonpositive = [r for r in eligible if _stat(r, metric)[0] is not None]
@@ -473,28 +492,56 @@ def compare(
 
         kind = "ref" if by == "ref" else "engine"
         row_pairs: Iterable[Tuple[Optional[dict], Optional[dict]]]
-        if hipdnn_vs_pytorch:
-            ra = _pick(ga, "best", metric) or next(iter(ga["results"]), None)
-            if by == "default":
-                rows_b = [_default(gb, b["run"]["config"])]
-            elif by == "best":
-                rows_b = [_pick(gb, by, metric, tuned=mode == "tuned")]
+        try:
+            if hipdnn_vs_pytorch:
+                ra = _pick(
+                    ga, "best", metric, allow_mismatch=allow_mismatch
+                ) or next(iter(ga["results"]), None)
+                if by == "default":
+                    rows_b = [_default(gb, b["run"]["config"])]
+                elif by == "best":
+                    rows_b = [
+                        _pick(
+                            gb,
+                            by,
+                            metric,
+                            tuned=mode == "tuned",
+                            allow_mismatch=allow_mismatch,
+                        )
+                    ]
+                else:
+                    rows_b = gb["results"] or [None]
+                row_pairs = ((ra, rb) for rb in rows_b)
+            elif by == "engine":
+                row_pairs = _same_engine_pairs(ga, gb)
+            elif by == "default":
+                row_pairs = [
+                    (_default(ga, a["run"]["config"]), _default(gb, b["run"]["config"]))
+                ]
             else:
-                rows_b = gb["results"] or [None]
-            row_pairs = ((ra, rb) for rb in rows_b)
-        elif by == "engine":
-            row_pairs = _same_engine_pairs(ga, gb)
-        elif by == "default":
-            row_pairs = [
-                (_default(ga, a["run"]["config"]), _default(gb, b["run"]["config"]))
-            ]
-        else:
-            row_pairs = [
-                (
-                    _pick(ga, by, metric, tuned=mode == "tuned"),
-                    _pick(gb, by, metric, tuned=mode == "tuned"),
-                )
-            ]
+                row_pairs = [
+                    (
+                        _pick(
+                            ga,
+                            by,
+                            metric,
+                            tuned=mode == "tuned",
+                            allow_mismatch=allow_mismatch,
+                        ),
+                        _pick(
+                            gb,
+                            by,
+                            metric,
+                            tuned=mode == "tuned",
+                            allow_mismatch=allow_mismatch,
+                        ),
+                    )
+                ]
+        except _MixedBestTiming:
+            pair = _pair(name, None, None, metric, threshold)
+            pair.label = "mixed timing or launch modes within a run"
+            pairs.append(pair)
+            continue
         for ra, rb in row_pairs:
             if ra is not None and rb is not None and metric == "kernel":
                 _, ta, _ = _timing_meta(ra)
