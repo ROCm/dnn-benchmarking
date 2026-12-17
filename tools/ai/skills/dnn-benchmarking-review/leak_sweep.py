@@ -5,12 +5,14 @@ Usage: leak_sweep.py [--output] [--terms FILE] FILE [FILE ...]
 
 Reads leak-patterns.txt (regexes) beside this script. Without --output every match is a hit: use
 that for a PR's diff and text. --output also reads leak-allow.txt (tokens that are not hits), for
-review output and PR-body drafts this skill writes. --terms names a file of private words
-(case-insensitive, one per line) kept outside the repository. A term matches where no letter or
+review output and PR-body drafts this skill writes; it suppresses only non-credential matches of
+leak-patterns.txt, never a credential hit or a --terms hit. --terms names a file of private words
+(case-insensitive, one per line; a line starting with `#` after leading blanks is a comment) kept
+outside the repository. A term matches where no letter or
 digit touches it on either side, so `_`, `-` and `.` are boundaries: `term_job.py` hits, `terms`
 does not. Prints one `<file>:<line>: <token>` per hit; a credential hit prints its first 4
 characters, `...` and the pattern's line in leak-patterns.txt. Every file is UTF-8 or UTF-16 (with
-a BOM) text. Exit 0: clean. Exit 1: hits. Exit 2: usage, I/O or encoding error.
+a BOM) text, decoded strictly. Exit 0: clean. Exit 1: hits. Exit 2: usage, I/O or encoding error.
 """
 
 import argparse
@@ -23,31 +25,40 @@ HERE = Path(__file__).resolve().parent
 CREDENTIALS_END = "#@credentials-end"
 
 
-def _read(path: Path, errors: str) -> str:
-    """Decode a UTF-8 or BOM-marked UTF-16 file; any other NUL-bearing file is an error."""
+def _read(path: Path) -> str:
+    """Strictly decode a UTF-8 or BOM-marked UTF-16 file; any other NUL-bearing file is an error."""
     data = Path(path).read_bytes()
-    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return data.decode("utf-16", errors=errors)
-    if b"\0" in data:
-        raise UnicodeError(f"{path}: not UTF-8 or UTF-16 text")
-    return data.decode("utf-8-sig", errors=errors)
+    try:
+        if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+            return data.decode("utf-16")
+        if b"\0" in data:
+            raise UnicodeError("not UTF-8 or UTF-16 text")
+        return data.decode("utf-8-sig")
+    except UnicodeError as e:
+        raise UnicodeError(f"{path}: {e}") from e
 
 
 def _lines(path: Path) -> list[str]:
-    text = _read(path, "strict")
-    return [s.strip() for s in text.splitlines() if s.strip() and not s.startswith("#")]
+    text = _read(path)
+    return [
+        s for raw in text.splitlines() if (s := raw.strip()) and not s.startswith("#")
+    ]
 
 
-def _patterns(path: Path) -> list[tuple[re.Pattern, int, bool]]:
-    """(regex, line number in the file, is credential) for each pattern."""
+# Pattern kinds: a credential pattern, a leak-patterns.txt pattern, a --terms word.
+CREDENTIAL, LEAK, TERM = "credential", "leak", "term"
+
+
+def _patterns(path: Path) -> list[tuple[re.Pattern, int, str]]:
+    """(regex, line number in the file, kind) for each pattern."""
     out = []
-    credential = True
-    for n, raw in enumerate(_read(path, "strict").splitlines(), 1):
+    kind = CREDENTIAL
+    for n, raw in enumerate(_read(path).splitlines(), 1):
         s = raw.strip()
         if s == CREDENTIALS_END:
-            credential = False
+            kind = LEAK
         elif s and not s.startswith("#"):
-            out.append((re.compile(s), n, credential))
+            out.append((re.compile(s), n, kind))
     return out
 
 
@@ -81,36 +92,45 @@ def main(argv: list[str]) -> int:
         print(f"leak_sweep: {e}", file=sys.stderr)
         return 2
     patterns += [
-        (re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])"), 0, False)
+        (re.compile(rf"(?i)(?<![A-Za-z0-9]){re.escape(t)}(?![A-Za-z0-9])"), 0, TERM)
         for t in terms
     ]
     hits = 0
     for path in args:
         try:
-            text = _read(Path(path), "replace")
+            text = _read(Path(path))
         except (OSError, UnicodeError) as e:
             print(f"leak_sweep: {e}", file=sys.stderr)
             return 2
         for n, line in enumerate(text.splitlines(), 1):
-            # token -> -(pattern line) for a credential hit (redacted on output), else 0
+            # token -> -(pattern line) for a credential hit (redacted on output), 1 for a --terms
+            # hit, else 0 for a leak-patterns.txt hit
             tokens: dict[str, int] = {}
-            plain: list[tuple[str, int, int]] = []
+            plain: list[tuple[str, int, int, str]] = []
             secret_spans: list[tuple[int, int]] = []
-            for p, pat_line, credential in patterns:
+            for p, pat_line, kind in patterns:
                 for m in p.finditer(line):
                     tok = m.group(0).strip()
-                    if credential:
+                    if kind == CREDENTIAL:
                         tokens[tok] = -pat_line
                         secret_spans.append(m.span())
                     else:
-                        plain.append((tok, *m.span()))
-            for tok, start, end in plain:
+                        plain.append((tok, *m.span(), kind))
+            for tok, start, end, kind in plain:
                 # A match that overlaps a credential match is reported by the redacted hit only.
-                if not any(start < e and s < end for s, e in secret_spans):
+                if any(start < e and s < end for s, e in secret_spans):
+                    continue
+                if kind == TERM:
+                    if tokens.get(tok, 0) >= 0:
+                        tokens[tok] = 1
+                else:
                     tokens.setdefault(tok, 0)
             for tok, v in tokens.items():
-                # Trailing sentence punctuation is not part of an allowed token ("AGENTS.md:167,").
-                if not tok or any(a.fullmatch(tok.rstrip(".,;:")) for a in allow):
+                # Only a leak-patterns.txt hit can be allowed. Trailing sentence punctuation is not
+                # part of an allowed token ("AGENTS.md:167,").
+                if not tok or (
+                    v == 0 and any(a.fullmatch(tok.rstrip(".,;:")) for a in allow)
+                ):
                     continue
                 if v < 0:
                     print(f"{path}:{n}: {tok[:4]}... (leak-patterns.txt:{-v})")
