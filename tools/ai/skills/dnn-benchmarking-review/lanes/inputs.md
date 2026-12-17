@@ -2,7 +2,7 @@
 
 This lane judges input generation, layouts, boundary values, storage widths, real-producer shapes, newly reachable graphs, refusal reporting and the host-memory estimate. The question it answers: does every graph the tool now accepts get correct inputs, and does every graph it refuses say so cleanly?
 
-Runs code: proof. Trigger: `execution/{buffer_manager,pytorch_buffer_manager,varlen_inputs,sdpa_backward_inputs,sdpa_dropout,suite_runner,pytorch_dispatch,aiter_executor,rocke_executor}.py`, `graph/{varlen,tensor_info,loader,resolver}.py`, `common/{dtypes,exceptions}.py`, `validation/providers/pytorch_provider.py`; or any change that adds or widens a refusal. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof.
 
 Read first: `lanes/common.md`.
 

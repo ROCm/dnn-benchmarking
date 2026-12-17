@@ -2,33 +2,11 @@
 
 This lane judges the numbers the tool derives from a graph and a timing: `analytical_flops`, `analytical_io_bytes`, `tflops`, `gbps`, and the version that labels them. It answers: does each handler read the keys hipDNN writes, does the byte count mean what the docs and the PR say, do FLOPs and bytes describe the same data on one row, does a failed probe show up in the row, is the rate divided by the row's own median, does a formula change carry a version bump, does "unknown" stay distinct from zero, and does a rate sit next to a verdict it should not. FLOP parity with hipDNN semantics (the mask meaning, per-node formulas against hipDNN) is DB-2 (`SEM`). The host-memory estimate for the PyTorch reference (`_sdpa_scratch_bytes`, `estimate_reference_host_bytes`) is DB-23 (`INPUTS`). This lane owns the numbers and the byte semantics; it does not re-judge those two.
 
-Runs code: proof. Most proofs run locally with numpy and pytest, because `tests/unit/metrics/test_analytical.py` imports no torch (it imports numpy, pytest, `dnn_benchmarking.graph.tensor_info` and `dnn_benchmarking.metrics.analytical`). A finding's proof runs locally or on the run host by the verifier or orchestrator, never by the lane itself. Trigger: see `## Trigger`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof. Most proofs run locally with numpy and pytest, because `tests/unit/metrics/test_analytical.py` imports no torch (it imports numpy, pytest, `dnn_benchmarking.graph.tensor_info` and `dnn_benchmarking.metrics.analytical`). A finding's proof runs locally or on the run host by the verifier or orchestrator, never by the lane itself.
 
 Read first: `lanes/common.md`.
 
 Evidence tags used below: `untested recipe` = a recipe nobody has run. A reviewer who runs one for the first time says so in the finding.
-
-## Trigger
-
-The lane runs when the diff changes any of these paths (repo-relative), or any hunk matches a token below.
-
-Paths:
-
-- `src/dnn_benchmarking/metrics/analytical/**` (`__init__.py`, `_common.py`, `conv.py`, `matmul.py`, `elementwise.py`, `normalization.py`, `reduction.py`, `sdpa.py`)
-- `src/dnn_benchmarking/metrics/roofline.py`
-- `src/dnn_benchmarking/metrics/arch.py` (only when a peak or efficiency token appears in the diff)
-- `src/dnn_benchmarking/graph/tensor_info.py` (`size_bytes`, `storage_elements`, `valid_elements`, `is_pass_by_value`)
-- `src/dnn_benchmarking/graph/varlen.py` (decides which tensors get a `varlen` layout, so what the byte count sees)
-- `src/dnn_benchmarking/common/dtypes.py` (element sizes)
-- `src/dnn_benchmarking/execution/suite_runner.py` (only hunks touching `analytical_*`, `derive_throughputs`, `ctx.flops`, `ctx.io_bytes`, and the `try/except` around `compute_flops` and `compute_io_bytes`)
-- `src/dnn_benchmarking/execution/oracle.py` (only the `derive_throughputs` call)
-- `src/dnn_benchmarking/reporting/{suite_results,reporter}.py` (only hunks naming `tflops`, `gbps`, `io_bytes`, `flops`, `derived_`)
-- `docs/{methodology,results-schema,usage}.md` (only sections naming `tflops`, `gbps`, `io_bytes`, `flops`, `bandwidth`, `roofline`)
-- `tests/unit/metrics/test_analytical.py`, `tests/unit/test_perf_integrity.py` (the formula-version test), `tests/unit/execution/test_oracle.py` (throughput tests)
-- `rocm-pin.json` bumps (a hipDNN change to node attribute keys or the graph JSON writer breaks handlers; see DB-17 in `PIN`)
-- a diff that adds or edits a file under `graphs/` (it must pass the DB-36 sweep)
-
-Code patterns (any file under `src/` or `docs/`, case-insensitive): `io_bytes`, `analytical_`, `derive_throughputs`, `gbps`, `tflops`, `FORMULA_VERSION`, `peak`, `efficiency`, `arithmetic.intensity`, `roofline`, `GiB`, `GB/s`, `bandwidth`.
 
 Shared with other lanes: key placement in the graph JSON is DB-6 (`SEM`); storage widths and boundary inputs are DB-8 and DB-7 (`INPUTS`); behavior claims in PR text are DB-10 (`CONTRACT`). This lane keeps only the metric-side instance of each.
 
@@ -211,13 +189,4 @@ Where each proof runs:
 - Needs the run host or may need torch: the allocator cross-check if the buffer-manager test imports torch, the `suite_runner` context-builder test (DB-39), the oracle throughput tests (DB-40).
 - Needs a GPU and the user's approval, `untested recipe`: the extra-kernels list for a new backend (DB-40, `--pytorch-dispatch` or `--trace`).
 
-Report one line per check in `Checked, no finding`, each `DB-n: no finding <evidence>` or `DB-n: N/A <reason>`:
-
-- DB-36: handler `None` and wrong keys (graph sweep)
-- DB-37: footprint bytes against allocator sum
-- DB-38: paged and varlen numerator mismatch
-- DB-39: probe failure visible in the row
-- DB-40: rate denominator, mode gate, shared numerator
-- DB-41: formula version bump, proxies, dgrad/wgrad mapping
-- DB-42: unknown, zero, non-finite; units
-- DB-43: rates beside bad verdicts; peak, efficiency, roofline code
+Report one line per check in `Checked, no finding`: `DB-36: no finding <evidence>` through `DB-43`, or `DB-n: N/A <reason>`.

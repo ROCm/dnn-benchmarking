@@ -2,7 +2,7 @@
 
 This lane judges private details in published text and in the review output. It answers: would anything the user publishes or pastes expose a cluster, site, node, path, user ID, internal tool or link, or credential?
 
-Runs code: no. Trigger: Always. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: no.
 
 Read first: `lanes/common.md`.
 

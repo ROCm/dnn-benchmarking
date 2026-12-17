@@ -2,7 +2,7 @@
 
 This lane judges semantic parity of the PyTorch reference and the analytical metrics with hipDNN, in both copies, plus node-key placement and semantics hipDNN has not settled. The question it answers: do the reference and the FLOP counts mean what hipDNN means?
 
-Runs code: proof. Trigger: `src/dnn_benchmarking/execution/pytorch_ops/`, `src/dnn_benchmarking/metrics/analytical/`, `src/dnn_benchmarking/graph/` (including `graph/integrity.py`), `execution/{sdpa_graph,sdpa_dropout,sdpa_backward_inputs,rocke_sdpa,aiter_sdpa}.py`, `tools/{check_deserialize,check_graph_integrity,sdpa_fwd_to_bwd}.py`, `graphs/`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof.
 
 Read first: `lanes/common.md`.
 

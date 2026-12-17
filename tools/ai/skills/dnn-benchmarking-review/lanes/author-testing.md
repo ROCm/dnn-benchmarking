@@ -2,7 +2,7 @@
 
 Compares what the author and CI ran against what the change needs. It adds execution evidence to the requirements table the orchestrator built, and it asks whether each test claim was executed, not skipped.
 
-Runs code: no. Trigger: always. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: no.
 
 Read first: `lanes/common.md`.
 

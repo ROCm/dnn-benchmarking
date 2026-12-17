@@ -2,7 +2,7 @@
 
 This lane runs the unit tier at the pinned head. It answers: what was registered, what ran, what passed, failed and skipped, and which failures are the known baseline? `AUTH-f1` and `TESTQ-f1` reconcile against these counts.
 
-Runs code: yes-host. Trigger: any non-doc change. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: yes-host.
 
 Read first: `lanes/common.md`.
 

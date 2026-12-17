@@ -2,7 +2,7 @@
 
 Judges whether each added or changed test would fail on a plausible bug: the oracle is independent of the code, mutation survivors are named, the repo's test rules hold, and a regression test fails without the fix.
 
-Runs code: yes-host. Trigger: `tests/` changes; any non-doc change under `src/` or `tools/`; or the PR fixes a defect. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: yes-host.
 
 Read first: `lanes/common.md`.
 

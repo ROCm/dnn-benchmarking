@@ -2,7 +2,7 @@
 
 This lane judges dependency pins and the install: `rocm-pin.json` per arch, the `aiter` gitlink, the `setup_env.py` install mechanism and the pin-bump tooling. It answers: does the bump change what the tool restates, loads or launches, and does the install do what its settings claim?
 
-Runs code: no. Trigger: `rocm-pin.json`, the `aiter` gitlink or `.gitmodules`, `setup_env.py`, `tools/bump_rocm_pin.py`, `.github/workflows/bump-rocm-pin.yml`, `pyproject.toml`, `dockerfiles/`, `tests/unit/{test_setup_env,test_bump_rocm_pin}.py`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: no.
 
 Read first: `lanes/common.md`.
 

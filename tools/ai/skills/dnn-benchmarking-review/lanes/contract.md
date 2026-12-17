@@ -2,7 +2,7 @@
 
 This lane judges the repo's own design rules (`AGENTS.md`), the user-visible contract (CLI options, result keys and schema version, exit codes, `compare`), and whether doc and PR-body behavior claims match the code. The question it answers: does this change break a rule, a consumer, or a sentence someone will rely on?
 
-Runs code: no. Trigger: Any change under `src/`, `docs/`, `tools/`, `AGENTS.md`, `README.md`, `sample_configs/`, or a PR body that describes behavior. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: no.
 
 Read first: `lanes/common.md`.
 

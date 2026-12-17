@@ -2,47 +2,13 @@
 
 This lane judges whether the inputs the engine and the reference see are reproducible from the recorded seed and recipe, and whether a change to input generation is visible in the results. It answers: does the same `(seed, recipe)` still give the same tensors, does a new draw leave the old tensors alone, do engine and reference still read one set of lengths, can a reader tell that two result files used different inputs, and is any randomness on a product path unseeded.
 
-Runs code: proof. The checks are static reads; the proofs are numpy-only and run locally unless a step says run host. The lane itself never runs code; a proof that needs the run host goes into `r<k>/lanes/REPRO-run/` as an exact recipe (phase A), the orchestrator runs it (phase B), and `REPRO-f1` turns the phase B logs into verdicts. Trigger: see `## Trigger`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof. The checks are static reads; the proofs are numpy-only and run locally unless a step says run host. The lane itself never runs code; a proof that needs the run host goes into `r<k>/lanes/REPRO-run/` as an exact recipe (phase A), the orchestrator runs it (phase B), and `REPRO-f1` turns the phase B logs into verdicts.
 
 Read first: `lanes/common.md`.
 
 Cites give a path and a symbol; locate them at the pinned head (`git show <head>:<path>`). The structure is the claim.
 
 Evidence tag: `untested recipe` = a recipe nobody has run. A reviewer who runs it for the first time says so in the finding.
-
-## Trigger
-
-The lane runs when the diff changes any of these paths (repo-relative), or any added line matches a pattern below.
-
-Paths:
-
-- `src/dnn_benchmarking/execution/{buffer_manager,varlen_inputs,sdpa_backward_inputs,sdpa_dropout,oracle,aiter_executor}.py`
-- `src/dnn_benchmarking/common/blocks.py`
-- `src/dnn_benchmarking/config/benchmark_config.py` (hunks on `seed`, `input_recipe`, `INPUT_RECIPE_*`)
-- `src/dnn_benchmarking/cli/{hipdnn_tuned_child,cudnn_tuned_child,internal_profiling}.py`
-- `src/dnn_benchmarking/metrics/profiling_orchestrator.py`
-- `src/dnn_benchmarking/reporting/{compare,suite_results}.py` (hunks on `seed`, `input_fingerprint`, `_GATED`)
-- `src/dnn_benchmarking/execution/suite_runner.py` (hunks that build `input_data` or call `input_fingerprint`)
-- `tests/unit/execution/{test_input_dropout,test_varlen_inputs}.py`, `tests/unit/config/test_benchmark_config.py`
-
-Code patterns (added lines, any file under `src/`, plus `tests/`):
-
-- `rg -n "rand|seed|fingerprint|INPUT_RECIPE"`
-- `torch\.(rand|randn|randint|rand_like|randn_like)`, `np\.random\.`, `default_rng`, `SeedSequence`, `import random`, `manual_seed`
-- `generate_input_data(`, `generate_varlen_inputs(`, `resolve_varlen_layouts(`
-
-## What is already sound
-
-Do not re-raise these. `rg 'np.random\.(seed|rand|normal)|import random|manual_seed' src` has no hit.
-
-- No global RNG. `generate_input_data` builds a fresh `np.random.default_rng(seed)` per call (`execution/buffer_manager.py`). Graph order and suite order cannot change inputs.
-- Fresh generator per graph: every graph calls `generate_input_data` itself and gets its own context (`suite_runner.py`).
-- Seed default is 0, not `None` (`config/benchmark_config.py`; regression test in `tests/unit/config/test_benchmark_config.py`). A `None` default leaves the profiling child without the seed.
-- Seed and fingerprint are recorded: `run.config.seed` (`cli/suite_runner_cli.py`; `docs/results-schema.md`), the console banner (`reporting/reporter.py`), and a per-graph `input_fingerprint` (`suite_runner.py`; `docs/results-schema.md`).
-- Engine, reference and children share seed and recipe. All runtimes read one `ctx.input_data` (`suite_runner.py`). Tuned, cuDNN and profiling children regenerate from the same `(seed, recipe)` (`cli/hipdnn_tuned_child.py`, `cli/cudnn_tuned_child.py`, `cli/internal_profiling.py`); the parent forwards them (`execution/oracle.py`, `metrics/profiling_orchestrator.py`).
-- Dropout and varlen own their streams: dropout draws from `SeedSequence(seed).spawn(1)` (`buffer_manager.py`), varlen from `default_rng([seed, _STREAM])` (`execution/varlen_inputs.py`).
-- The block-wise draw is order-stable (the comment in `buffer_manager.py`; `BLOCK_ELEMENTS = 1 << 22` in `common/blocks.py`).
-- No unseeded randomness in `tests/unit` (the only hits are in `tests/integration`; see DB-12 in `lanes/test-quality.md`).
 
 ## Checks
 
@@ -129,16 +95,16 @@ Related: parity of dropout with hipDNN is DB-2; semantics hipDNN has not settled
 
 ## Not checks
 
-These hazards were examined and not kept. Do not re-raise them without new evidence.
+These are already sound or owned elsewhere; do not re-raise without new evidence. (`rg 'np.random\.(seed|rand|normal)|import random|manual_seed' src` has no hit.)
 
-- Cross-graph RNG state: none; each graph gets a fresh generator (suite_runner.py).
-- The reference regenerating inputs apart from the engine: it does not; all runtimes share `ctx.input_data`.
-- `torch.use_deterministic_algorithms` missing: the reference is a MATH, fp32 pass and the repo makes no determinism claim (docs/methodology.md). Do not flag the absence.
-- Dropout seed colliding with the float stream: it uses its own spawned stream (buffer_manager.py).
-- `set()` or dict ordering in fill order: not used; the fingerprint sorts uids (buffer_manager.py).
-- Single-seed pass or fail proofs and tolerance margins that depend on the distribution: these are DB-4's seed sweep (`VERDICT`), not this lane.
-- Engine nondeterminism (atomic accumulation in a backward kernel) mistaken for tool flakiness or hidden by tolerance: this is `VERDICT`'s.
-- Unseeded GPU integration tests: this is DB-12's **Look also for** in `lanes/test-quality.md`.
+- Global or cross-graph RNG state: `generate_input_data` builds a fresh `np.random.default_rng(seed)` per call (`execution/buffer_manager.py`), and each graph calls it in its own context (`suite_runner.py`). Graph and suite order cannot change inputs.
+- Seed default and recording: default is 0, not `None` (`config/benchmark_config.py`; regression test in `tests/unit/config/test_benchmark_config.py`; `None` would leave the profiling child without a seed). `run.config.seed` (`cli/suite_runner_cli.py`, `docs/results-schema.md`), the console banner (`reporting/reporter.py`), and per-graph `input_fingerprint` (`suite_runner.py`, `docs/results-schema.md`) are already recorded.
+- Shared seed, recipe and inputs across runtimes and children: all runtimes read one `ctx.input_data` (`suite_runner.py`). Tuned, cuDNN and profiling children regenerate from the same `(seed, recipe)` (`cli/hipdnn_tuned_child.py`, `cli/cudnn_tuned_child.py`, `cli/internal_profiling.py`) forwarded by the parent (`execution/oracle.py`, `metrics/profiling_orchestrator.py`).
+- Separate dropout and varlen streams: dropout draws from `SeedSequence(seed).spawn(1)` (`buffer_manager.py`), varlen from `default_rng([seed, _STREAM])` (`execution/varlen_inputs.py`); neither collides with the float stream.
+- Block-wise draw and fill order: order-stable (`buffer_manager.py`; `BLOCK_ELEMENTS` in `common/blocks.py`), no `set()` or dict ordering; the fingerprint sorts uids.
+- `torch.use_deterministic_algorithms` missing: the reference is a MATH, fp32 pass and the repo makes no determinism claim (`docs/methodology.md`).
+- Single-seed pass/fail proofs, distribution-dependent tolerance margins, and engine nondeterminism (atomic backward accumulation): owned by `VERDICT` (DB-4, DB-5).
+- Unseeded randomness in `tests/`: none in `tests/unit`; `tests/integration` hits are owned by `TESTQ` (DB-12).
 
 ## Method
 

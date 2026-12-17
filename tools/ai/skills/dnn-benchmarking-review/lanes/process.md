@@ -4,44 +4,13 @@ This lane judges the process side of the tool: child processes, timeouts, signal
 
 The lane also owns selection-state isolation: which selection or tuning store each runtime writes and reads, and whether two runtimes or two modes can see each other's records (DB-57). It also owns what crosses a process boundary (DB-58) and the persistent worker protocol (DB-59).
 
-Runs code: proof. The lane itself never runs code. The repo's own tests are the oracles; mutants and fault injection run per `environment.md` (the run host for someone else's PR, locally for the torch-free unit tests named below). The lane writes the candidates plus the exact recipe or mutant table into `r<k>/lanes/PROC-run/` (phase A). The orchestrator runs it (phase B), and `PROC-f1` turns the phase B logs into verdicts. A real child kill, OOM or SIGTERM test needs a GPU: it goes in Approval requests, one run per approval. Trigger: see `## Trigger`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof. The lane itself never runs code. The repo's own tests are the oracles; mutants and fault injection run per `environment.md` (the run host for someone else's PR, locally for the torch-free unit tests named below). The lane writes the candidates plus the exact recipe or mutant table into `r<k>/lanes/PROC-run/` (phase A). The orchestrator runs it (phase B), and `PROC-f1` turns the phase B logs into verdicts. A real child kill, OOM or SIGTERM test needs a GPU: it goes in Approval requests, one run per approval.
 
 Read first: `lanes/common.md`.
 
 Evidence tags: `untested recipe` = a recipe nobody has run yet. A reviewer who runs one for the first time says so in the finding.
 
 Locate every code cite by path and symbol; lines drift. Re-check each at the pinned head (`git show <head>:<path>`) before citing it. Paths are relative to `src/dnn_benchmarking/` unless they start with `tests/`, `docs/`, `.github/` or `AGENTS.md`.
-
-## Trigger
-
-The lane runs when the diff changes any of these paths, or any hunk matches the pattern below.
-
-Paths:
-
-- `src/dnn_benchmarking/metrics/_subprocess.py`
-- `src/dnn_benchmarking/cli/{hipdnn,pytorch,cudnn}_tuned_child.py`, `src/dnn_benchmarking/cli/internal_profiling.py`, `src/dnn_benchmarking/cli/suite_runner_cli.py`
-- `src/dnn_benchmarking/execution/{oracle,knob_sweep}.py`
-- `src/dnn_benchmarking/common/pytorch_tuning.py`
-- `src/dnn_benchmarking/metrics/{arch,perf}.py` (plain `subprocess.run` probes)
-- `src/dnn_benchmarking/execution/{suite_runner,correctness,cudnn_executor}.py` hunks that touch OOM handling (`OutOfMemoryError`, `MemoryError`, `_OUT_OF_MEMORY`)
-- `AGENTS.md` exit-code table, `docs/usage.md` "Exit codes"
-- `tests/unit/metrics/test_subprocess.py`, `tests/unit/cli/test_suite_cli.py`, `tests/unit/execution/test_oracle.py`, `tests/unit/common/test_pytorch_tuning.py`
-- `.github/workflows/{unit-tests,setup}.yml` (OS matrix, GPU job)
-- `src/dnn_benchmarking/execution/{worker_process,pytorch_worker}.py`, `src/dnn_benchmarking/cli/pytorch_worker_child.py`, `src/dnn_benchmarking/worker_entry.py`, `src/dnn_benchmarking/common/{work_dir,engine_ids}.py`
-
-Code pattern (any file under `src/`):
-
-```
-rg -n "subprocess|Popen|multiprocessing|os\.(fork|spawn|exec|kill|_exit)|signal\.|set_wakeup_fd|SystemExit|sys\.exit|KeyboardInterrupt|BaseException|OutOfMemory|MemoryError|oracle_timeout|profiling_timeout|start_new_session|env=" src
-```
-
-Selection-state pattern (any file under `src/`): an env setter or reader of a selection or tuning store.
-
-```
-rg -n "MIOPEN_USER_DB_PATH|HIPDNN_CACHE_DIR|MIOPEN_FIND_MODE|MIOPEN_FIND_ENFORCE|PYTORCH_TUNABLEOP" src
-```
-
-Also: a diff that adds `print(` outside `reporting/reporter.py`, or a `skipif` on a process or signal test.
 
 ## Process inventory
 

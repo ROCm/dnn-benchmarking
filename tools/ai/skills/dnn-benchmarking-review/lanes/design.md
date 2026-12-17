@@ -2,7 +2,7 @@
 
 This lane judges the contract the change adds, who owns it, and the cheaper designs and extensions it rules out. It answers: is there a simpler way to get the same isolation, and does the chosen shape duplicate plumbing?
 
-Runs code: no. Trigger: a non-doc change under `src/` that adds a module, a child process or worker, a new entry point, or a new kept-state or cache layout; or any change over ~500 changed lines under `src/`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: no.
 
 Read first: `lanes/common.md`.
 

@@ -2,7 +2,7 @@
 
 Judges whether a wrong engine would pass the tool's own validation. It asks what the comparison skips, whether the tolerances hide a plausible wrong engine, and whether a simulation with the tool's own inputs and tolerances catches each one. It also judges tolerance moves: a changed tolerance, comparison rule or input magnitude must be shown at the old and the new value, because the fixed `atol` is absolute and a changed input recipe loosens or tightens validation without any tolerance edit.
 
-Runs code: yes-host. Trigger: `src/dnn_benchmarking/validation/`, `execution/{correctness,oracle}.py`, `graph/tensor_info.py` (`varlen`, `matching_infinities`), `execution/buffer_manager.py` (`generate_input_data` and input generation), `execution/sdpa_backward_inputs.py`, the reference and `unchecked` paths in `execution/suite_runner.py`, `ValidationConfig` (`config/benchmark_config.py`) and its CLI flags in `cli/parser.py` (`--rtol`, `--atol`, `--reference-precision`, `--validate`, `--input-recipe`), a new op handler under `execution/pytorch_ops/handlers/`, any tolerance or ULP hunk in `docs/methodology.md` or `docs/usage.md`, any tolerance table change; or diff text matching `rtol|atol|TOLERANCES|OP_TOLERANCES|unchecked|reference_precision|supports_float64`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: yes-host.
 
 Read first: `lanes/common.md`.
 

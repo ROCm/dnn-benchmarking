@@ -2,44 +2,11 @@
 
 This lane judges whether every timed row measures only the work a user of that runtime pays per call, under the same protocol as the rows it is ranked against. It answers: what runs inside `execution/timing.measure` for each runtime, does the row stay in `staged` mode, is the event stream the work stream, is every one-time cost outside the span, do warmup and cache policy match, and does the JSON say what was timed. DB-1's "A second timed loop" bullet stays in DB-1 (`CONTRACT`); this lane proves it (DB-25).
 
-Runs code: proof for the static checks. GPU measurements are yes-GPU: they run on the GPU host only after the user approves the exact run (one run per approval). Mutants of timing code use fakes and run per `environment.md` (the run host for someone else's PR). The lane itself never runs code; it writes the candidates plus the exact recipe or mutant table into `r<k>/lanes/TIMING-run/` (phase A). The orchestrator runs it (phase B), and `TIMING-f1` turns the results into verdicts. Trigger: see `## Trigger`. When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: proof for the static checks. GPU measurements are yes-GPU: they run on the GPU host only after the user approves the exact run (one run per approval). Mutants of timing code use fakes and run per `environment.md` (the run host for someone else's PR). The lane itself never runs code; it writes the candidates plus the exact recipe or mutant table into `r<k>/lanes/TIMING-run/` (phase A). The orchestrator runs it (phase B), and `TIMING-f1` turns the results into verdicts.
 
 Read first: `lanes/common.md`.
 
 Evidence tags used below: `untested recipe` = a measurement recipe nobody has run yet. A reviewer who runs one for the first time says so in the finding.
-
-## Trigger
-
-The lane runs when the diff changes any of these paths (repo-relative), or any hunk matches a pattern below.
-
-Paths:
-
-- `src/dnn_benchmarking/execution/timing.py`, `src/dnn_benchmarking/execution/cuda_stall_gate.py`
-- `src/dnn_benchmarking/execution/{executor,pytorch_executor,rocke_executor,aiter_executor,cudnn_executor,knob_sweep,oracle}.py`
-- `src/dnn_benchmarking/execution/{rocke_sdpa,aiter_sdpa,cudnn_graph,pytorch_dispatch}.py`
-- `src/dnn_benchmarking/execution/pytorch_ops/**` (handlers run inside the timed closure)
-- `src/dnn_benchmarking/execution/suite_runner.py` (hunks in `_measure_row`, `_run_*_row`, `_with_stall_fallback`, `_rotate_count`, mode unification)
-- `src/dnn_benchmarking/execution/{buffer_manager,pytorch_buffer_manager}.py` (ring)
-- `src/dnn_benchmarking/cli/{hipdnn,pytorch,cudnn}_tuned_child.py`, `src/dnn_benchmarking/cli/internal_profiling.py`
-- `src/dnn_benchmarking/cli/parser.py` hunks naming `warmup|iters|min-time|timing-block|cache-mode|rotate|stall`
-- `src/dnn_benchmarking/common/pytorch_tuning.py`
-- `src/dnn_benchmarking/execution/pytorch_worker.py`, `src/dnn_benchmarking/cli/pytorch_worker_child.py`
-- `src/dnn_benchmarking/config/benchmark_config.py` hunks in `TimingPolicy` or the timing fields of `SuiteConfig`
-- `src/dnn_benchmarking/reporting/{statistics,compare,reporter,suite_results}.py` hunks touching `timing`, `kernel`, `host`, mode, `launch_mode`, `_GATED`
-- `src/dnn_benchmarking/metrics/gpu_smi.py` (`sample_during`)
-- `docs/methodology.md`, `docs/results-schema.md` (timing sections), `docs/usage.md` hunks on `timed_work_notes`, AITER or rocKE
-- `tests/unit/execution/test_timing.py`, `tests/unit/test_perf_integrity.py` (timing tests), `tests/integration/{test_pytorch_benchmark,test_rocke_benchmark,test_aiter_benchmark,test_gpu_timing_cuda}.py`
-- the `aiter` gitlink or `rocm-pin.json` bumps (run the `VERIFIED_AITER_COMMIT` check; an AITER or rocKE upgrade can change what a launch does)
-
-Code patterns (any file under `src/`):
-
-- `measure(`, `Measurement(`, `StallFallbackError`, `stall_gate`, `device_sync`, `hip_device_synchronize`, `\.synchronize\(`, `set_sync_debug_mode`
-- `HipEvent`, `torch\.cuda\.Event`, `torch\.cuda\.Stream`, `LaunchConfig\(`, `stream=`, `no_fence`, `use_graph`, `perf_counter`, `Timer\(`
-- `\.item\(`, `\.tolist\(`, `\.cpu\(` inside a handler
-- `repeat_interleave|torch\.zeros|zeros_like|empty_like|\.clone\(|\.contiguous\(|\.copy_\(` inside a handler
-- `cache_mode|rotate|flush`
-- `warmup_iters|first_call_ms|timed_work_notes|launch_mode|fallback_reason`
-- a new consumer or serializer of `TimingPolicy` (`asdict(`, `TimingPolicy(**`)
 
 Cold-sweep calibration sizes, the `rotate` VRAM clamp and `input_recipe` are shared with `INPUTS`. This lane keeps only the timing consequence: flush and ring stay outside the span, provenance, gating.
 

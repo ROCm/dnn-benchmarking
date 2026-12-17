@@ -2,7 +2,7 @@
 
 This lane judges the change merged onto `main`'s tip. It answers: do two PRs that pass alone fail together?
 
-Runs code: yes-host. Trigger: PR-level: `git rev-list --count <base>..origin/main` > 0 (recorded in `PIN.md`), or an open PR against `main` shares a changed file (`gh pr list -R ROCm/dnn-benchmarking --state open --json number,title,files`). Re-run every round (ledger rule). When the trigger does not hold, the lane returns only `N/A: <reason>`.
+Runs code: yes-host.
 
 Read first: `lanes/common.md`.
 

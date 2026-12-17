@@ -62,13 +62,9 @@ local green.
 | `RUN` | run host (unit tier at the pinned head) |
 | `TIMING` | static review local; GPU measurements go to the GPU host, only after the user approves the exact run |
 
-Run lanes are two-phase because a review subagent may not reach the run host (remote access that
-needs an interactive approval). Phase A: the lane agent writes its candidates plus the exact recipe
-or mutant table into `r<k>/lanes/<LANE>-run/`. Phase B: the orchestrator runs it on the run host
-(the recipe below) and copies the logs back. A follow-up `<LANE>-f1` agent turns the results into
-verdicts. Proof lanes never run code, but one that writes a phase A recipe gets the same phase B
-and `<LANE>-f1`; so does every lane that writes a `<LANE>-run/` recipe (`PROC`, `REPRO`, `TIMING`,
-`VERDICT`, `TESTQ`).
+Run lanes (`yes-host`) and any `proof` lane that writes a `<LANE>-run/` recipe (`PROC`, `REPRO`,
+`TIMING`, `VERDICT`, `TESTQ`) follow the two-phase rule (`Phase A` → `Phase B` → `<LANE>-f1`) in
+`lanes/common.md` § Placement, using the run-host recipe below for phase B.
 
 ## Run-host recipe (CPU tier and mutants)
 
