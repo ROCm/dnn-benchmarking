@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from dnn_benchmarking.execution import sdpa_backward_inputs
-from dnn_benchmarking.execution.buffer_manager import generate_input_data
+from dnn_benchmarking.execution.buffer_manager import _fp8_values, generate_input_data
 from dnn_benchmarking.execution.correctness import OP_TOLERANCES, TOLERANCES
 from dnn_benchmarking.graph.tensor_info import TensorInfo
 from dnn_benchmarking.validation import compare
@@ -128,6 +128,27 @@ def test_o_and_stats_are_the_forward_of_qkv(parameters, q_len, kv_len, keep) -> 
     o, stats = _expected(data, scale, q_len, kv_len, keep, rep=2)
     np.testing.assert_allclose(data[4], o, rtol=1e-5, atol=1e-6)
     np.testing.assert_allclose(data[6], stats, rtol=1e-5, atol=1e-6)
+
+
+def test_backward_uses_decoded_fp8_values_for_forward_inputs():
+    infos = [
+        _info(1, [1, 2, 4, 8], "fp8_e4m3"),
+        _info(2, [1, 1, 6, 8], "fp8_e4m3"),
+        _info(3, [1, 1, 6, 8], "fp8_e4m3"),
+        _info(4, [1, 2, 4, 8], "float"),
+        _info(5, [1, 2, 4, 8], "fp8_e4m3"),
+        _info(6, [1, 2, 4, 1], "float"),
+        _info(10, [1, 1, 4, 6], "fp8_e4m3"),
+    ]
+    data = generate_input_data(
+        infos, seed=5, graph_json=_graph({"attn_scale_value": 0.5}, mask=True)
+    )
+    table = _fp8_values("fp8_e4m3")
+    values = {uid: table[data[uid]] for uid in (1, 2, 3, 10)}
+    o, stats = _expected(values, 0.5, 4, 6, lambda i, j: True, rep=2, mask=values[10])
+    np.testing.assert_allclose(data[4], o, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(data[6], stats, rtol=1e-5, atol=1e-6)
+    assert data[5].dtype == np.uint8
 
 
 def test_additive_mask_enters_the_forward() -> None:

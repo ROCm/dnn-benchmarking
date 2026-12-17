@@ -198,7 +198,12 @@ class TestLoadInputData:
 
         for t in tensors:
             raw = buffers[t.uid].copy_from_host.call_args[0][0]
-            np.testing.assert_array_equal(_decode_storage(raw, t), input_data[t.uid])
+            if t.dtype.is_fp8:
+                assert raw == input_data[t.uid].tobytes()
+            else:
+                np.testing.assert_array_equal(
+                    _decode_storage(raw, t), input_data[t.uid]
+                )
 
     def test_pass_by_value_scalar_has_no_device_buffer(self) -> None:
         scalar = _tensor(23, "double", dims=(1,), strides=(1,), value=1e-5)
@@ -244,7 +249,10 @@ class TestBlockedConversion:
 
         for expected, actual in zip(whole, blocked):
             np.testing.assert_array_equal(actual, expected)
-        np.testing.assert_array_equal(blocked[2], blocked[0])
+        expected = (
+            _decode(blocked[0], tensor.dtype) if tensor.dtype.is_fp8 else blocked[0]
+        )
+        np.testing.assert_array_equal(blocked[2], expected)
 
 
 class TestGenerateInputData:
@@ -258,9 +266,7 @@ class TestGenerateInputData:
         np.testing.assert_array_equal(first, second)
         assert not np.array_equal(first, other)
 
-    @pytest.mark.parametrize(
-        "data_type", ["float", "half", "bfloat16", "double", "fp8_e4m3", "fp8_e5m2"]
-    )
+    @pytest.mark.parametrize("data_type", ["float", "half", "bfloat16", "double"])
     def test_float_inputs_centered_default_and_legacy_unit_interval(
         self, data_type
     ) -> None:

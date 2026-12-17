@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..common import torch_support
+from ..common.blocks import iter_blocks
 from ..graph.loader import tensors_by_uid
 from ..graph.tensor_info import TensorInfo
 from ..graph.varlen import read_input_ints, sdpa_lengths, sdpa_operands
@@ -50,11 +51,16 @@ def _uid(node: Dict[str, Any], key: str) -> Optional[int]:
     return None if value is None else int(value)
 
 
-def _scale(node: Dict[str, Any], input_data: Dict[int, np.ndarray]) -> float:
+def _scale(
+    node: Dict[str, Any],
+    input_data: Dict[int, np.ndarray],
+    table: Optional[np.ndarray],
+) -> float:
     """hipDNN reads an absent scale as 1.0, not 1/sqrt(d)."""
     uid = _uid(node, "scale_tensor_uid")
     if uid is not None and uid in input_data:
-        return float(np.asarray(input_data[uid], dtype=np.float64).reshape(-1)[0])
+        value = input_data[uid].flat[0]
+        return float(value if table is None else table[value])
     value = node_param(node, "attn_scale_value")
     return 1.0 if value is None else float(value)
 
@@ -72,6 +78,11 @@ def _torch() -> Any:
     return torch
 
 
+def _float_values(array: np.ndarray, table: Optional[np.ndarray]) -> np.ndarray:
+    """Convert a working slice to float32, decoding FP8 bytes if necessary."""
+    return np.asarray(array, dtype=np.float32) if table is None else table[array]
+
+
 def attention_forward(
     q: np.ndarray,
     k: np.ndarray,
@@ -81,6 +92,8 @@ def attention_forward(
     mask: Optional[np.ndarray] = None,
     band: Band = (None, None, False),
     alibi: Optional[np.ndarray] = None,
+    *,
+    fp8_tables: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Exact float32 attention: ``(O [B, Hq, Sq, Dv], stats [B, Hq, Sq, 1],
     max |dV|)``, where ``dV = P^T dO`` summed over the query heads of each
@@ -94,8 +107,12 @@ def attention_forward(
     """
     torch = _torch()
     if torch is None:
-        return _numpy_forward(q, k, v, d_out, scale, mask, band, alibi)
-    return _torch_forward(torch, q, k, v, d_out, scale, mask, band, alibi)
+        return _numpy_forward(
+            q, k, v, d_out, scale, mask, band, alibi, fp8_tables=fp8_tables
+        )
+    return _torch_forward(
+        torch, q, k, v, d_out, scale, mask, band, alibi, fp8_tables=fp8_tables
+    )
 
 
 def _torch_forward(
@@ -108,6 +125,8 @@ def _torch_forward(
     mask: Optional[np.ndarray],
     band: Band,
     alibi: Optional[np.ndarray],
+    *,
+    fp8_tables: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """``attention_forward`` in PyTorch, all heads of one batch at a time."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -132,19 +151,27 @@ def _torch_forward(
         else torch.from_numpy(alibi.astype(np.float32)).to(device)[:, None, None]
     )
 
-    def on_device(array: np.ndarray, rep: int = 1) -> Any:
-        tensor = torch.from_numpy(np.ascontiguousarray(array, dtype=np.float32))
-        tensor = tensor.to(device)
+    tables = fp8_tables or {}
+
+    def on_device(name: str, array: np.ndarray, rep: int = 1) -> Any:
+        table = tables.get(name)
+        if table is None:
+            tensor = torch.from_numpy(np.ascontiguousarray(array, dtype=np.float32))
+            tensor = tensor.to(device)
+        else:
+            tensor = torch.empty(array.shape, dtype=torch.float32, device=device)
+            for index in iter_blocks(array.shape):
+                tensor[index].copy_(torch.from_numpy(table[array[index]]))
         return tensor.repeat_interleave(rep, dim=0) if rep > 1 else tensor
 
     with torch.no_grad():
         keys = torch.arange(kv_len, device=device)
         key_f = keys.to(torch.float32)
         for b in range(batch):
-            q_b = on_device(q[b])
-            k_t = on_device(k[b], rep_k).transpose(-2, -1)
-            v_b = on_device(v[b], rep_v)
-            d_out_b = on_device(d_out[b])
+            q_b = on_device("q", q[b])
+            k_t = on_device("k", k[b], rep_k).transpose(-2, -1)
+            v_b = on_device("v", v[b], rep_v)
+            d_out_b = on_device("do", d_out[b])
             dv_b = torch.zeros(
                 (heads, kv_len, v.shape[3]), dtype=torch.float32, device=device
             )
@@ -152,7 +179,7 @@ def _torch_forward(
                 end = min(start + rows, q_len)
                 scores = torch.matmul(q_b[:, start:end], k_t).mul_(scale)
                 if full_mask is not None:
-                    scores += on_device(full_mask[b, :, start:end])
+                    scores += on_device("attn_mask", full_mask[b, :, start:end])
                 diagonal = torch.arange(start, end, device=device)[:, None] + offset
                 if slopes is not None:
                     rows_f = torch.arange(start, end, device=device)[:, None]
@@ -185,6 +212,8 @@ def _numpy_forward(
     mask: Optional[np.ndarray],
     band: Band,
     alibi: Optional[np.ndarray],
+    *,
+    fp8_tables: Optional[Dict[str, np.ndarray]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """``attention_forward`` in NumPy, one head at a time."""
     batch, heads, q_len, _ = q.shape
@@ -200,20 +229,23 @@ def _numpy_forward(
     full_mask = (
         None if mask is None else np.broadcast_to(mask, (batch, heads, q_len, kv_len))
     )
+    tables = fp8_tables or {}
 
     for b in range(batch):
         dv_b = np.zeros((v.shape[1], kv_len, v.shape[3]), dtype=np.float32)
         for h in range(heads):
-            q_bh = np.asarray(q[b, h], dtype=np.float32)
-            k_t = np.asarray(k[b, h // rep_k], dtype=np.float32).T
-            v_bh = np.asarray(v[b, h // rep_v], dtype=np.float32)
-            d_out_bh = np.asarray(d_out[b, h], dtype=np.float32)
+            q_bh = _float_values(q[b, h], tables.get("q"))
+            k_t = _float_values(k[b, h // rep_k], tables.get("k")).T
+            v_bh = _float_values(v[b, h // rep_v], tables.get("v"))
+            d_out_bh = _float_values(d_out[b, h], tables.get("do"))
             for start in range(0, q_len, rows_per_block):
                 end = min(start + rows_per_block, q_len)
                 scores = q_bh[start:end] @ k_t
                 scores *= np.float32(scale)
                 if full_mask is not None:
-                    scores += full_mask[b, h, start:end]
+                    bias = full_mask[b, h, start:end]
+                    table = tables.get("attn_mask")
+                    scores += bias if table is None else table[bias]
                 if alibi is not None:
                     query = np.arange(start, end, dtype=np.float32)[:, None]
                     scores += np.float32(alibi[h]) * (keys[None, :] - query)
@@ -291,15 +323,16 @@ def set_sdpa_backward_inputs(
     tensor_infos: List[TensorInfo],
     input_data: Dict[int, np.ndarray],
     round_to: Any,
+    fp8_values: Any,
     *,
     use_torch: bool = True,
 ) -> None:
     """Replace the O and stats inputs of each SDPA backward node in place,
     and scale its dO input by :func:`_d_out_scale`.
 
-    ``round_to(values, tensor_info)`` rounds float32 values to the tensor's
-    logical type. Nodes whose O, stats or dO another node computes are
-    skipped. The forward applies the band, the attention bias and ALiBi.
+    ``round_to(values, tensor_info)`` rounds float32 values to the host input
+    type. Nodes whose O, stats or dO another node computes are skipped. The
+    forward applies the band, the attention bias and ALiBi.
     With per-batch lengths, the rows below each ``lq`` come from the forward
     over the batch's live rows and keys, and the dO scale comes from those
     forwards only. Dropout is not applied: with dropout, O differs from the
@@ -314,7 +347,7 @@ def set_sdpa_backward_inputs(
             continue
         uids = {
             name: _uid(node, f"{name}_tensor_uid")
-            for name in ("q", "k", "v", "o", "do", "stats", "attn_mask")
+            for name in ("q", "k", "v", "o", "do", "stats", "attn_mask", "scale")
         }
         if any(
             uids[name] not in input_data for name in ("q", "k", "v", "o", "do", "stats")
@@ -334,10 +367,17 @@ def set_sdpa_backward_inputs(
                 f"the forward gives {list(out_shape)}"
             )
         d_out_4d = d_out.reshape(out_shape)
-        scale = _scale(node, input_data)
+        tables = {
+            name: fp8_values(infos[uid].dtype.name)
+            for name, uid in uids.items()
+            if uid in input_data and infos[uid].dtype.is_fp8
+        }
+        scale = _scale(node, input_data, tables.get("scale"))
         mask = None if mask_uid is None else input_data.get(mask_uid)
         alibi = alibi_slopes(q.shape[1]) if node_param(node, "alibi_mask") else None
-        out, stats, dv_max = forward(q, k, v, d_out_4d, scale, mask, band, alibi)
+        out, stats, dv_max = forward(
+            q, k, v, d_out_4d, scale, mask, band, alibi, fp8_tables=tables
+        )
         lengths = _lengths(node, graph_json, input_data)
         if lengths is not None:
             # The live rows of each batch, sliced as the PyTorch reference
@@ -356,6 +396,7 @@ def set_sdpa_backward_inputs(
                     _batch_mask(mask, b, lq, lkv),
                     band,
                     alibi,
+                    fp8_tables=tables,
                 )
                 out[one, :, :lq] = out_b
                 stats[one, :, :lq] = stats_b
@@ -371,6 +412,4 @@ def set_sdpa_backward_inputs(
         d_out_scale = _d_out_scale(dv_max)
         if d_out_scale > 1:
             info = infos[uids["do"]]
-            input_data[info.uid] = round_to(
-                d_out.astype(np.float32) * np.float32(d_out_scale), info
-            )
+            input_data[info.uid] = round_to(d_out, info, scale=d_out_scale)

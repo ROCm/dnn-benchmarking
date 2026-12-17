@@ -60,22 +60,29 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
         )
         np.savez(job["inputs_path"], **{str(uid): data for uid, data in inputs.items()})
         return {"inputs": True}
-    if job["inputs_path"] is None:
-        inputs = None
-    else:
-        with np.load(job["inputs_path"], allow_pickle=False) as arrays:
-            inputs = {int(uid): arrays[uid] for uid in arrays}
+    inputs_path = Path(job["inputs_path"]) if job["inputs_path"] is not None else None
+
+    def load_inputs():
+        if inputs_path is not None and (
+            not job.get("create_inputs") or inputs_path.exists()
+        ):
+            return runner._read_inputs(inputs_path)
+        inputs = generate_input_data(
+            infos, config.seed, graph, recipe=config.input_recipe
+        )
+        if inputs_path is not None:
+            np.savez(inputs_path, **{str(uid): data for uid, data in inputs.items()})
+        return inputs
+
     ctx = runner._graph_context(
         graph_path,
         graph,
         infos,
         config,
         Reporter(output=io.StringIO(), quiet=True),
-        input_data=inputs,
+        load_inputs=load_inputs,
     )
-    expected = job["expected_fingerprint"]
-    if expected is not None and ctx.input_fingerprint != expected:
-        raise RuntimeError("PyTorch worker input fingerprint mismatch")
+    ctx.expected_input_fingerprint = job["expected_fingerprint"]
     if op == "engine":
         from ..execution import pytorch_ops
 
@@ -92,8 +99,12 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
                     )
                 )
             }
-        row, _ = runner._run_pytorch_row(ctx, "engine")
-        return {"row": asdict(row)}
+        try:
+            row, _ = runner._run_pytorch_row(ctx, "engine")
+        except runner._InputsError as e:
+            return {"input_error": {"message": str(e), "unsupported": e.unsupported}}
+        return {"row": asdict(row), "input_fingerprint": ctx.input_fingerprint}
+    runner._ensure_inputs(ctx)
     if op == "reference":
         row = runner._prepare_references(ctx)
         return {

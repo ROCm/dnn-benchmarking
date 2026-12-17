@@ -487,7 +487,7 @@ from dnn_benchmarking.reporting.suite_results import CorrectnessResult, Provider
 from dnn_benchmarking.validation import ReferenceOutput
 
 def inputs(infos, seed, graph, recipe):
-    if graph['name'] == 'unsupported':
+    if graph.get('name') == 'unsupported':
         raise UnsupportedGraphError('Unsupported ragged layout')
     return {7: np.arange(4, dtype=np.float32)}
 
@@ -500,6 +500,7 @@ def row(ctx, role):
     if ctx.graph_name == 'crash':
         print('worker crashed', file=sys.stderr, flush=True)
         os._exit(17)
+    child.runner._ensure_inputs(ctx)
     result = ProviderEngineResult('pytorch', None, 'success', role=role)
     result.ootb.host_stats = BenchmarkStats.from_timings([0.25, 0.5, 0.75])
     result.ootb.correctness = CorrectnessResult(True, 0.01, 0.001, n_total=4)
@@ -513,7 +514,9 @@ child.runner._philox_reference = philox
 child.runner._reference_provider = lambda config, graph: (object(), None)
 child.runner._run_pytorch_row = row
 sys.modules['dnn_benchmarking.execution.pytorch_ops'] = SimpleNamespace(
-    get_unsupported_operations=lambda graph: []
+    get_unsupported_operations=lambda graph: [
+        n["type"] for n in graph.get("nodes", []) if n["type"] == "UnknownAttributes"
+    ]
 )
 main = child.main
 """
@@ -557,6 +560,22 @@ def test_pytorch_worker_inputs_and_unsupported_graph(
     )
     assert result.status == "no_engines"
     assert result.message == "Unsupported ragged layout"
+
+    # When the runtime itself declines, it must not reach the input loader.
+    graph["nodes"] = [{"type": "UnknownAttributes"}]
+    path.write_text(json.dumps(graph), encoding="utf-8")
+    result = suite_runner.run_graph(
+        path,
+        graph,
+        [],
+        config,
+        Reporter(output=io.StringIO()),
+        [suite_runner.isolated_pytorch_plan],
+        pytorch_worker=worker,
+    )
+    (row,) = result.results
+    assert row.status == "skipped"
+    assert result.input_fingerprint is None
 
 
 def test_pytorch_worker_philox_transfers_dump_and_result(tmp_path, pytorch_rpc):

@@ -151,7 +151,7 @@ The writer recalculates the summary from `graphs`. The row counts include
 | `status` | string | `ok`, `no_engines` (no engine applies to the graph) or `error` (graph-level failure). |
 | `error` | string or null | Graph-level failure, as `ExceptionType: message`. A failure before any row runs has the prefix `Engine discovery failed: ` or `Input data generation failed: `. |
 | `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, the unsupported tensor data type, or why the tool cannot serve the layout of a variable-length or ragged SDPA graph (the message names the tensor). The console shows `no engines applicable: <message>`. |
-| `input_fingerprint` | string or null | First 12 hex characters of the SHA-256 over the input recipe, version, seed, and generated input tensors (hashes full tensors up to 64 KiB and samples head, strided, and tail slices for larger tensors). `null` when inputs are unavailable on the host. |
+| `input_fingerprint` | string or null | First 12 hex characters of the SHA-256 over the input recipe, version, seed, and generated input tensors. It hashes full tensors up to 64 KiB. For larger tensors, it hashes head, strided, and tail slices. FP8 inputs use encoded bytes. `null` if no runtime or reference generated or loaded inputs. |
 | `results` | array | One [row](#row) per engine or reference. Empty when `status` is `error`. When `status` is `no_engines` it has no engine rows, but it holds the `reference` row when `--validate pytorch` ran and PyTorch supports the graph. An SDPA forward graph with Philox dropout has no `reference` row, so with `no_engines` its `results` is empty (see [SDPA dropout](usage.md#sdpa-dropout)). |
 
 ### graph_id
@@ -229,7 +229,7 @@ See [usage.md](usage.md#compare).
 | `verdict` | string | See [Verdicts](#verdicts). |
 | `message` | string or null | Error message or skip reason. |
 | `started_at` | string | UTC ISO 8601 time when the row started. |
-| `elapsed_s` | float | Wall time of the whole row, seconds: build, priming, timing, validation, oracle and profiling. |
+| `elapsed_s` | float | Wall time of the whole row in seconds. It includes input preparation if the row requests it. It also includes build, priming, timing, validation, oracle and profiling. |
 | `metrics` | object | Graph values and GPU state. See [metrics](#metrics). |
 | `ootb` | object or null | The default (out-of-the-box) plan. See [plan](#plan). `null` when `status` is `error` or `skipped`. |
 | `oracle` | object or null | The tuned plan. See [oracle](#oracle). `null` unless `--oracle` ran for the row and tuning produced a result. |

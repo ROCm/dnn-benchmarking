@@ -75,6 +75,7 @@ class PyTorchWorker:
         *,
         expected_fingerprint: str | None = None,
         inputs_path: Path | None = None,
+        create_inputs: bool = False,
         dump: Any = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
@@ -99,6 +100,7 @@ class PyTorchWorker:
                     "inputs_path": (
                         str(inputs_path) if inputs_path is not None else None
                     ),
+                    "create_inputs": create_inputs,
                 },
                 self.timeout,
             )

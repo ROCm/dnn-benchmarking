@@ -170,7 +170,7 @@ def _normalize_pytorch_sdpa_settings(
 CACHE_MODE_CHOICES = ("warm", "cold", "rotate")
 
 INPUT_RECIPE_CHOICES = ("centered", "llm", "heavy_tail", "legacy", "zeros")
-INPUT_RECIPE_VERSION = 1
+INPUT_RECIPE_VERSION = 2
 
 PMC_SET_CHOICES = ("basic", "memory", "flops", "all")
 

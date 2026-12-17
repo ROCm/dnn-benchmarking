@@ -250,6 +250,32 @@ def executor(monkeypatch):
     return exe
 
 
+def test_cudnn_support_decline_skips_input_generation(executor, monkeypatch):
+    from dnn_benchmarking.execution import cudnn_executor
+
+    def decline():
+        raise _Declined("no compatible plan")
+
+    def unexpected_inputs(*args, **kwargs):
+        pytest.fail("cuDNN must check plan support before generating inputs")
+
+    monkeypatch.setattr(executor.graph, "check_support", decline)
+    monkeypatch.setattr(cudnn_executor, "CudnnExecutor", lambda *args: executor)
+    monkeypatch.setattr(suite_runner, "generate_input_data", unexpected_inputs)
+    result = suite_runner.run_graph(
+        Path("g.json"),
+        {},
+        [],
+        SuiteConfig(runtime="cudnn"),
+        suite_runner.Reporter(quiet=True),
+        [suite_runner.cudnn_planner(SimpleNamespace(__version__="test"), None)],
+    )
+    (row,) = result.results
+    assert row.status == "skipped"
+    assert row.skip_reason == "no compatible plan"
+    assert result.input_fingerprint is None
+
+
 def test_ootb_is_first_buildable_not_first_index(executor):
     executor.build()
     assert executor.selection["plan_index"] == 1
@@ -363,13 +389,12 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
     )
     monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
     executor.build()
-    ctx = SimpleNamespace(
-        config=SuiteConfig(metrics=MetricsConfig(basic=False)),
-        tensor_infos=[],
-        input_data={},
-        philox=None,
-        reference_outputs=None,
-        validation_skip_reason=None,
+    ctx = suite_runner._graph_context(
+        Path("g.json"),
+        {},
+        [],
+        SuiteConfig(metrics=MetricsConfig(basic=False)),
+        suite_runner.Reporter(quiet=True),
     )
 
     row = suite_runner._run_executor_row(

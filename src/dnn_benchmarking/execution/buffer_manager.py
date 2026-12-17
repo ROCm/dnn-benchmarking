@@ -3,10 +3,8 @@
 
 """Device buffer management and input generation for graph execution.
 
-Host data uses the *logical* representation of :class:`~..common.dtypes.DType`:
-dense arrays of ``dtype.numpy`` keyed by tensor UID. NumPy has no bfloat16 or
-fp8, so those travel as float32 values that are exactly representable in the
-graph type, and are encoded to raw words only when written to device storage.
+Host inputs are dense arrays keyed by tensor UID. FP8 inputs hold encoded
+bytes. Other inputs and all decoded outputs hold logical values.
 """
 
 import functools
@@ -114,9 +112,7 @@ def _storage_dtype(dtype: DType) -> np.dtype:
     """NumPy dtype of the raw device words for ``dtype``."""
     if dtype.name == "bfloat16":
         return np.dtype(np.uint16)
-    if dtype.name in _FP8_FORMATS:
-        return np.dtype(np.uint8)
-    return dtype.numpy
+    return dtype.input_numpy
 
 
 def _encode(data: np.ndarray, dtype: DType) -> np.ndarray:
@@ -135,6 +131,13 @@ def _decode(words: np.ndarray, dtype: DType) -> np.ndarray:
     if dtype.name in _FP8_FORMATS:
         return _fp8_values(dtype.name)[words]
     return words
+
+
+def _input_words(data: np.ndarray, dtype: DType) -> np.ndarray:
+    """Return encoded words, without re-encoding compact FP8 inputs."""
+    if dtype.is_fp8 and data.dtype == np.uint8:
+        return data
+    return _encode(data, dtype)
 
 
 def _storage_view(storage: np.ndarray, tensor_info: TensorInfo) -> np.ndarray:
@@ -203,11 +206,11 @@ def _fill_repeating(
         part = storage[start : start + flat.size]
         source = flat[: part.size]
         for index in iter_blocks(part.shape):
-            part[index] = _encode(source[index], tensor_info.dtype)
+            part[index] = _input_words(source[index], tensor_info.dtype)
 
 
 def _encode_to_storage(data: np.ndarray, tensor_info: TensorInfo) -> np.ndarray:
-    """Encode dense logical data into 1-D storage words in the graph layout.
+    """Pack dense input data into 1-D storage words in the graph layout.
 
     Data that already holds the storage words in a packed layout is returned
     as a flat view, without a copy. Otherwise the words are encoded block by
@@ -232,13 +235,13 @@ def _encode_to_storage(data: np.ndarray, tensor_info: TensorInfo) -> np.ndarray:
         for batch, view in _ragged_batch_views(storage, tensor_info):
             source = data[batch, :, : view.shape[1], :]
             for index in iter_blocks(view.shape):
-                view[index] = _encode(source[index], tensor_info.dtype)
+                view[index] = _input_words(source[index], tensor_info.dtype)
         return storage
     storage = np.zeros(tensor_info.storage_elements, dtype=storage_dtype)
     view = _storage_view(storage, tensor_info)
     data = np.broadcast_to(data, view.shape)
     for index in iter_blocks(view.shape):
-        view[index] = _encode(data[index], tensor_info.dtype)
+        view[index] = _input_words(data[index], tensor_info.dtype)
     return storage
 
 
@@ -364,13 +367,19 @@ def _generate_dropout_input(
 
     if role == "mask":
         # Draw one block at a time, so no full-size float32 draw exists.
-        data = np.empty(dims, dtype=dtype.numpy)
+        data = np.empty(dims, dtype=dtype.input_numpy)
+        if dtype.is_fp8:
+            zero, one = _f32_to_fp8(np.array([0, 1], dtype=np.float32), dtype.name)
         for index in iter_blocks(data.shape):
             draw = rng.random(data[index].shape, dtype=np.float32)
-            data[index] = draw < np.float32(keep)
+            mask = draw < np.float32(keep)
+            data[index] = np.where(mask, one, zero) if dtype.is_fp8 else mask
         return data
 
     if role in ("seed", "offset"):
+        if dtype.is_fp8:
+            one = _f32_to_fp8(np.float32(1), dtype.name)
+            return np.full(dims, one, dtype=np.uint8)
         high = 1
         if dtype.numpy.kind in "iu":
             high = min(2**31 - 1, int(np.iinfo(dtype.numpy).max))
@@ -378,6 +387,8 @@ def _generate_dropout_input(
         return values.astype(dtype.numpy)
 
     value = 1.0 / keep if role == "scale" else keep
+    if dtype.is_fp8:
+        return np.full(dims, _f32_to_fp8(np.float32(value), dtype.name), dtype=np.uint8)
     return _decode(_encode(np.full(dims, value, dtype=np.float32), dtype), dtype)
 
 
@@ -722,6 +733,33 @@ def _draw_float_block(
     )
 
 
+#: A uint16 draw indexes one of 65,536 quantized samples of each distribution.
+_FP8_SAMPLE_COUNT = 1 << 16
+
+
+@functools.lru_cache(maxsize=128)
+def _fp8_samples(
+    dtype: DType,
+    recipe: str,
+    role: str,
+    is_signed_conv: bool,
+    is_fp32_conv: bool,
+    head_dim: int,
+) -> np.ndarray:
+    """Sample and quantize the recipe once; use bytes for the per-element draw."""
+    values = _draw_float_block(
+        np.random.default_rng(0),
+        (1 if recipe == "zeros" else _FP8_SAMPLE_COUNT,),
+        recipe=recipe,
+        role=role,
+        is_signed_conv=is_signed_conv,
+        is_fp32_conv=is_fp32_conv,
+        head_dim=head_dim,
+        dtype=dtype,
+    )
+    return _f32_to_fp8(values, dtype.name)
+
+
 def input_fingerprint(input_data: Dict[int, np.ndarray], recipe: str, seed: int) -> str:
     """Deterministic 12-hex SHA-256 fingerprint of generated graph inputs."""
     h = hashlib.sha256()
@@ -763,10 +801,10 @@ def generate_input_data(
     recipe: str = "centered",
     use_torch: bool = True,
 ) -> Dict[int, np.ndarray]:
-    """Generate one graph-scoped logical input map.
+    """Generate one graph-scoped input map.
 
-    Returned arrays are dense logical ndarrays keyed by tensor UID, consumed
-    by both hipDNN buffers and reference providers. The default ``centered``
+    Returned arrays are dense and keyed by tensor UID. FP8 arrays hold
+    encoded bytes. Other arrays hold logical values. The default ``centered``
     recipe fills unconstrained floating-point operands from seeded ``N(0, 1)``
     (signed ``U[-1, 1)`` for fp16-output convolutions, ``N(0, d^-0.25)`` for
     SDPA Q/K, ``U[0, 1)`` for SDPA V and fp32/fp64 convolutions) and keeps
@@ -799,7 +837,9 @@ def generate_input_data(
     page_tables = _page_table_uids(graph_json)
     dropout_roles = _dropout_input_roles(graph_json)
     dropout_keep = _dropout_keep_rate(tensor_infos, dropout_roles)
-    dropout_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
+    dropout_seed, fp8_seed = np.random.SeedSequence(seed).spawn(2)
+    dropout_rng = np.random.default_rng(dropout_seed)
+    fp8_rng = np.random.default_rng(fp8_seed)
     signed_uids = _signed_input_uids(graph_json)
     fp32_conv_uids = _fp32_conv_input_uids(graph_json)
     roles = _tensor_roles(graph_json)
@@ -812,8 +852,9 @@ def generate_input_data(
         dtype = tensor_info.dtype
 
         if tensor_info.is_pass_by_value:
-            input_data[tensor_info.uid] = np.asarray(
-                [tensor_info.value], dtype=dtype.numpy
+            values = np.asarray([tensor_info.value], dtype=dtype.numpy)
+            input_data[tensor_info.uid] = (
+                _encode(values, dtype) if dtype.is_fp8 else values
             )
             continue
 
@@ -826,6 +867,26 @@ def generate_input_data(
             input_data[tensor_info.uid] = _generate_dropout_input(
                 tensor_info, dropout_role, dropout_keep, dropout_rng
             )
+        elif dtype.is_fp8:
+            role = roles.get(tensor_info.uid, "activation")
+            is_signed = tensor_info.uid in signed_uids
+            is_fp32_conv = tensor_info.uid in fp32_conv_uids
+            head_dim = (
+                tensor_info.dims[-1] if role == "sdpa_qk" and tensor_info.dims else 1
+            )
+            samples = _fp8_samples(
+                dtype, recipe, role, is_signed, is_fp32_conv, head_dim
+            )
+            data = np.empty(tensor_info.dims, dtype=dtype.input_numpy)
+            if recipe == "zeros":
+                data.fill(samples[0])
+            else:
+                for index in iter_blocks(data.shape):
+                    draws = fp8_rng.integers(
+                        _FP8_SAMPLE_COUNT, size=data[index].shape, dtype=np.uint16
+                    )
+                    data[index] = samples[draws]
+            input_data[tensor_info.uid] = data
         elif dtype.numpy.kind in "iub":
             # ponytail: zeros are safe for index/offset tensors (no OOB reads);
             # per-role structured generation (e.g. MoE offsets) is the upgrade path.
@@ -854,18 +915,25 @@ def generate_input_data(
             input_data[tensor_info.uid] = data
 
     set_sdpa_backward_inputs(
-        graph_json, tensor_infos, input_data, _rounded, use_torch=use_torch
+        graph_json, tensor_infos, input_data, _rounded, _fp8_values, use_torch=use_torch
     )
     return input_data
 
 
-def _rounded(values: np.ndarray, tensor_info: TensorInfo) -> np.ndarray:
-    """float32 ``values`` rounded to the logical values of the tensor's type."""
-    data = np.empty(tensor_info.dims, dtype=tensor_info.dtype.numpy)
+def _rounded(
+    values: np.ndarray, tensor_info: TensorInfo, *, scale: float = 1.0
+) -> np.ndarray:
+    """Round computed values to the host input representation of the tensor."""
+    dtype = tensor_info.dtype
+    data = np.empty(tensor_info.dims, dtype=dtype.input_numpy)
     for index in iter_blocks(data.shape):
-        data[index] = _decode(
-            _encode(values[index], tensor_info.dtype), tensor_info.dtype
-        )
+        block = values[index]
+        if scale != 1.0:
+            if dtype.is_fp8 and block.dtype == np.uint8:
+                block = _decode(block, dtype)
+            block = np.asarray(block, dtype=np.float32) * np.float32(scale)
+        words = _encode(block, dtype)
+        data[index] = words if dtype.is_fp8 else _decode(words, dtype)
     return data
 
 

@@ -104,6 +104,14 @@ from .sdpa_dropout import RngDump, find_rng_dump, philox_without_dump
 from .sdpa_graph import DenseSdpa
 
 
+class _InputsError(Exception):
+    """An input preparation failure belongs to the graph, not an engine row."""
+
+    def __init__(self, message: str, *, unsupported: bool = False) -> None:
+        super().__init__(message)
+        self.unsupported = unsupported
+
+
 @dataclass
 class _GraphContext:
     """Per-graph state shared by every row of one graph."""
@@ -114,7 +122,10 @@ class _GraphContext:
     tensor_infos: List[TensorInfo]
     config: SuiteConfig
     reporter: Reporter
-    input_data: Dict[int, Any]
+    input_data: Dict[int, Any] = field(default_factory=dict)
+    load_inputs: Optional[Callable[[], Optional[Dict[int, Any]]]] = None
+    expected_input_fingerprint: Optional[str] = None
+    worker_input_fingerprint: Optional[str] = None
     input_fingerprint: Optional[str] = None
     flops: Optional[int] = None
     io_bytes: Optional[int] = None
@@ -129,6 +140,7 @@ class _GraphContext:
     resources: ExitStack = field(default_factory=ExitStack)
     pytorch_worker: Optional[PyTorchWorker] = None
     inputs_path: Optional[Path] = None
+    create_worker_inputs: bool = False
 
 
 #: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
@@ -427,41 +439,67 @@ def _graph_context(
     reporter: Reporter,
     *,
     input_data: Optional[Dict[int, Any]] = None,
+    load_inputs: Optional[Callable[[], Optional[Dict[int, Any]]]] = None,
 ) -> _GraphContext:
-    """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
-    graph_name = graph_json.get("name", graph_path.stem)
-    if input_data is None:
-        input_data = generate_input_data(
-            tensor_infos,
-            config.seed,
-            graph_json,
-            recipe=config.input_recipe,
-            use_torch=not config.fast,
-        )
-    fp = input_fingerprint(input_data, config.input_recipe, config.seed)
-    # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
-    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+    """Create graph state. A loader defers input preparation until a row needs it."""
     ctx = _GraphContext(
         graph_path=graph_path,
         graph_json=graph_json,
-        graph_name=graph_name,
+        graph_name=graph_json.get("name", graph_path.stem),
         tensor_infos=tensor_infos,
         config=config,
         reporter=reporter,
-        input_data=input_data,
+        load_inputs=load_inputs,
         philox=find_rng_dump(graph_json),
-        input_fingerprint=fp,
     )
+    if load_inputs is None:
+        _ensure_inputs(ctx, input_data)
+    return ctx
+
+
+def _ensure_inputs(
+    ctx: _GraphContext, input_data: Optional[Dict[int, Any]] = None
+) -> None:
+    """Generate or load shared inputs once, then resolve their layouts."""
+    if ctx.input_fingerprint is not None:
+        return
+    config = ctx.config
+    try:
+        if ctx.load_inputs is not None:
+            input_data = ctx.load_inputs()
+        if input_data is None:
+            input_data = generate_input_data(
+                ctx.tensor_infos,
+                config.seed,
+                ctx.graph_json,
+                recipe=config.input_recipe,
+                use_torch=not config.fast,
+            )
+        fp = input_fingerprint(input_data, config.input_recipe, config.seed)
+        if ctx.expected_input_fingerprint not in (None, fp):
+            raise RuntimeError("PyTorch worker input fingerprint mismatch")
+        ctx.tensor_infos = resolve_varlen_layouts(
+            ctx.tensor_infos, ctx.graph_json, input_data
+        )
+    except UnsupportedGraphError as e:
+        raise _InputsError(str(e), unsupported=True) from e
+    except Exception as e:
+        raise _InputsError(
+            f"Input data generation failed: {type(e).__name__}: {e}"
+        ) from e
+    ctx.input_data = input_data
+    ctx.input_fingerprint = fp
     if config.metrics.basic:
         try:
-            ctx.flops = compute_flops(graph_json, ctx.input_data)
+            ctx.flops = compute_flops(ctx.graph_json, input_data)
         except Exception as e:
-            warn_once("analytical", f"compute_flops failed for {graph_name}: {e}")
+            warn_once("analytical", f"compute_flops failed for {ctx.graph_name}: {e}")
         try:
-            ctx.io_bytes = compute_io_bytes(tensor_infos)
+            ctx.io_bytes = compute_io_bytes(ctx.tensor_infos)
         except Exception as e:
-            warn_once("analytical", f"compute_io_bytes failed for {graph_name}: {e}")
-    return ctx
+            warn_once(
+                "analytical", f"compute_io_bytes failed for {ctx.graph_name}: {e}"
+            )
 
 
 def _package_version(distribution: str) -> str:
@@ -487,7 +525,13 @@ def _run_pytorch_row(
     """
     if ctx.pytorch_worker is not None:
         try:
-            row = _pytorch_request(ctx, "engine")["row"]
+            reply = _pytorch_request(
+                ctx, "engine", create_inputs=ctx.create_worker_inputs
+            )
+            if "input_error" in reply:
+                raise _InputsError(**reply["input_error"])
+            ctx.worker_input_fingerprint = reply.get("input_fingerprint")
+            row = reply["row"]
         except WorkerError as e:
             return (
                 ProviderEngineResult.error_row(
@@ -635,6 +679,7 @@ def _time_pytorch_row(
             pytorch_rocm_fa_library=config.pytorch_rocm_fa_library,
         )
         executor.prepare()
+        _ensure_inputs(ctx)
         # The executor's device, not the buffer manager's cuda:0 default.
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
@@ -684,7 +729,7 @@ def _time_pytorch_row(
                 ctx.graph_json
             )
         _add_pytorch_oracle(ctx, row)
-    except StallFallbackError:
+    except (StallFallbackError, _InputsError):
         raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
@@ -841,6 +886,8 @@ def run_single_provider_engine(
         if config.metrics.basic:
             row.ootb.workspace_bytes = executor.workspace_size
 
+        _ensure_inputs(ctx)
+
         buf_dev = _hipdnn_buffer_device(ctx.reference_outputs)
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
@@ -882,7 +929,7 @@ def run_single_provider_engine(
                 executor.execute_once(handle, variant_pack)
 
             _validate_row(row, ctx, bm, execute)
-    except StallFallbackError:
+    except (StallFallbackError, _InputsError):
         raise  # run_graph remeasures the whole graph unstalled.
     except KnobConstraintError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
@@ -1442,19 +1489,16 @@ class RuntimePlan:
             run selects several runtimes.
         engine_ids: Engines that apply (0 for each non-hipDNN row); empty
             means none.
-        rows: Builds the rows. It gets the shared graph context, or None when
-            no plan of the graph needs inputs.
+        rows: Builds the rows with the shared graph context.
         message: Why no engine applies.
         error: Why selection failed; the runtime then adds no rows.
-        needs_inputs: The rows, or the reference row this runtime promises
-            for a graph without engines, need generated inputs.
+        needs_inputs: Whether to prepare a shared reference when validation
+            is enabled, even if this runtime cannot run any engine rows.
     """
 
     runtime: str
     engine_ids: List[int] = field(default_factory=list)
-    rows: Callable[[Optional[_GraphContext]], List[ProviderEngineResult]] = (
-        lambda ctx: []
-    )
+    rows: Callable[[_GraphContext], List[ProviderEngineResult]] = lambda ctx: []
     message: Optional[str] = None
     error: Optional[str] = None
     needs_inputs: bool = False
@@ -1553,47 +1597,44 @@ def _run_graph(
         messages = [labelled(p, p.message) for p in plans if p.message]
         graph.message = "; ".join(messages) or None
 
-    ctx: Optional[_GraphContext] = None
-    if any(p.needs_inputs for p in plans):
-        try:
-            inputs_path = config.tuned_child_inputs
-            inputs = _read_inputs(inputs_path) if inputs_path is not None else None
-            if pytorch_worker is not None and any(
-                node.get("type") == "SdpaBackwardAttributes"
-                for node in graph_json.get("nodes") or []
-            ):
-                # Generate GPU-dependent inputs once without importing torch in hipDNN.
-                root = Path(
-                    resources.enter_context(
-                        tempfile.TemporaryDirectory(prefix="dnn-bench-inputs-")
-                    )
-                )
-                inputs_path = root / "inputs.npz"
-                inputs = pytorch_worker.run(
-                    "inputs", graph_path, config, inputs_path=inputs_path
-                )["input_data"]
-            ctx = _graph_context(
-                graph_path,
-                graph_json,
-                tensor_infos,
-                config,
-                reporter,
-                input_data=inputs,
+    inputs_path = config.tuned_child_inputs
+    worker_inputs = (
+        inputs_path is None
+        and pytorch_worker is not None
+        and any(
+            node.get("type") == "SdpaBackwardAttributes"
+            for node in graph_json.get("nodes") or []
+        )
+    )
+    if worker_inputs:
+        root = Path(
+            resources.enter_context(
+                tempfile.TemporaryDirectory(prefix="dnn-bench-inputs-")
             )
-        except UnsupportedGraphError as e:
-            graph.engine_ids = []
-            graph.message = str(e)
-            return graph
-        except Exception as e:
-            errors.append(f"Input data generation failed: {type(e).__name__}: {e}")
-            graph.error = "; ".join(errors)
-            return graph
-        ctx.graph_json_str = json.dumps(graph_json)
-        ctx.resources = resources
-        ctx.pytorch_worker = pytorch_worker
-        ctx.inputs_path = inputs_path
-        graph.input_fingerprint = ctx.input_fingerprint
-        if config.validation.enabled:
+        )
+        inputs_path = root / "inputs.npz"
+
+    def load_inputs() -> Optional[Dict[int, Any]]:
+        if inputs_path is None:
+            return None
+        if worker_inputs and not inputs_path.exists():
+            # Generate GPU-dependent inputs in the PyTorch process.
+            return pytorch_worker.run(
+                "inputs", graph_path, config, inputs_path=inputs_path
+            )["input_data"]
+        return _read_inputs(inputs_path)
+
+    ctx = _graph_context(
+        graph_path, graph_json, tensor_infos, config, reporter, load_inputs=load_inputs
+    )
+    ctx.graph_json_str = json.dumps(graph_json)
+    ctx.resources = resources
+    ctx.pytorch_worker = pytorch_worker
+    ctx.inputs_path = inputs_path
+    ctx.create_worker_inputs = worker_inputs
+    try:
+        if config.validation.enabled and any(p.needs_inputs for p in plans):
+            _ensure_inputs(ctx)
             reference_row = (
                 _prepare_worker_references(ctx)
                 if pytorch_worker is not None
@@ -1601,8 +1642,18 @@ def _run_graph(
             )
             if reference_row is not None:
                 graph.results.append(reference_row)
-    for plan in plans:
-        graph.results.extend(plan.rows(ctx))
+        for plan in plans:
+            graph.results.extend(plan.rows(ctx))
+    except _InputsError as e:
+        graph.results.clear()
+        if e.unsupported:
+            graph.engine_ids = []
+            graph.message = str(e)
+        else:
+            errors.append(str(e))
+            graph.error = "; ".join(errors)
+        return graph
+    graph.input_fingerprint = ctx.input_fingerprint or ctx.worker_input_fingerprint
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
         modes = {
             plan.timing.mode
@@ -1621,7 +1672,7 @@ def _run_graph(
             raise MixedModeFallbackError(
                 "mixed staged and events timing within this graph"
             )
-    if ctx is not None and config.metrics.opt_in_pass_requested:
+    if ctx.input_fingerprint is not None and config.metrics.opt_in_pass_requested:
         # Free GPU reference tensors before launching external profiler
         # children so profiling never shifts parent buffer allocation during
         # OOTB timing and children still get full VRAM.
@@ -1994,7 +2045,7 @@ def rocke_planner(session: RockeSession) -> GraphPlanner:
         if not kernels:
             return RuntimePlan("rocke", message="; ".join(reasons))
 
-        def rows(ctx: Optional[_GraphContext]) -> List[ProviderEngineResult]:
+        def rows(ctx: _GraphContext) -> List[ProviderEngineResult]:
             return [
                 _report_row(
                     reporter,
@@ -2053,11 +2104,13 @@ def _run_executor_row(
     try:
         from .pytorch_buffer_manager import PyTorchCudaBufferManager
 
+        executor = make_executor()
+        _ensure_inputs(ctx)
+
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
         if rot_warnings:
             row.warnings = (row.warnings or []) + rot_warnings
-        executor = make_executor()
         if runtime == "cudnn":
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
@@ -2091,7 +2144,7 @@ def _run_executor_row(
             if runtime == "cudnn":
                 _record_dispatch(row, executor.capture_dispatch)
             _validate_row(row, ctx, bm, executor.execute_once)
-    except StallFallbackError:
+    except (StallFallbackError, _InputsError):
         raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
@@ -2159,7 +2212,7 @@ def aiter_planner(session: AiterSession) -> GraphPlanner:
                 error=f"AITER backend selection failed: {type(e).__name__}: {e}",
             )
 
-        def rows(ctx: Optional[_GraphContext]) -> List[ProviderEngineResult]:
+        def rows(ctx: _GraphContext) -> List[ProviderEngineResult]:
             return [
                 _report_row(
                     reporter,

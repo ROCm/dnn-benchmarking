@@ -115,6 +115,10 @@ class PyTorchCudaBufferManager:
             if tensor is None:
                 continue
             source = torch.from_numpy(np.asarray(data))
+            if tensor_info.dtype.is_fp8 and source.dtype == torch.uint8:
+                # Copy the bytes without asking PyTorch to convert FP8 values.
+                tensor.view(torch.uint8).copy_(source)
+                continue
             if tuple(source.shape) != tuple(tensor.shape):
                 tensor.copy_(source)  # broadcast copy
                 continue

@@ -417,6 +417,17 @@ seeded, versioned recipe (`run.config.input_recipe` and
 - `zeros`: diagnostic all-zero float fill (positive norm variances/scales kept
   at `1.0`).
 
+Without validation, the tool generates graph inputs after a runtime checks
+plan support. A runtime that rejects the graph at this step uses no generated
+inputs. With `--validate pytorch`, the reference can still use the inputs when
+no hipDNN engine applies.
+
+Input recipe version 2 stores each 8-bit floating-point (FP8) input as one
+encoded byte per element. The random generator selects bytes from a table
+of quantized samples for each distribution. FP8 input values can differ
+from version 1 for the same seed. The `zeros` recipe uses `1.0` for E8M0
+because that format has no zero.
+
 ## Stop rule
 
 The loop stops when both conditions are true:

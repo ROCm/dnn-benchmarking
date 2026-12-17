@@ -24,9 +24,8 @@ class DType:
     Attributes:
         name: Graph JSON name, lower case.
         size: Bytes per element in device storage.
-        numpy: Host dtype of the logical values. NumPy has no bfloat16 or fp8,
-            so those are exchanged as float32 values that are exactly
-            representable in the graph type.
+        numpy: Host dtype of logical values. NumPy has no bfloat16 or FP8,
+            so their decoded values use float32.
         torch_name: ``torch`` attribute name, or None when torch has no match.
     """
 
@@ -34,6 +33,15 @@ class DType:
     size: int
     numpy: np.dtype
     torch_name: Optional[str]
+
+    @property
+    def is_fp8(self) -> bool:
+        return self.name.startswith("fp8_")
+
+    @property
+    def input_numpy(self) -> np.dtype:
+        """Host input dtype. FP8 input arrays hold encoded bytes."""
+        return np.dtype(np.uint8) if self.is_fp8 else self.numpy
 
     def torch_dtype(self) -> Any:
         """The torch dtype; raises UnsupportedGraphError if this torch lacks it."""

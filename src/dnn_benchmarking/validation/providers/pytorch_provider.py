@@ -326,7 +326,12 @@ class PyTorchReferenceProvider(ReferenceProvider):
                 tensor = tensor.to(device)
             data_type = tensor_data_type(tensor_json_by_uid.get(uid, {}), graph_json)
             if data_type is not None:
-                tensor = tensor.to(get_dtype(data_type).torch_dtype())
+                dtype = get_dtype(data_type)
+                torch_dtype = dtype.torch_dtype()
+                if dtype.is_fp8 and data.dtype == np.uint8:
+                    tensor = tensor.view(torch_dtype)
+                else:
+                    tensor = tensor.to(torch_dtype)
             if float64 and tensor.is_floating_point():
                 tensor = tensor.to(torch.float64)
             tensors[uid] = tensor

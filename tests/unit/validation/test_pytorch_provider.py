@@ -79,6 +79,32 @@ class TestPyTorchProviderConv:
         assert output.shape == (1, 1, 3, 3)
         assert np.allclose(output, 9.0)
 
+    def test_float64_reference_reinterprets_fp8_input_codes(self) -> None:
+        if not hasattr(torch, "float8_e4m3fn"):
+            pytest.skip("torch has no float8_e4m3fn")
+        graph = {
+            "tensors": [
+                {"uid": 1, "dims": [1, 1, 1, 3], "data_type": "fp8_e4m3"},
+                {"uid": 2, "dims": [1, 1, 1, 1], "data_type": "float"},
+                {"uid": 3, "dims": [1, 1, 1, 3], "data_type": "float"},
+            ],
+            "nodes": [
+                {
+                    "type": "ConvolutionFwdAttributes",
+                    "inputs": {"x_tensor_uid": 1, "w_tensor_uid": 2},
+                    "outputs": {"y_tensor_uid": 3},
+                    "parameters": {"pre_padding": [0, 0], "stride": [1, 1]},
+                }
+            ],
+        }
+        # E4M3 codes for 1, -1, and 0.5; a 1-by-1 convolution doubles them.
+        codes = np.array([[[[0x38, 0xB8, 0x30]]]], dtype=np.uint8)
+        weight = np.full((1, 1, 1, 1), 2, dtype=np.float32)
+        output = ReferenceProviderRegistry.get_provider("pytorch").compute_reference(
+            graph, {1: codes, 2: weight}, precision=ReferencePrecision.FLOAT64
+        )
+        np.testing.assert_array_equal(output[3].data, [[[[2, -2, 1]]]])
+
     def test_conv_fwd_with_padding(self) -> None:
         """Test 2D convolution with padding."""
         provider = ReferenceProviderRegistry.get_provider("pytorch")

@@ -16,6 +16,7 @@ import pytest
 
 from dnn_benchmarking.common.exceptions import ExecutionError, UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import (
+    EngineSelection,
     MetricsConfig,
     PyTorchSdpaBackendName,
     ReferencePrecision,
@@ -31,7 +32,7 @@ from dnn_benchmarking.metrics._diagnostic import reset as reset_warnings
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.statistics import BenchmarkStats, TimingInfo
 from dnn_benchmarking.reporting.suite_results import OracleResult, graph_id_for
-from tests.rocke_graphs import sdpa_graph
+from tests.rocke_graphs import bshd_tensor, sdpa_graph
 
 GRAPH = {"name": "g", "nodes": [], "tensors": []}
 PATH = Path("g.json")
@@ -874,7 +875,48 @@ def test_unsupported_graph_still_gets_the_pytorch_reference_row(fake_torch):
     assert [(r.runtime, r.role, r.engine_id, r.verdict) for r in graph.results] == [
         ("pytorch", "reference", None, "reference")
     ]
+    assert graph.input_fingerprint is not None
     assert graph.results[0].ootb.gpu_kernel_stats is not None
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["discovered", "selected"])
+def test_all_engines_decline_huge_fp8_paged_kv_without_host_inputs(
+    fake, monkeypatch, explicit
+):
+    def unexpected_inputs(*args, **kwargs):
+        pytest.fail("Engine support must be checked before allocating paged K/V")
+
+    monkeypatch.setattr(suite_runner, "generate_input_data", unexpected_inputs)
+    graph = sdpa_graph(b=2048, hkv=4, s=1, max_seq_len_kv=32768)
+    graph["tensors"][1:3] = [
+        bshd_tensor(uid, name, 4194304, 4, 16, 128, "fp8_e4m3")
+        for uid, name in [(2, "paged_k"), (3, "paged_v")]
+    ]
+    for uid, name in [(5, "page_table_k"), (6, "page_table_v")]:
+        graph["nodes"][0]["inputs"][f"{name}_tensor_uid"] = uid
+        graph["tensors"].append(bshd_tensor(uid, name, 2048, 1, 2048, 1, "int32"))
+    reasons = ["Forced engine not applicable", "Backend support check failed"]
+    fake.prepare_errors = {
+        uid: UnsupportedGraphError(reason) for uid, reason in enumerate(reasons, 1)
+    }
+    config = SuiteConfig()
+    if explicit:
+        # These are the selections after --engine name patterns are resolved.
+        config.resolved_engine_selections = [EngineSelection(1), EngineSelection(2)]
+    handle = _Handle({1: "hipkernel:Gfx950AttentionDense", 2: "hipkernel:flydsl_sdpa"})
+    result = suite_runner.run_graph(
+        PATH,
+        graph,
+        GraphLoader().extract_tensor_info(graph),
+        config,
+        Reporter(io.StringIO()),
+        [suite_runner.hipdnn_planner(handle)],
+    )
+    assert result.input_fingerprint is None
+    assert result.error is None
+    assert [(row.status, row.skip_reason) for row in result.results] == [
+        ("skipped", reason) for reason in reasons
+    ]
 
 
 def _varlen_graph(sources=("q", "kv")):
@@ -1779,7 +1821,7 @@ def test_all_discovered_engines_excluded_skips_inputs(fake, monkeypatch):
     def unexpected_inputs(*args, **kwargs):
         raise AssertionError("excluded engines must not generate inputs")
 
-    monkeypatch.setattr(suite_runner, "_graph_context", unexpected_inputs)
+    monkeypatch.setattr(suite_runner, "generate_input_data", unexpected_inputs)
     fake.discovered = [1, 2]
     graph, _ = _run(excluded_engines=[1, 2])
     assert graph.status == "no_engines"
@@ -2073,6 +2115,19 @@ class TestPytorchRuntime:
 
         assert row.status == "error"
         assert row.error_message == "ExecutionError: PyTorch GPU not available"
+
+    def test_compile_decline_skips_input_generation(self, fake_torch, monkeypatch):
+        fake_torch.torch_error = UnsupportedGraphError("unsupported attention variant")
+
+        def unexpected_inputs(*args, **kwargs):
+            pytest.fail("PyTorch must compile the graph before generating inputs")
+
+        monkeypatch.setattr(suite_runner, "generate_input_data", unexpected_inputs)
+        result = self._run()
+        (row,) = result.results
+        assert row.status == "skipped"
+        assert row.skip_reason == "unsupported attention variant"
+        assert result.input_fingerprint is None
 
     def test_engine_row_gets_no_reference_warnings(self, fake_torch, monkeypatch):
         from dnn_benchmarking.execution import pytorch_ops
