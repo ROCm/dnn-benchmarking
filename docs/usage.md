@@ -63,7 +63,9 @@ gives the store rules and the tag vocabulary. The public store is
 4. It skips, with a warning, each object whose content does not hash to its
    key, and each name under the prefix that is not an object key.
 5. It removes the cached objects that the store no longer lists.
-6. `--tag` then selects from the objects.
+6. It warns about [unfamiliar tags](graph-store.md#3-conventional-tags) on new
+   or changed objects. These warnings do not skip objects.
+7. `--tag` then selects from the objects.
 
 A listing or download error that remains after the retries stops the run
 with exit code 1. The objects that arrived stay in the cache with their

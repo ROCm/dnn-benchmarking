@@ -146,6 +146,8 @@ def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:
                 f"Graph store {url}: ignored {len(synced.ignored)} name(s) that "
                 f"are not object keys, first {synced.ignored[0]}"
             )
+        for warning in synced.tag_warnings:
+            reporter.warning(f"Graph store {url}: {warning}")
         files.extend(str(p) for p in synced.paths)
     return files
 
