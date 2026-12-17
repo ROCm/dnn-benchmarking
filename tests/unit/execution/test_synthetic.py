@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import builtins
+from contextlib import ExitStack
 import ctypes as ct
 from dataclasses import replace
 import itertools
@@ -16,6 +17,7 @@ import pytest
 
 from dnn_benchmarking.cli import suite_runner_cli
 from dnn_benchmarking.cli.main import main
+from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.execution import pytorch_dispatch
 from dnn_benchmarking.execution import synthetic_driver as driver
 from dnn_benchmarking.execution import synthetic_executor as executor
@@ -185,6 +187,7 @@ class FakeDriver:
         self.clock_ms = 0.0
         self.fail_kernel = None
         self.timeout_once = False
+        self.fail_gate_drain = False
         self.image_writes = []
 
     def __getattr__(self, name):
@@ -215,6 +218,8 @@ class FakeDriver:
             self.stream = None
         elif name == "StreamSynchronize":
             assert a[0] == self.stream
+            if self.fail_gate_drain and any(words[0] for words in self.mapped.values()):
+                return 719
         elif name in {"ModuleLoadData", "ModuleLoadDataEx"}:
             handle = a[0]._obj.value = next(self.handles)
             self.modules[handle] = a[1]
@@ -266,6 +271,8 @@ class FakeDriver:
                 assert self.mapped[address][0] == 0
                 self.mapped[address][1] = self.timeout_once
                 self.timeout_once = False
+                if self.fail_gate_drain:
+                    return 719
             else:
                 assert address in self.allocations
                 if kernel == self.fail_kernel:
@@ -493,6 +500,36 @@ def test_timeout_discards_staged_samples_and_launch_error_isolated(
     assert norm["status"] == "error" and norm["ootb"] is None
     assert bn["status"] == "success" and bn["ootb"]["timing"]["mode"] == "staged"
     assert not native.allocations and not native.events and not native.mapped
+
+
+def test_native_gate_rejects_rearm_before_drain(monkeypatch):
+    _, native = _install(monkeypatch, "hiprtc")
+    with ExitStack() as resources:
+        session = driver.open_driver(resources)
+        gate = session.gate(session.load(b"fake image", resources), resources)
+        gate.arm()
+        gate.release()
+        try:
+            with pytest.raises(ExecutionError):
+                gate.arm()
+            (words,) = native.mapped.values()
+            assert words[0] == 1
+        finally:
+            gate.close()
+        gate.arm()
+        gate.close()
+
+
+@pytest.mark.parametrize("backend", ["hiprtc", "nvrtc"])
+def test_failed_gate_drain_keeps_signal_and_module(tmp_path, monkeypatch, backend):
+    _, native = _install(monkeypatch, backend)
+    native.fail_gate_drain = True
+    with pytest.raises(ExecutionError, match="StreamSynchronize"):
+        _result(tmp_path / "report.json", "--synthetic-op", "conv")
+    (words,) = native.mapped.values()
+    assert words[0] == 1
+    gate_image = native.image_writes[-1]
+    assert gate_image in native.modules.values()
 
 
 def test_compiler_error_is_reported_and_not_cached(tmp_path, monkeypatch, capsys):

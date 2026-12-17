@@ -516,7 +516,7 @@ cache stores PTX. The driver can still compile PTX when it loads the module.
 
 Synthetic mode does not support graph inputs, `--tag`, `--validate pytorch`,
 `--oracle`, `--autotune`, `--fast`, or `--fresh-state`. Engine selection,
-profiling passes, PyTorch dispatch, and non-default input recipes also
+profiling passes, PyTorch SDPA options, and non-default input recipes also
 return exit code 2. The synthetic input generator uses `--seed`.
 
 The result uses [schema v3](results-schema.md#synthetic-results).

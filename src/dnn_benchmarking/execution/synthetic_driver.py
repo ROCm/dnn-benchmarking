@@ -355,9 +355,7 @@ class NativeDriver:
         if self.is_hip:
             args += (ct.c_uint64(self.gate_ticks),)
         cmd = self.command(kernel, (1, 1, 1), (1, 1, 1), args)
-        gate = _NativeGate(self, cmd, (ct.c_uint32 * 2).from_address(host))
-        stack.callback(gate.close)
-        return gate
+        return _NativeGate(self, cmd, (ct.c_uint32 * 2).from_address(host))
 
 
 class _NativeEvents:
@@ -385,6 +383,8 @@ class _NativeGate:
         self._pending = False
 
     def arm(self):
+        if self._pending:
+            raise ExecutionError("previous timing gate has not drained")
         self._words[1] = 0
         self._words[0] = 0
         self._pending = True

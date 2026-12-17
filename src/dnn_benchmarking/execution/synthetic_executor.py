@@ -86,15 +86,17 @@ class SyntheticExecutor:
         work = (
             work_dir(config.benchmark_work_dir) if config.benchmark_work_dir else None
         )
+        self._gate = self._flush = None
+        module_resources = ExitStack()
+        resources.callback(self._close_module_resources, module_resources)
         start = perf_counter()
         self._module = driver.load(
-            _compiled_image(driver.compiler, driver.arch, work), resources
+            _compiled_image(driver.compiler, driver.arch, work), module_resources
         )
         self._module_ms = (perf_counter() - start) * 1000
         self._engine_id = f"synthetic:{driver.compiler.name}"
         self._engine_name = f"SYNTHETIC_{driver.compiler.name.upper()}"
         self._fill = driver.function(self._module, "synthetic_fill")
-        self._gate = self._flush = None
         self._fallback_reason = None
         policy = config.timing_policy
         if policy.stall_gate and policy.timing_block == 1:
@@ -104,9 +106,14 @@ class SyntheticExecutor:
                 except (AttributeError, ExecutionError) as exc:
                     self._fallback_reason = str(exc)
                 else:
-                    resources.enter_context(gate_resources.pop_all())
+                    module_resources.enter_context(gate_resources.pop_all())
         if policy.cache_mode == "cold":
-            self._prepare_flush(resources)
+            self._prepare_flush(module_resources)
+
+    def _close_module_resources(self, resources):
+        if self._gate is not None:
+            self._gate.close()
+        resources.close()
 
     def _prepare_flush(self, resources):
         driver = self._driver

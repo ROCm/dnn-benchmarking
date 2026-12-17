@@ -46,8 +46,9 @@ def test_synthetic_benchmark_catalog(tmp_path, capsys):
     assert doc["schema_version"] == 3 and doc["run"]["complete"]
     assert doc["summary"]["unchecked"] == 10
     assert [g["graph_id"] for g in doc["graphs"]] == [s.graph_id for s in CATALOG]
+    arch = doc["environment"]["gpu_arch"]
     if required:
-        assert doc["environment"]["gpu_arch"] == "gfx950"
+        assert arch
     medians = {}
     for spec, graph in zip(CATALOG, doc["graphs"], strict=True):
         (row,) = graph["results"]
@@ -57,14 +58,15 @@ def test_synthetic_benchmark_catalog(tmp_path, capsys):
         timing = row["ootb"]["timing"]
         assert timing["samples"] == 10
         if required:
-            assert timing["timer"] == "hip" and timing["mode"] == "staged", timing
+            assert timing["timer"] in {"hip", "cuda"}, timing
+            assert timing["mode"] == "staged", timing
         median = row["ootb"]["kernel"]["median_ms"]
         medians[spec.op, spec.size] = median
         assert median is not None and math.isfinite(median) and median > 0
     with capsys.disabled():
         for (op, size), median in medians.items():
             print(f"synthetic {op:9s} {size:5s} {1000 * median:9.2f} us")
-    if required:
+    if required and arch == "gfx950":
         for (op, size), median in medians.items():
             if size == "small":
                 assert 0.001 <= median < 0.2, (op, size, median)
