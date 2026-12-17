@@ -39,13 +39,23 @@ internal Jira or Confluence links, credentials. The repo is public. CI runs `git
 4. Run `python <skill>/leak_sweep.py --terms <scratch terms> <files>` (`leak-patterns.txt` beside
    it; omit `--terms` when empty). Exit 1 lists `<file>:<line>: <token>`. Without `--output` the
    sweep applies no allow-list: use it for the PR's history and text. Add `--output` only for
-   review output and PR-body drafts this skill writes; it applies `leak-allow.txt`, and their hits
-   are redacted before the user sees them.
-5. Check binaries and committed artifacts that `leak_sweep.py` cannot scan (it exits 2 on NUL
-   bytes): run `git -C <clone> diff --numstat <base> <head>` (rows with `-` counts) and
+   review output and PR-body drafts this skill writes; it applies `leak-allow.txt` to the public
+   patterns, and their hits are redacted before the user sees them. Credential hits and `--terms`
+   hits are never allow-listed. Exit 2 (usage, I/O or undecodable text) is not clean: report the
+   file and decode it by hand or inspect it.
+5. Sweep the artifacts of every commit, not only those at `<head>`: the history patch shows a
+   binary or UTF-16 file only as `Binary files ... differ`, and a file added in one commit and
+   removed in a later one is absent from the base and head trees. For each commit in
+   `git -C <clone> rev-list --no-merges <base>..<head>`, list its added and modified blobs with
+   `git -C <clone> diff-tree -r --no-commit-id --diff-filter=AM <commit>` (new blob ID and path
+   per row; skip a blob ID already seen). Write each blob to a scratch file with
+   `git -C <clone> cat-file blob <blob>` and run it through step 4 (`leak_sweep.py` reads
+   BOM-marked UTF-16 and UTF-8). Exit 2 on a blob (NUL bytes without a BOM, or other undecodable
+   content) is a finding to inspect by hand, never clean. Then run
+   `git -C <clone> diff --numstat <base> <head>` (rows with `-` counts) and
    `git -C <clone> diff --summary <base> <head>`. Flag unexpected binaries, archives, caches,
-   venvs, screenshots or committed logs; each listed file needs a stated reason, and images or
-   logs must be opened and inspected.
+   venvs, screenshots or committed logs, at head or in any earlier commit; each listed file needs a
+   stated reason, and images or logs must be opened and inspected.
 
 Classify each hit in the PR's history and text by judgment:
 

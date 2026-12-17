@@ -6,7 +6,7 @@ Runs code: proof.
 
 Read first: `lanes/common.md`.
 
-Every hipDNN read follows `lanes/common.md` § Reading hipDNN (DB-16). The finding names the arch whose pin it was read at.
+Every hipDNN read follows `lanes/common.md` § Reading hipDNN (DB-16). The finding names the arch whose build commit it was read at.
 
 ## Checks
 
@@ -72,4 +72,4 @@ reading gets wrong.
 
 Report one `DB-n:` line per check: `DB-n: no finding <evidence>`, `DB-n: N/A <reason>`, or a finding block.
 Give each finding a hand-sized case, not a prose argument.
-State the hipDNN contract side (both, develop only, pin only) and the arch of the pin.
+State the hipDNN contract side (both, develop only, build only) and the arch of the build.

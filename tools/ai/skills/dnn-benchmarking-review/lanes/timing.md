@@ -152,8 +152,8 @@ Disclosure check (local, no torch): for each backend name in the `aiter_executor
 **Prove it:** all on the GPU host after approval, `untested recipe` unless stated.
 
 1. Identical-config control on gfx950: hipDNN engine `Gfx950AttentionDense` against the rocKE `bm256_bn64` variant on at least 3 attention graphs. Expect `dnn-benchmark compare` to report every pair within noise. The spread this control shows is the noise floor for judging the change.
-2. Telemetry A/B: `--metrics off` against default in `events` mode (and `--timing-block 50`) on `sample_conv_fwd`, 3 interleaved runs. Expect medians equal within IQR; a gap means the sampler thread perturbs the span.
-3. Stage order: repeat the runtime list in reverse order. Expect identical medians within IQR.
+2. Telemetry A/B: `--no-metrics` against default (`--metrics`) in `events` mode (and `--timing-block 50`) on `sample_conv_fwd`, 3 interleaved runs. `--no-metrics` sets `metrics.basic` false, so `_measure_row` creates no `GpuSmiProbe` and starts no `sample_during` thread (no `clocks_after`). Expect medians equal within IQR; a gap means the sampler thread perturbs the span.
+3. Stage order: the CLI runs runtimes in `RuntimeName` order whatever the `--runtime` order (`parse_runtime_selection`), so `--runtime pytorch,hipdnn` does not reverse the rows. Alternate separate single-runtime invocations instead: `--runtime hipdnn` then `--runtime pytorch`, then `pytorch` then `hipdnn`, interleaved over 3 rounds, and compare each runtime's medians across the two positions. Expect identical medians within IQR. A single-process both-runtimes order test needs an explicit recipe (`untested recipe`, for example a throwaway harness that calls the executors in the reverse order).
 4. `rocprofv3` kernel-trace durations against the row median: within the event floor.
 
 **Tier:** IMPORTANT. BLOCKING when a new runtime row is added whose `mode` or `launch_mode` can differ from the hipDNN row without a gate or legend.

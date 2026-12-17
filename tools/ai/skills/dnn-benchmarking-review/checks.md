@@ -25,7 +25,7 @@ and lives in `lanes/common.md`.
 | DB-13 | how a refused graph is reported | `INPUTS` | `lanes/inputs.md` |
 | DB-14 | tensor-shape assumptions against the real producer | `INPUTS` | `lanes/inputs.md` |
 | DB-15 | a relaxed refusal or comparison rule reaches code that was never written for it | `INPUTS` | `lanes/inputs.md` |
-| DB-16 | the hipDNN contract at the pin and at the tip | (common) | `lanes/common.md` § Reading hipDNN (DB-16) |
+| DB-16 | the hipDNN contract at the build and at the tip | (common) | `lanes/common.md` § Reading hipDNN (DB-16) |
 | DB-17 | dependency pin bumps (`rocm-pin.json` per arch, the `aiter` gitlink) | `PIN` | `lanes/pin.md` |
 | DB-18 | the change merged onto `main`'s tip | `DRIFT` | `lanes/drift.md` |
 | DB-19 | the regression test fails without the fix | `TESTQ` | `lanes/test-quality.md` |

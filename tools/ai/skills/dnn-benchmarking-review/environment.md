@@ -62,9 +62,9 @@ local green.
 | `RUN` | run host (unit tier at the pinned head) |
 | `TIMING` | static review local; GPU measurements go to the GPU host, only after the user approves the exact run |
 
-Run lanes (`yes-host`) and any `proof` lane that writes a `<LANE>-run/` recipe (`PROC`, `REPRO`,
-`TIMING`, `VERDICT`, `TESTQ`) follow the two-phase rule (`Phase A` → `Phase B` → `<LANE>-f1`) in
-`lanes/common.md` § Placement, using the run-host recipe below for phase B.
+Run lanes (`yes-host`: `RUN`, `DRIFT`, `TESTQ`, `VERDICT`) and any `proof` lane that writes a
+`<LANE>-run/` recipe (`PROC`, `REPRO`, `TIMING`) follow the two-phase rule (`Phase A` → `Phase B` →
+`<LANE>-f1`) in `lanes/common.md` § Placement, using the run-host recipe below for phase B.
 
 ## Run-host recipe (CPU tier and mutants)
 
@@ -88,10 +88,11 @@ must fail (with any `-k` filter), and what bug it models.
 
 `Mutation:` runs the list when it names a recipe, in whatever input format that recipe takes.
 
-With `Mutation: none`, apply each mutant by hand. First run its tests for a green baseline. Set
-`PYTHONDONTWRITEBYTECODE=1`. Check that the replaced text occurs exactly once. Run the tests, then
-restore the file. Record per mutant the diff, the test log and KILLED, SURVIVED or SKIP (SKIP when
-the baseline is red).
+With `Mutation: none`, apply each mutant by hand. First run its tests for a green baseline. Give
+each mutant its own fresh bytecode cache directory (`python -X pycache_prefix=<fresh tmp dir>`, or
+`PYTHONPYCACHEPREFIX`) and set `PYTHONDONTWRITEBYTECODE=1`. Check that the replaced text occurs
+exactly once. Run the tests, then restore the file. Record per mutant the diff, the test log and
+KILLED, SURVIVED or SKIP (SKIP when the baseline is red).
 
 ## Known baseline failures
 
@@ -105,8 +106,10 @@ the baseline is red).
 
 - **Stale bytecode in mutation runs.** Python reuses a `.pyc` when the source's mtime (whole
   seconds) and size match. Two mutants of one file with the same byte delta, written within one
-  second, ran the first mutant's bytecode and blamed the wrong test. Set
-  `PYTHONDONTWRITEBYTECODE=1` in every mutation loop.
+  second, ran the first mutant's bytecode and blamed the wrong test.
+  `PYTHONDONTWRITEBYTECODE=1` stops writes but not reads of a `.pyc` that already exists. Run each
+  mutant with a fresh bytecode cache directory (`-X pycache_prefix=<fresh tmp dir>`, or
+  `PYTHONPYCACHEPREFIX`) and keep `PYTHONDONTWRITEBYTECODE=1` in every mutation loop.
 - **`sed` with a `$` anchor on a CRLF file changes nothing** and exits 0, so a "mutant" runs the
   original and reads as SURVIVED (or the pass reads as a fixed bug). Use a Python replace that
   prints the match count.

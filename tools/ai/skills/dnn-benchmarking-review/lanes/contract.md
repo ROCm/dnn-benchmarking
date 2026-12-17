@@ -71,8 +71,12 @@ without an error. A version bump makes every older result unreadable by `compare
 `docs/results-schema.md` must say so. A removed or renamed CLI option or config key breaks saved TOML
 recipes. A changed exit code breaks callers; the `AGENTS.md` table is the contract.
 
+A CLI change can also move CLI-versus-config-file precedence without removing a flag or a TOML key. Engine names are case-sensitive (hashed as written): a changed name match or filter must still exit 2 for an engine no loaded plugin provides, which is not the same as a loaded engine that declines one graph (that graph is recorded `no_engines`, with a message).
+
 **Prove it:** a result file written by `main`, read by head's `dnn-benchmark compare`, with the
 changed key quoted from both files; or the removed option and a recipe that used it.
+
+For the changes above: precedence, one option set to different values in the config file and on the command line, with the command line winning (`tests/unit/cli/test_config_file.py::test_cli_values_override_config_values`), including the explicit negative flag (`--no-<x>`) when the option has one. Engine filter, an engine no loaded plugin provides exits 2 (`tests/unit/cli/test_suite_cli.py::test_unknown_engine_is_usage_error` and `::test_unknown_engine_in_one_plugin_path_is_usage_error`); run the same name in the wrong case too, and a loaded engine on a graph it declines. `compare`, a pair with `passed` against `unchecked`, with and without `--allow-mismatch`: by default it is out of the geomean and labelled `mixed validation` (`tests/unit/test_perf_integrity.py::test_compare_excludes_mixed_passed_vs_unchecked`); `--allow-mismatch` scores it, and `--hipdnn-vs-pytorch` already accepts `unchecked` against `passed`.
 
 **Look also for:**
 

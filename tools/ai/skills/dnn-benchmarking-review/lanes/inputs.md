@@ -15,9 +15,11 @@ Read first: `lanes/common.md`.
 **Look for:** a condition such as `batch > 1` that sends one batch or one sequence down another path;
 lengths 0 and full; zero and negative strides (stride 0 on a size-1 axis is legal); an offset table
 that ends in a gap; `Lq > Lkv` with bottom-right alignment, with a window and with sinks; rejected
-attribute values (`left_bound = 0`).
+attribute values (`left_bound = 0`); a Flash-attention backward with a head dimension not divisible by 8 (the forward probe picks the kernel, then `_prepare_fused_backward` pads or passes the graph's tensors to the native backward).
 
 **Prove it:** the boundary graph, the wrong output or the crash.
+
+For the head-dimension case, run the backward graph with the default backend and with `--pytorch-sdpa-backend flash` (strict, no fallback) at a head dimension divisible by 8 and one that is not (for example 64 and 63). On ROCm add `--pytorch-rocm-fa-library <name>` when the library is available; it is accepted only with the `default`, `flash` and `efficient` backends. Record per shape whether it runs, declines, or returns wrong dK or dV against `--validate pytorch`.
 
 ### DB-8: storage widths and mixed dtypes
 
@@ -67,7 +69,7 @@ accepts only `[B, 1, W, 1]` page tables (`SdpaFwdNode::validatePagedKv`); a tool
 width from `dims[1]`, which is 1 in that shape, crashes every hipDNN-produced paged graph with a
 reshape `ValueError`, and no generated test graph in the repo exercises it.
 
-Every hipDNN read in DB-14 follows `lanes/common.md` § Reading hipDNN (DB-16). The finding names the arch whose pin it was read at.
+Every hipDNN read in DB-14 follows `lanes/common.md` § Reading hipDNN (DB-16). The finding names the arch whose build commit it was read at.
 
 ### DB-15: a relaxed refusal or comparison rule reaches code that was never written for it
 

@@ -34,7 +34,7 @@ Ask for what is missing; record it in `PIN.md`.
 
 | Input | Notes |
 |---|---|
-| Target | A PR number or URL (`ROCm/dnn-benchmarking#<N>`), `branch:<name>`, or `local` (working diff of the current worktree against `origin/main`) |
+| Target | A PR number or URL (`ROCm/dnn-benchmarking#<N>`), `branch:<name>`, or `local` (the working tree of the current worktree, tracked changes and untracked non-ignored files, against `origin/main`; step 1 pins a read-only snapshot of it) |
 | `clone:<dir>` | A clone of `ROCm/dnn-benchmarking`; read-only for the review |
 | `rocm-libraries:<dir>` | Optional. A clone of `ROCm/rocm-libraries`, for the hipDNN contract reads (DB-16) and the pin-bump impact run (DB-17). Without it DB-16 and DB-17 report `UNVERIFIED` |
 | `evidence:<dir>` | `<evidence>`, outside the repo: the round directories and `LEDGER.md` ("Rounds and the ledger") |
@@ -44,15 +44,42 @@ Ask for what is missing; record it in `PIN.md`.
 | `Mutation:` | A host-provided recipe or wrapper command that runs mutants (`environment.md` § Mutants), or `none` |
 | `Agents:`, `Cores:` | Ask the user or the host for `Agents:` (maximum concurrent agents) and `Cores:` (CPU cores for tests); the skill assumes no values |
 
+### Example: a docs-only PR
+
+Invocation: `/dnn-benchmarking-review ROCm/dnn-benchmarking#<N> clone:<dir> evidence:<dir>`, plus
+`rocm-libraries:<dir>` when the docs describe hipDNN behavior. The diff touches only `docs/` and
+`README.md`. Step 1 pins the refs; step 2 maps the lanes from the table: `CONTRACT` runs (docs
+path), `AUTH`, `LEAK` run (always), `DRIFT` runs only when `main` has moved past the merge base;
+every other lane is `N/A (<reason>)` in `r<k>/LANES.md`. Read first: `lanes/common.md`, then
+`lanes/contract.md`, `lanes/author-testing.md`, `lanes/leaks.md` (and `lanes/drift.md` when
+`DRIFT` fires). Someone else's PR: the report is `review-<N>.md` in the session's working
+directory; the user's own PR: findings in the reply, evidence under `<evidence>`. With no way to
+delegate or run tests, the lane work is done directly, and these stay `UNVERIFIED`: DB-10 claims
+that need a hipDNN read without `rocm-libraries:` (DB-16), DB-18's merged-tree unit run when
+`DRIFT` fires, and any DB-20 row that needs an executed run rather than a CI log.
+
 ## Workflow
 
 ### 1. Pin and gather (direct)
 
 1. Pin the refs: re-fetch the live head SHA (never trust a cached one), the merge base with
-   `main`, and `main`'s tip. Record `rocm-pin.json` at head and at the merge base: for every
+   `main`, and `main`'s tip. For `local`, the head is a snapshot of the working tree, taken without
+   touching the user's index, branch or stash: build it in a temporary index and commit it to a
+   dangling object, then pin that SHA as `<head>` (the merge base is that of `HEAD` and
+   `origin/main`). Every lane reads files at it, and line numbers in findings refer to it:
+
+   ```bash
+   tmp="$(mktemp -d)"
+   GIT_INDEX_FILE="$tmp/index" git read-tree HEAD
+   GIT_INDEX_FILE="$tmp/index" git add -A
+   head="$(git commit-tree "$(GIT_INDEX_FILE="$tmp/index" git write-tree)" -p HEAD -m 'review snapshot')"
+   ```
+
+   Record `rocm-pin.json` at head and at the merge base: for every
    arch, `archs.<arch>.rocm_libraries_commit` (`git show <sha>:rocm-pin.json`), plus the `aiter`
    gitlink (`git ls-tree <sha> aiter`). When `rocm-libraries:` is given, record the rocm-libraries `origin/develop` SHA you read
-   (DB-16). Write them to `r<k>/PIN.md` ("Rounds and the ledger"). Also record `Run host:`,
+   and the contract commit of the build that produced the evidence under review (DB-16: the
+   build record, the setup log or the flags; the pin only when the build used the pin). Write them to `r<k>/PIN.md` ("Rounds and the ledger"). Also record `Run host:`,
    `GPU host:`, `Mutation:`, `Agents:` and `Cores:` (§ Inputs, `environment.md`) and the DRIFT trigger count
    (`git rev-list --count <base>..origin/main`). Every finding cites the pinned head. A check of
    whether something predates the PR runs at `<base>` (the merge base), never at `origin/main`'s
@@ -105,7 +132,7 @@ phase A recipe into `r<k>/lanes/<LANE>-run/`. `yes-host` = the lane's core work 
 host (CPU tier, mutants), in two phases (step 3). `yes-GPU` = the GPU host, after the user approves
 the exact run. Hosts: `environment.md`.
 
-DB-16 (the hipDNN contract at the pin and at the tip) is not a lane: it lives in `lanes/common.md`.
+DB-16 (the hipDNN contract at the build and at the tip) is not a lane: it lives in `lanes/common.md`.
 
 Rules for the mapping:
 
@@ -147,9 +174,9 @@ Queue order:
 2. Then `INPUTS`, `SEM`, `TIMING` (static part), `METRICS`, `REPRO` and `PROC`.
 3. `TIMING` GPU runs only after the user approves the exact run.
 4. `CONTRACT`, `AUTH`, `PIN`, `LEAK` and `DESIGN` read-only, in parallel with the above.
-5. `-f1` follow-ups after `RUN` returns, so the executed counts reconcile against `RUN`'s: `AUTH-f1`
-   and `<LANE>-f1` for every lane that writes a `<LANE>-run/` recipe (`PROC`, `REPRO`, `TIMING`,
-   `VERDICT`, `TESTQ`).
+5. `-f1` follow-ups after `RUN` returns, so the executed counts reconcile against `RUN`'s: `RUN-f1`,
+   `DRIFT-f1`, `AUTH-f1`, and `<LANE>-f1` for every other lane that writes a `<LANE>-run/` recipe
+   (`PROC`, `REPRO`, `TIMING`, `VERDICT`, `TESTQ`).
 
 Run at most `Agents:` lane agents at once, in this order.
 
@@ -205,8 +232,9 @@ say so in the finding. A `test-gap` is IMPORTANT only when the regression it hid
 A review's evidence lives in `<evidence>` (the `evidence:` input). Round `<k>` is one more than the
 highest existing `r<k>/`.
 
-- `r<k>/PIN.md`: head (full 40-character SHA), merge base, `main` tip, the `rocm-pin.json` pins
-  per arch and the `aiter` gitlink at head and at base, the develop tip read for DB-16,
+- `r<k>/PIN.md`: head (full 40-character SHA; for `local`, the snapshot SHA), merge base, `main` tip, the `rocm-pin.json` pins
+  per arch and the `aiter` gitlink at head and at base, the develop tip read for DB-16, the contract
+  commit of the build that produced the evidence and how it was found,
   `Run host:`, `GPU host:`, `Mutation:`, `Agents:`, `Cores:`, the DRIFT trigger count, the author,
   the date, and, when the author is not the user, the untrusted-code inspection result (files
   inspected, findings, the user's approval of the run plan).

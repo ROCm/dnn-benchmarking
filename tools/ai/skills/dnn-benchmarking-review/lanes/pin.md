@@ -35,7 +35,7 @@ Without the `rocm-libraries:` input the hipDNN-side reads and `impact.py` do not
 
 **Applies when:** `setup_env.py` installs a third-party package from source (`pip install -e`,
 `pip install <dir>`) and passes it an environment variable or relies on its `setup.py` to detect
-what is already installed (torch, Triton, a ROCm SDK).
+what is already installed (torch, Triton, a ROCm SDK); or a diff moves the import order of `torch`, `hipdnn_frontend` or `amdsmi`, or changes the loader setup (`common/rocm_runtime.py`).
 
 **Look for:** pip's default build isolation. The build backend runs with the venv's site-packages
 hidden, so a `setup.py` that checks `importlib.metadata` or `import torch` sees nothing installed.
@@ -51,3 +51,5 @@ branch; `pip -v` or the spike can. The spike settles the branch; what the fallba
 on Linux is read from the script.
 
 **Look also for:** the venv's package surviving only by accident. With `AITER_USE_SYSTEM_TRITON=1` and an isolated editable install, AITER's `setup.py` takes its `install_triton.sh` branch; the venv's Triton survives only when the script hits another interpreter.
+
+**Import order:** on ROCm, importing `torch` first can load a bundled copy of a native library (the source comment names `libamd_smi`), so a `hipdnn_frontend` or `amdsmi` from `--rocm-prefix` binds to torch's copy without an error. `suite_runner_cli.py` initialises `amdsmi` (`is_amdsmi_available()`) before `start_runtime()`, and `cli/runtimes.py` imports `hipdnn_frontend` (`_load_hipdnn_bindings`) before `preload_torch()`; `initialize_pip_rocm_runtime()` does nothing when `ROCM_PATH` is set. A diff that puts `torch` ahead of either, or changes that setup, needs the loaded library path recorded: `/proc/self/maps` on Linux after the imports, or each module's `__file__` plus the loaded-library listing.
