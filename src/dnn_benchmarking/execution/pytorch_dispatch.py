@@ -106,6 +106,19 @@ def sdpa_backend(events: Iterable[Mapping[str, Any]]) -> Optional[str]:
     return ",".join(dict.fromkeys(b for b in backends if b is not None)) or None
 
 
+def uses_rocm_fa_library(backend: Optional[str]) -> bool:
+    return bool(backend) and any(
+        name in ("flash", "efficient") for name in backend.split(",")
+    )
+
+
+def is_fused_sdpa(backend: str) -> bool:
+    return all(
+        name in ("flash", "efficient", "cudnn", "overrideable")
+        for name in backend.split(",")
+    )
+
+
 def _require_inactive_profiler(torch: Any) -> None:
     if torch._C._autograd._profiler_enabled() or getattr(
         torch.autograd.profiler, "_is_profiler_enabled", False

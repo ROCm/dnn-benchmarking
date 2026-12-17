@@ -371,6 +371,9 @@ plan's timed loop. Paths are relative to the row:
 | `profiling failed: <error>` | A profiling pass raised an exception. The timed values stay in the row. |
 | `dispatch not recorded: <reason>` | The [dispatch](#dispatch) capture failed (`ootb.dispatch` is `null`), or the profiler recorded no GPU kernel (`ootb.dispatch.kernels` is `null`). The tool keeps the timed values and writes at most one dispatch notice per process. |
 | `tuned run: dispatch not recorded: <reason>` | The same failure in the tuned child process, for `oracle.dispatch`. |
+| `PyTorch SDPA: default dispatch fell back to math` | A timed PyTorch forward used the math backend for at least one call. |
+| `PyTorch SDPA: the forward runs as a manual fp32 formula` | A timed PyTorch forward uses a manual formula for an attention sink or dropout mask. |
+| `PyTorch SDPA: no fused backward kernel applies ...` | A timed PyTorch backward uses the manual fp32 formula. |
 | `float64 reference not used (<reason>); using the graph data types` | `reference` row only. The float64 reference failed or did not fit in memory, so the engine rows of the graph met the native reference. |
 
 The tool never removes samples because of a warning.

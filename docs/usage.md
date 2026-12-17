@@ -105,7 +105,7 @@ in the same way.
 | `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
-| `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
+| `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
 When `--plugin-path` is not given, the tool uses
@@ -523,16 +523,14 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 rejects `ck` if the build or GPU does not support it.
 PyTorch can use a different library if the preferred library does not
 support an input. With `default`, PyTorch can also fall back to `math`.
-Use `--pytorch-dispatch` to record the backend and kernel names. Select
-strict `flash` or `efficient` to prevent a fallback to `math`.
-If a timed forward falls back to `math`, the row warns even without
-`--pytorch-dispatch` or a library preference.
+Select strict `flash` or `efficient` to prevent a fallback to `math`.
+If a timed forward falls back to `math`, the row includes a warning.
 
 ### PyTorch dispatch record
 
 PyTorch rows record the scaled dot-product attention (SDPA) backend, the
-ROCm Flash Attention library, and the GPU kernel names by default. The
-tool runs one more launch with `torch.profiler` after the timed loop.
+preferred ROCm Flash Attention library, and GPU kernel names by default.
+The tool runs one more launch with `torch.profiler` after the timed loop.
 This launch gives no sample. See [Dispatch record](methodology.md#dispatch-record).
 
 ```bash
@@ -1100,9 +1098,8 @@ A graph with no applicable engine shows the reason from hipDNN.
 
 `-v` adds a block for each row with the plugin path, costs (build, first
 call, row total), timing mode, a statistics table for kernel and submit time,
-clocks before and after the loop, FLOPs, I/O and VRAM, correctness, the
-PyTorch SDPA backend and GPU kernels (`dispatch` lines, with
-`--pytorch-dispatch`), oracle and profiling results, and all warnings.
+clocks before and after the loop, FLOPs, I/O and VRAM, correctness,
+dispatch data when available, oracle and profiling results, and all warnings.
 
 ### Result files
 
@@ -1256,7 +1253,7 @@ To compare hipDNN with a separate PyTorch baseline, collect both files
 back-to-back on the same node. Put the PyTorch-only baseline in A and the
 hipDNN result in B. B can contain other runtimes. For a strict CK Flash
 baseline, collect A with `--runtime pytorch --pytorch-sdpa-backend flash
---pytorch-rocm-fa-library ck --pytorch-dispatch`.
+--pytorch-rocm-fa-library ck`.
 
 ```bash
 dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default

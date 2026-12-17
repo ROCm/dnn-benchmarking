@@ -442,8 +442,8 @@ class SuiteConfig:
             the first runtime and ``runtimes`` holds all of them.
         pytorch_sdpa_backend: Strict PyTorch SDPA category selection for
             PyTorch timing or reference execution.
-        pytorch_rocm_fa_library: Optional ROCm Flash Attention implementation
-            preference forwarded to PyTorch with the Flash category.
+        pytorch_rocm_fa_library: Optional ROCm Flash Attention library
+            preference for default, Flash, or efficient SDPA.
     """
 
     warmup_iters: int = 10
