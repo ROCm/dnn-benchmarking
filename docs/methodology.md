@@ -556,20 +556,24 @@ The row gets the warning `throttled` when either the post-loop
 `throttle_status` is nonzero or `throttle_any` is `true`. The tool does not
 set or lock clocks.
 
-## PyTorch dispatch record
+## Dispatch record
 
-With `--pytorch-dispatch`, a PyTorch row records which SDPA backend and which
-GPU kernels its timed path ran, in the plan's `dispatch` object (see
-[results-schema.md](results-schema.md#dispatch)). The option is off by
-default, and `dispatch` is then `null`. After the timed loop, the tool runs
-the graph one more time under `torch.profiler`, with CPU and GPU activities:
+hipDNN, cuDNN and PyTorch plans record GPU kernel names by default.
+Fast mode does not load PyTorch or record dispatch.
+For hipDNN, the command loads the hipDNN bindings before it loads PyTorch.
+On ROCm, an empty profiler session registers Kineto before hipDNN creates
+a handle or builds plans. This lets Kineto see kernel names when GPU code loads.
+If PyTorch cannot use the GPU, hipDNN still runs and adds a row warning.
+PyTorch plans also record the SDPA backend and Flash Attention library
+when applicable.
+See [the `dispatch` schema](results-schema.md#dispatch).
+After timing, the tool records one launch with `torch.profiler`:
 
 1. The tool synchronizes the device. No input-fill, warmup or cache-flush
    kernel is then in the trace.
-2. It runs one launch with the inputs that the timed loop primed. The setup
-   of the first call (fused-kernel probes, layout copies, host reads) does
-   not run again, so its kernels are not in the trace.
-3. It synchronizes the stream and stops the profiler.
+2. It launches the same built plan with the inputs that the timed loop primed.
+   PyTorch reuses the replay state from the timed loop.
+3. It synchronizes the GPU work before it stops the profiler.
 
 The launch is not timed and gives no sample. `elapsed_s` of the row includes
 it. The first profiler start in a process can take about one second.
@@ -591,7 +595,9 @@ it. The first profiler start in a process can take about one second.
   session of the same thread. It finds a Python `torch.profiler` session of
   another thread only through a private PyTorch flag
   (`torch.autograd.profiler._is_profiler_enabled`). PyTorch has no public
-  check for this case, so the capture is opt-in.
+  check for this case. Run the benchmark in a separate process when you
+  profile a caller that uses its Python API.
+
 ## Profiling child process
 
 `--pmc`, `--trace`, `--perf` and `--roofline` do not alter the parent's buffer

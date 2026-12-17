@@ -291,6 +291,8 @@ def set_sdpa_backward_inputs(
     tensor_infos: List[TensorInfo],
     input_data: Dict[int, np.ndarray],
     round_to: Any,
+    *,
+    use_torch: bool = True,
 ) -> None:
     """Replace the O and stats inputs of each SDPA backward node in place,
     and scale its dO input by :func:`_d_out_scale`.
@@ -305,6 +307,7 @@ def set_sdpa_backward_inputs(
     """
     if not graph_json:
         return
+    forward = attention_forward if use_torch else _numpy_forward
     infos = {info.uid: info for info in tensor_infos}
     for node in graph_json.get("nodes", []) or []:
         if node.get("type") != "SdpaBackwardAttributes":
@@ -334,9 +337,7 @@ def set_sdpa_backward_inputs(
         scale = _scale(node, input_data)
         mask = None if mask_uid is None else input_data.get(mask_uid)
         alibi = alibi_slopes(q.shape[1]) if node_param(node, "alibi_mask") else None
-        out, stats, dv_max = attention_forward(
-            q, k, v, d_out_4d, scale, mask, band, alibi
-        )
+        out, stats, dv_max = forward(q, k, v, d_out_4d, scale, mask, band, alibi)
         lengths = _lengths(node, graph_json, input_data)
         if lengths is not None:
             # The live rows of each batch, sliced as the PyTorch reference
@@ -346,7 +347,7 @@ def set_sdpa_backward_inputs(
                 if lq <= 0 or lkv <= 0:
                     continue
                 one = slice(b, b + 1)
-                out_b, stats_b, dv_b = attention_forward(
+                out_b, stats_b, dv_b = forward(
                     q[one, :, :lq],
                     k[one, :, :lkv],
                     v[one, :, :lkv],

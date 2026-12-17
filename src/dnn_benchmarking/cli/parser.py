@@ -502,8 +502,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "benchmark one hipDNN engine with a warm handle (requires one -e and "
-        "--plugin-path naming the plugin library file)",
+        "benchmark one hipDNN engine with a warm handle, without kernel "
+        "capture (requires one -e and --plugin-path naming the plugin library file)",
     ),
     _choice_option(
         ("--pytorch-sdpa-backend",),
@@ -526,15 +526,16 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_kind=ConfigKind.SCALAR,
         config_type=str,
     ),
-    _bool_option(
-        ("--pytorch-dispatch",),
-        "pytorch_dispatch",
-        "Runtime/Selection",
-        SuiteConfig,
-        "pytorch_dispatch",
-        "record the SDPA backend and GPU kernels of each PyTorch row: one "
-        "untimed torch.profiler launch after the timed loop; do not use while "
-        "another torch.profiler session runs in the process",
+    CliOption(
+        flags=("--pytorch-dispatch",),
+        dest="pytorch_dispatch",
+        group="Runtime/Selection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="accepted for compatibility; PyTorch dispatch is always recorded",
+        config_key="pytorch_dispatch",
+        config_kind=ConfigKind.SCALAR,
+        config_type=bool,
     ),
     # Validation
     _choice_option(

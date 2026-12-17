@@ -47,7 +47,10 @@ state = Path(os.environ['MIOPEN_USER_DB_PATH'])
 module = sys.argv[1]
 mode = 'hipdnn' if module.endswith('hipdnn_tuned_child') else 'pytorch'
 tuned = not module.endswith('pytorch_worker_child')
-sys.modules['torch'] = types.SimpleNamespace(backends=types.SimpleNamespace(cudnn=types.SimpleNamespace(benchmark=False)))
+sys.modules['torch'] = types.SimpleNamespace(
+    backends=types.SimpleNamespace(cudnn=types.SimpleNamespace(benchmark=False)),
+    cuda=types.SimpleNamespace(is_available=lambda: False),
+)
 sys.modules['dnn_benchmarking.execution.pytorch_ops'] = types.SimpleNamespace(get_unsupported_operations=lambda graph: [])
 pt.is_amdsmi_available = pt._check_torch_gpu = pt._check_reference_provider = lambda *a: None
 

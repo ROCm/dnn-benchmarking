@@ -137,6 +137,9 @@ def fake(monkeypatch):
                 raise f.benchmark_error
             return _m(f.kernel_ms, host_ms=0.2)
 
+        def capture_dispatch(self, handle, variant_pack):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned"]}
+
         def execute_once(self, handle, variant_pack):
             f.calls.append(("execute_once", None, None))
 
@@ -273,6 +276,29 @@ def test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy
     assert fake.policies[-1] == config.timing_policy
     assert fake.seeds == [11]
     assert fake.plugin_paths == [tmp_path / "libmiopen_plugin.so"]
+
+
+@pytest.mark.parametrize("outcome", ["success", "error"])
+def test_tuned_dispatch_travels_with_its_timing(fake, tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(hipdnn_tuned_child, "preload_torch", lambda: None)
+    dispatch = {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned-kernel"]}
+
+    def capture(self, handle, variant_pack):
+        assert fake.calls[-1][0] == "benchmark"
+        if outcome == "error":
+            raise RuntimeError("no profiler")
+        return dispatch
+
+    monkeypatch.setattr(hipdnn_tuned_child.Executor, "capture_dispatch", capture)
+    row = _run(tmp_path)
+
+    assert row.oracle_error is None
+    assert row.oracle.gpu_kernel_stats.median_ms == 0.5
+    assert row.oracle.dispatch == (dispatch if outcome == "success" else None)
+    assert row.ootb.dispatch is None
+    assert any(
+        w.startswith("tuned run: dispatch not recorded") for w in row.warnings or []
+    ) is (outcome == "error")
 
 
 def test_tuned_hipdnn_child_keeps_its_own_selection_state(
@@ -572,18 +598,6 @@ def test_pytorch_child_runs_one_untuned_oracle_off_row_with_the_run_timing(
     assert child_config.oracle is False
     assert child_config.timing_policy == config.timing_policy
     assert child_config.seed == 11
-
-
-@pytest.mark.parametrize("pytorch_dispatch", [True, False])
-def test_pytorch_child_captures_dispatch_only_when_the_run_does(
-    child, tmp_path, pytorch_dispatch
-):
-    """The tuned child starts a torch.profiler session only when the parent
-    run opted in with --pytorch-dispatch."""
-    _run_pytorch(tmp_path, _pytorch_config(pytorch_dispatch=pytorch_dispatch))
-
-    args = create_parser().parse_args(child.argv[3:])
-    assert SuiteConfig.from_namespace(args).pytorch_dispatch is pytorch_dispatch
 
 
 def test_pytorch_child_stall_propagates_for_a_whole_graph_remeasure(child, tmp_path):

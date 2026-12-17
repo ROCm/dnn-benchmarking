@@ -9,6 +9,7 @@ from statistics import median
 
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from .cudnn_graph import translate
+from .pytorch_dispatch import capture_plan_kernels
 from .timing import MixedModeFallbackError, Timer, measure
 
 
@@ -162,6 +163,16 @@ class CudnnExecutor:
                 self._enqueue(self._pack, self._workspace)
             finally:
                 self._stream.synchronize()
+
+    def capture_dispatch(self):
+        with (
+            self._torch.cuda.device(self.device),
+            self._torch.cuda.stream(self._stream),
+        ):
+            return capture_plan_kernels(
+                lambda: self._enqueue(self._pack, self._workspace),
+                self._torch.cuda.synchronize,
+            )
 
     def tune(self, tensors_ring, rotated_bytes=None, validate=None):
         """Time runnable candidates and select the lowest valid median.

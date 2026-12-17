@@ -10,7 +10,6 @@ A failed tuned run sets ``row.oracle_error`` without failing the OOTB row.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 
+from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionRuntime, SelectionState, kept_state, work_dir
 from ..config.benchmark_config import SuiteConfig
 from ..metrics._diagnostic import warn_once
@@ -32,7 +32,7 @@ from ..reporting.suite_results import (
     ProviderEngineResult,
 )
 from ..validation import ReferenceOutput
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .pytorch_dispatch import DISPATCH_NOT_RECORDED, DISPATCH_NOTICE
 from .timing import (
     STALL_RERUN_REASON,
     Measurement,
@@ -174,7 +174,7 @@ def _hipdnn_tuned_env(config: SuiteConfig, fresh_root: Path) -> Dict[str, str]:
     """The tuned child's environment: :data:`TUNED_CHILD_ENV` and the tuned
     selection state (``HIPDNN_CACHE_DIR``, ``MIOPEN_USER_DB_PATH``). An
     inherited ``HIPDNN_DISABLE_CACHE`` stays as it is."""
-    env = dict(os.environ)
+    env = profiler_child_env()
     env.update(TUNED_CHILD_ENV)
     env.update(_tuned_state(config, "hipdnn", fresh_root).env())
     return env
@@ -236,6 +236,7 @@ def run_hipdnn_tuned(
                 workspace_bytes=(
                     result["workspace_bytes"] if config.metrics.basic else None
                 ),
+                dispatch=result.get("dispatch"),
             )
             _set_throughputs(oracle, row)
             if validate is not None:
@@ -252,6 +253,16 @@ def run_hipdnn_tuned(
             _record_error(row, what, e)
             return
     row.oracle = oracle
+    _record_tuned_dispatch_warning(row, result)
+
+
+def _record_tuned_dispatch_warning(
+    row: ProviderEngineResult, result: Dict[str, Any]
+) -> None:
+    warning = result.get("dispatch_warning")
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [f"tuned run: {warning}"]
 
 
 def _run_hipdnn_tuned_child(
@@ -388,12 +399,14 @@ def run_cudnn_tuned(
                 workspace_bytes=(
                     result["workspace_bytes"] if config.metrics.basic else None
                 ),
+                dispatch=result.get("dispatch"),
                 selection=result["selection"],
             )
             _set_throughputs(oracle, row)
             if validate is not None:
                 oracle.correctness = validate(_SavedOutputs(out_dir))
             row.oracle = oracle
+            _record_tuned_dispatch_warning(row, result)
         except StallFallbackError:
             raise
         except Exception as e:
@@ -452,8 +465,6 @@ def _pytorch_tuned_argv(
     ]
     if config.pytorch_rocm_fa_library is not None:
         argv += ["--pytorch-rocm-fa-library", config.pytorch_rocm_fa_library]
-    if config.pytorch_dispatch:
-        argv.append("--pytorch-dispatch")
     if config.fresh_state:
         argv.append("--fresh-state")
     if not config.timing_policy.stall_gate:

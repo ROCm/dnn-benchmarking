@@ -106,7 +106,7 @@ in the same way.
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
 | `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
-| `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
+| `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
@@ -523,34 +523,38 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 rejects `ck` if the build or GPU does not support it.
 PyTorch can use a different library if the preferred library does not
 support an input. With `default`, PyTorch can also fall back to `math`.
-Use `--pytorch-dispatch` to record the backend and kernel names. Select
-strict `flash` or `efficient` to prevent a fallback to `math`.
-If a timed forward falls back to `math`, the row warns even without
-`--pytorch-dispatch` or a library preference.
+Select strict `flash` or `efficient` to prevent a fallback to `math`.
+If a timed forward falls back to `math`, the row includes a warning.
 
 ### PyTorch dispatch record
 
-`--pytorch-dispatch` records what each PyTorch row ran: the SDPA backend, the
-preferred ROCm Flash Attention library and the GPU kernel names. The tool
-runs one more launch under `torch.profiler` after the timed loop. The
-launch gives no sample. See
-[PyTorch dispatch record](methodology.md#pytorch-dispatch-record).
+PyTorch rows record the scaled dot-product attention (SDPA) backend, the
+preferred ROCm Flash Attention library, and GPU kernel names by default.
+The tool runs one more launch with `torch.profiler` after the timed loop.
+This launch gives no sample. See [Dispatch record](methodology.md#dispatch-record).
 
 ```bash
-dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch --pytorch-dispatch -v
+dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch -o result.json
 ```
 
-The option is off by default. `torch.profiler` runs one session for each
-process, and a second session cancels the first. The tool does not start a
-capture when it finds an active session. PyTorch has no public check that
-finds a session of another thread. Thus, do not use `--pytorch-dispatch` when
-the process runs its own `torch.profiler` session, for example when you call
-the tool from Python under a profiler. Without the option, `dispatch` is
-`null` on all rows.
+This also applies to timed reference rows from `--validate pytorch`.
+With `--oracle`, the tuned child records `oracle.dispatch`.
+The legacy flags and the `pytorch_dispatch` recipe key are accepted but
+do not change this behavior.
 
-The option has an effect only with `--runtime pytorch` or
-`--validate pytorch`. Otherwise the tool shows a warning. With `--oracle`,
-the tuned child process records `oracle.dispatch` too.
+### GPU kernel names for hipDNN and cuDNN
+
+The tool records GPU kernel names by default in `ootb.dispatch.kernels`
+for hipDNN and cuDNN. With `--oracle`, the tuned child records
+`oracle.dispatch.kernels` for its plan.
+
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json -o result.json
+```
+
+If the profiler cannot record the kernels, the tool keeps the timing
+results and adds a row warning. See
+[Dispatch record](methodology.md#dispatch-record).
 
 ### PyTorch kernel selection
 
@@ -858,6 +862,9 @@ value in the environment without `--autotune`.
 
 `--fast` benchmarks a single engine. It keeps the hipDNN handle and plugin
 loaded between graphs, including for `MIOPEN_ENGINE`.
+It does not load PyTorch or record GPU kernel names.
+The plan's `dispatch` field is `null`, with no capture warning.
+For SDPA backward graphs, the tool uses NumPy to prepare the inputs.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
@@ -1091,9 +1098,8 @@ A graph with no applicable engine shows the reason from hipDNN.
 
 `-v` adds a block for each row with the plugin path, costs (build, first
 call, row total), timing mode, a statistics table for kernel and submit time,
-clocks before and after the loop, FLOPs, I/O and VRAM, correctness, the
-PyTorch SDPA backend and GPU kernels (`dispatch` lines, with
-`--pytorch-dispatch`), oracle and profiling results, and all warnings.
+clocks before and after the loop, FLOPs, I/O and VRAM, correctness,
+dispatch data when available, oracle and profiling results, and all warnings.
 
 ### Result files
 
@@ -1247,7 +1253,7 @@ To compare hipDNN with a separate PyTorch baseline, collect both files
 back-to-back on the same node. Put the PyTorch-only baseline in A and the
 hipDNN result in B. B can contain other runtimes. For a strict CK Flash
 baseline, collect A with `--runtime pytorch --pytorch-sdpa-backend flash
---pytorch-rocm-fa-library ck --pytorch-dispatch`.
+--pytorch-rocm-fa-library ck`.
 
 ```bash
 dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
