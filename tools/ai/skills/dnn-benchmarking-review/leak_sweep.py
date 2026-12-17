@@ -26,14 +26,19 @@ CREDENTIALS_END = "#@credentials-end"
 
 
 def _read(path: Path) -> str:
-    """Strictly decode a UTF-8 or BOM-marked UTF-16 file; any other NUL-bearing file is an error."""
+    """Strictly decode a UTF-8 or BOM-marked UTF-16 file; any decoded NUL is an error.
+
+    A UTF-32 file (BOM or not) decodes to NUL-bearing text, so it is an error, never a clean sweep.
+    """
     data = Path(path).read_bytes()
     try:
         if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
-            return data.decode("utf-16")
-        if b"\0" in data:
+            text = data.decode("utf-16")
+        else:
+            text = data.decode("utf-8-sig")
+        if "\0" in text:
             raise UnicodeError("not UTF-8 or UTF-16 text")
-        return data.decode("utf-8-sig")
+        return text
     except UnicodeError as e:
         raise UnicodeError(f"{path}: {e}") from e
 

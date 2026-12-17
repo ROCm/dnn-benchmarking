@@ -47,8 +47,9 @@ internal Jira or Confluence links, credentials. The repo is public. CI runs `git
    binary or UTF-16 file only as `Binary files ... differ`, and a file added in one commit and
    removed in a later one is absent from the base and head trees. For each commit in
    `git -C <clone> rev-list --no-merges <base>..<head>`, list its added and modified blobs with
-   `git -C <clone> diff-tree -r --no-commit-id --diff-filter=AM <commit>` (new blob ID and path
-   per row; skip a blob ID already seen). Write each blob to a scratch file with
+   `git -C <clone> diff-tree -r --no-commit-id --diff-filter=AM <commit>` (new mode, blob ID and
+   path per row; skip mode `160000` rows, which are gitlinks such as `aiter` and have no blob, and
+   skip a blob ID already seen). Write each blob to a scratch file with
    `git -C <clone> cat-file blob <blob>` and run it through step 4 (`leak_sweep.py` reads
    BOM-marked UTF-16 and UTF-8). Exit 2 on a blob (NUL bytes without a BOM, or other undecodable
    content) is a finding to inspect by hand, never clean. Then run

@@ -180,3 +180,58 @@ def test_uppercase_and_mixed_case_hostnames_hit_whole(sweep, capsys, tmp_path, h
     code, out, _ = _run(sweep, capsys, f)
     assert code == 1
     assert out == [f"{f}:1: {host}"]
+
+
+@pytest.mark.parametrize(
+    "bom, enc",
+    [(b"\xff\xfe\x00\x00", "utf-32-le"), (b"\x00\x00\xfe\xff", "utf-32-be")],
+)
+def test_utf32_bom_file_exits_two_naming_file(sweep, capsys, tmp_path, bom, enc):
+    f = _write(tmp_path / "w32.txt", bom + "host.corp\n".encode(enc))
+    code, out, err = _run(sweep, capsys, f)
+    assert code == 2
+    assert out == []
+    assert err.startswith("leak_sweep: ")
+    assert "w32.txt" in err
+
+
+def test_nul_bearing_file_without_bom_exits_two_naming_file(sweep, capsys, tmp_path):
+    f = _write(tmp_path / "bin.dat", b"host.corp\x00\x01\x02\n")
+    code, out, err = _run(sweep, capsys, f)
+    assert code == 2
+    assert out == []
+    assert err.startswith("leak_sweep: ")
+    assert "bin.dat" in err
+
+
+def test_uppercase_scheme_url_is_a_hit(sweep, capsys, tmp_path):
+    f = _write(tmp_path / "u.txt", "see HTTPS://example.invalid/x\n")
+    code, out, _ = _run(sweep, capsys, f)
+    assert code == 1
+    assert out == [f"{f}:1: HTTPS://example.invalid/x"]
+
+
+def test_uppercase_scheme_credential_url_is_redacted(sweep, capsys, tmp_path):
+    f = _write(tmp_path / "uc.txt", "see HTTPS://user:pass@host.example/x\n")
+    code, out, _ = _run(sweep, capsys, f)
+    lines = (_SKILL_DIR / "leak-patterns.txt").read_text(encoding="utf-8").splitlines()
+    line = next(i for i, s in enumerate(lines, 1) if "[a-z0-9+.-]*://" in s)
+    assert code == 1
+    assert out == [f"{f}:1: HTTP... (leak-patterns.txt:{line})"]
+
+
+def test_output_mode_reports_credential_even_if_allow_entry_matches_it(
+    sweep, capsys, tmp_path, monkeypatch
+):
+    # No entry of the shipped leak-allow.txt can fullmatch a credential token, so a
+    # sandbox skill dir pairs the real patterns with an allow-everything list.
+    skill = tmp_path / "skill"
+    skill.mkdir()
+    _write(skill / "leak-patterns.txt", (_SKILL_DIR / "leak-patterns.txt").read_bytes())
+    _write(skill / "leak-allow.txt", ".*\n")
+    monkeypatch.setattr(sweep, "HERE", skill)
+    f = _write(tmp_path / "c.txt", "https://user:pass@host.example/x\nDB-12\n")
+    code, out, _ = _run(sweep, capsys, "--output", f)
+    line = _pattern_line("(?i)(?<![A-Za-z0-9+.-])[a-z][a-z0-9+.-]*://")
+    assert code == 1
+    assert out == [f"{f}:1: http... (leak-patterns.txt:{line})"]
