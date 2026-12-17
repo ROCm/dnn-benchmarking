@@ -205,11 +205,11 @@ say so in the finding. A `test-gap` is IMPORTANT only when the regression it hid
 A review's evidence lives in `<evidence>` (the `evidence:` input). Round `<k>` is one more than the
 highest existing `r<k>/`.
 
-- `r<k>/PIN.md`: head, merge base, `main` tip, the `rocm-pin.json` pins per arch and the `aiter`
-  gitlink at head and at base, the develop tip read for DB-16, `Run host:`, `GPU host:`,
-  `Mutation:`, `Agents:`, `Cores:`, the DRIFT trigger count, the author, the date, and, when the
-  author is not the user, the untrusted-code inspection result (files inspected, findings, the
-  user's approval of the run plan).
+- `r<k>/PIN.md`: head (full 40-character SHA), merge base, `main` tip, the `rocm-pin.json` pins
+  per arch and the `aiter` gitlink at head and at base, the develop tip read for DB-16,
+  `Run host:`, `GPU host:`, `Mutation:`, `Agents:`, `Cores:`, the DRIFT trigger count, the author,
+  the date, and, when the author is not the user, the untrusted-code inspection result (files
+  inspected, findings, the user's approval of the run plan).
 - `r<k>/LANES.md`: one row per lane with its status (`Ran`, `N/A (<reason>)`, `FAILED(<reason>)`,
   `merged into <LANE>`).
 - `r<k>/lanes/`: one `<LANE>.md` per lane that ran (step 3), and `<LANE>-run/` for the recipe, mutant
