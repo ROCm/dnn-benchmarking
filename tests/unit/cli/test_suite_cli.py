@@ -24,7 +24,9 @@ from dnn_benchmarking.cli.config_file import apply_config_file
 from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
+from dnn_benchmarking.common.engine_ids import engine_name_id
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
+from dnn_benchmarking.execution import suite_runner
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.suite_results import (
@@ -34,6 +36,7 @@ from dnn_benchmarking.reporting.suite_results import (
     ProviderEngineResult,
     SuiteResult,
 )
+from tests.unit.execution.test_suite_runner import fake as fake
 
 SAMPLE_GRAPH = Path(__file__).parents[3] / "graphs" / "sample_conv_fwd.json"
 
@@ -533,6 +536,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "input_recipe": "centered",
         "input_recipe_version": 1,
         "knobs": None,
+        "engine_knobs": None,
         "sweep_knobs": False,
         "validate": "pytorch",
         "rtol": None,
@@ -608,7 +612,7 @@ def test_selection_env_records_find_policy_on_ootb_and_tuned_runs(
     assert env["HIPDNN_FORCE_BENCHMARKING"] == "1"
 
 
-def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
+def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None, names=None) -> list:
     """Install a fake hipdnn_frontend whose handle knows only ``loaded`` IDs
     (or ``loaded[plugin_path]``); return the plugin-path/Handle call log."""
     calls: list = []
@@ -624,9 +628,10 @@ def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
         def get_engine_info(self, engine_id):
             if engine_id not in self.loaded:
                 raise IndexError("Engine ID is not loaded")
-            return object()
+            name = names.get(engine_id, "")
+            return types.SimpleNamespace(engine_name=name, version="1.0")
 
-    names = {0x15B46865C717A122: "MIOPEN_ENGINE"}
+    names = {0x15B46865C717A122: "MIOPEN_ENGINE", **(names or {})}
     module = types.SimpleNamespace(
         Handle=Handle,
         PluginLoadingMode=types.SimpleNamespace(ABSOLUTE="abs"),
@@ -639,6 +644,11 @@ def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
     )
     monkeypatch.setitem(sys.modules, "hipdnn_frontend", module)
     monkeypatch.setattr(runtimes, "initialize_pip_rocm_runtime", lambda: None)
+    monkeypatch.setattr(
+        runtimes,
+        "loaded_engine_names",
+        lambda frontend, handle: [(names[e], e) for e in handle.loaded],
+    )
     return calls
 
 
@@ -725,6 +735,178 @@ def test_exclusion_unknown_in_all_per_engine_plugin_paths(tmp_path, monkeypatch)
     assert "0x0000000000000003" not in text
     assert "0x0000000000000004" not in text
     assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
+
+
+@pytest.fixture
+def engine_catalog():
+    names = [
+        "hipkernel:flydsl_sdpa_cdna",
+        "hipkernel:Gfx950AttentionUnified3D",
+        "hipkernel:flydsl_rmsnorm",
+        "hipkernel:Gfx942AttentionUnified3d",
+        "MIOPEN_ENGINE",
+    ]
+    return {name: engine_name_id(name) for name in names}
+
+
+def _install_catalog(monkeypatch, catalog, loaded=None):
+    _fake_hipdnn(
+        monkeypatch,
+        loaded=list(catalog.values()) if loaded is None else loaded,
+        names={engine_id: name for name, engine_id in catalog.items()},
+    )
+
+
+def test_engine_globs_select_in_name_order_and_compose_with_exclusions(
+    tmp_path, monkeypatch, fake, engine_catalog
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    out = tmp_path / "results.json"
+    code, text = _run(
+        _args(
+            "-e",
+            "MIOPEN_ENGINE,hipkernel:flydsl_*,hipkernel:Gfx*Attention*,"
+            "hipkernel:Gfx950AttentionUnified3?,hipkernel:flydsl_sdpa_cdna",
+            "--exclude-engine",
+            "*rmsnorm*,*Unified3d,missing*",
+            "--exclude-engine",
+            "*rmsnorm*",
+            "--plugin-path",
+            str(tmp_path),
+            "-o",
+            str(out),
+        ),
+        _graphs(tmp_path, 1),
+    )
+
+    assert code == 0, text
+    data = SuiteResult.load(out)
+    names = [row["engine"]["name"] for row in data["graphs"][0]["results"]]
+    assert names == [
+        "MIOPEN_ENGINE",
+        "hipkernel:flydsl_sdpa_cdna",
+        "hipkernel:Gfx950AttentionUnified3D",
+    ]
+    assert [
+        event[1]
+        for event in fake.events
+        if isinstance(event, tuple) and event[0] == "benchmark"
+    ] == [engine_catalog[name] for name in names]
+    config = data["run"]["config"]
+    assert config["engine_filter"] == [
+        f"0x{engine_catalog[name] % (1 << 64):016X}"
+        for name in [
+            "MIOPEN_ENGINE",
+            "hipkernel:flydsl_rmsnorm",
+            "hipkernel:flydsl_sdpa_cdna",
+            "hipkernel:Gfx942AttentionUnified3d",
+            "hipkernel:Gfx950AttentionUnified3D",
+        ]
+    ]
+    assert config["excluded_engines"] == [
+        f"0x{engine_catalog[name] % (1 << 64):016X}"
+        for name in ["hipkernel:flydsl_rmsnorm", "hipkernel:Gfx942AttentionUnified3d"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("selector", "message"),
+    [
+        ("hipkernel:flydsl_sdpaa_*", "matches no engine"),
+        ("miopen*", "matches no engine"),
+        ("UnknownEngine", "not provided by any loaded plugin"),
+    ],
+)
+def test_unknown_engine_selector_exits_2(
+    tmp_path, monkeypatch, engine_catalog, selector, message
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    code, text = _run(
+        _args("-e", f"MIOPEN_ENGINE,{selector}", "--plugin-path", str(tmp_path)),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert selector in text and message in text
+
+
+def test_config_engine_glob_expands_plugin_paths_and_knobs(
+    tmp_path, monkeypatch, fake, engine_catalog
+):
+    a, b = _plugin_dirs(tmp_path)
+    rms = "hipkernel:flydsl_rmsnorm"
+    sdpa = "hipkernel:flydsl_sdpa_cdna"
+    miopen = "MIOPEN_ENGINE"
+    _install_catalog(
+        monkeypatch,
+        engine_catalog,
+        {a: [engine_catalog[sdpa], engine_catalog[rms]], b: [engine_catalog[miopen]]},
+    )
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'exclude_engine = ["*absent*"]\n'
+        '[[engines]]\nid = "hipkernel:flydsl_*"\nplugin_path = "a"\n'
+        'knobs = {"global.workspace_size_limit" = 1024, "global.benchmarking" = 0}\n'
+        '[[engines]]\nid = "MIOPEN_ENGINE"\nplugin_path = "b"\n'
+    )
+    plans = []
+    executor = suite_runner.Executor
+    prepare = executor.prepare
+
+    def prepare_plan(self, handle, engine_id, knobs=None, **kwargs):
+        assert engine_id in handle.loaded
+        plans.append((engine_id, knobs))
+        return prepare(self, handle, engine_id, knobs)
+
+    monkeypatch.setattr(executor, "prepare", prepare_plan)
+    monkeypatch.setattr(
+        executor,
+        "validate_knobs",
+        lambda self, handle, engine_id, knobs: knobs,
+        raising=False,
+    )
+    out = tmp_path / "results.json"
+    code, text = _run(
+        _args(
+            "--config", str(config), "--knob", "global.benchmarking=1", "-o", str(out)
+        ),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 0, text
+    wanted = {"global.workspace_size_limit": 1024, "global.benchmarking": 1}
+    assert plans == [
+        (engine_catalog[rms], wanted),
+        (engine_catalog[sdpa], wanted),
+        (engine_catalog[miopen], {"global.benchmarking": 1}),
+    ]
+    data = SuiteResult.load(out)
+    assert [r["engine"]["name"] for r in data["graphs"][0]["results"]] == [
+        rms,
+        sdpa,
+        miopen,
+    ]
+    assert [r["engine"]["knobs"] for r in data["graphs"][0]["results"]] == [
+        wanted,
+        wanted,
+        {"global.benchmarking": 1},
+    ]
+    recorded = data["run"]["config"]
+    assert recorded["plugin_paths"] == [a, a, b]
+    supplied = {"global.workspace_size_limit": 1024, "global.benchmarking": 0}
+    assert recorded["engine_knobs"] == [supplied, supplied, None]
+    assert recorded["excluded_engines"] is None
+
+
+def test_config_glob_conflicting_knobs_exit_2(tmp_path, monkeypatch, engine_catalog):
+    _install_catalog(monkeypatch, engine_catalog)
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'plugin_path = "."\n'
+        '[[engines]]\nid = "MIOPEN*"\nknobs = {"global.benchmarking" = 0}\n'
+        '[[engines]]\nid = "MIOPEN_ENGINE"\nknobs = {"global.benchmarking" = 1}\n'
+    )
+    code, text = _run(_args("--config", str(config)), _graphs(tmp_path, 1))
+    assert code == 2
+    assert "MIOPEN_ENGINE" in text
 
 
 def test_run_config_records_exclusions(tmp_path, runtime):

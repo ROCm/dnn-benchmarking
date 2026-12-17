@@ -1149,14 +1149,7 @@ def test_invalid_knob_and_bad_candidates_exit_2_through_real_runner(
         warmup_iters=1,
         benchmark_iters=1,
     )
-    planner = lambda gp, gj, ti, c, rep: suite_runner.RuntimePlan(
-        "hipdnn",
-        engine_ids=[1],
-        rows=lambda ctx: suite_runner._run_engine_selection(
-            ctx, object(), suite_runner.EnginePrimer(), 1, None
-        ),
-        needs_inputs=True,
-    )
+    planner = suite_runner.hipdnn_planner(object())
     rc2 = suite_runner_cli._run_suite(
         [gpath],
         cfg,
@@ -1249,14 +1242,7 @@ def test_per_graph_knob_constraint_skips_only_affected_graph(
         warmup_iters=1,
         benchmark_iters=1,
     )
-    planner = lambda gp, gj, ti, c, rep: suite_runner.RuntimePlan(
-        "hipdnn",
-        engine_ids=[1],
-        rows=lambda ctx: suite_runner._run_engine_selection(
-            ctx, object(), suite_runner.EnginePrimer(), 1, None
-        ),
-        needs_inputs=True,
-    )
+    planner = suite_runner.hipdnn_planner(object())
     out_file = tmp_path / "out.json"
     rc = suite_runner_cli._run_suite(
         [g1, g2, g3],
@@ -1596,7 +1582,9 @@ def test_sweep_knobs_emits_baseline_and_candidate_rows(monkeypatch) -> None:
         return r
 
     monkeypatch.setattr(suite_runner, "run_single_provider_engine", fake_single)
-    rows = suite_runner._run_engine_selection(ctx, object(), object(), 1, None)
+    planner = suite_runner.hipdnn_planner(object())
+    plan = planner(ctx.graph_path, ctx.graph_json, ctx.tensor_infos, cfg, ctx.reporter)
+    rows = plan.rows(ctx)
     assert [(r.engine_name, r.knobs) for r in rows] == [
         ("ENG", None),
         ("ENG[c0]", {"block_m": 64}),

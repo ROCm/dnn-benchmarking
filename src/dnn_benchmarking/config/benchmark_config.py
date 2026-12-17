@@ -7,7 +7,7 @@ import argparse
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 
 
 class ReferenceProviderName(str, Enum):
@@ -397,8 +397,11 @@ class MetricsConfig:
         )
 
 
+_EngineKey = TypeVar("_EngineKey", bound=int | str)
+
+
 @dataclass(frozen=True)
-class EngineSelection:
+class EngineSelection(Generic[_EngineKey]):
     """One ordered engine execution selection.
 
     The plugin path is attached to the selection row rather than looked up by
@@ -406,8 +409,9 @@ class EngineSelection:
     plugin builds.
     """
 
-    engine_id: int
+    engine_id: _EngineKey
     plugin_path: Optional[Path] = None
+    knobs: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -422,7 +426,7 @@ class SuiteConfig:
         benchmark_iters: Number of benchmark iterations for timing.
         seed: Random seed for reproducible inputs.
         engine_filter: If set, ordered engine selections to run.
-        excluded_engines: Engine IDs excluded from hipDNN execution.
+        excluded_engines: Engine IDs or globs excluded from hipDNN execution.
         validation: Reference validation configuration (provider + tolerances).
         verbose: If True, print rich per-engine block per graph instead of summary.
         oracle: Build and time a second plan per engine with
@@ -454,8 +458,8 @@ class SuiteConfig:
     warmup_iters: int = 10
     benchmark_iters: int = 100
     seed: int = 0
-    engine_filter: Optional[List[int]] = None
-    excluded_engines: Optional[List[int]] = None
+    engine_filter: Optional[List[int | str]] = None
+    excluded_engines: Optional[List[int | str]] = None
     verbose: bool = False
     oracle: bool = False
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
@@ -495,6 +499,10 @@ class SuiteConfig:
     input_recipe: str = "centered"
     #: Explicit hipDNN knob pins (``knob_id -> int|float|str``).
     knobs: Optional[Dict[str, Any]] = None
+    engine_knobs: Optional[List[Optional[Dict[str, Any]]]] = None
+    resolved_engine_selections: Optional[List[EngineSelection[int]]] = field(
+        default=None, init=False, repr=False
+    )
     #: Sweep exact candidate knob tuples for explicit hipDNN engines.
     sweep_knobs: bool = False
     #: Optional JSON file supplying exact candidate knob tuples for ``--sweep-knobs``.
@@ -549,6 +557,7 @@ class SuiteConfig:
             engine_filter=args.engine,
             excluded_engines=getattr(args, "exclude_engine", None),
             knobs=getattr(args, "knob", None),
+            engine_knobs=getattr(args, "engine_knobs", None),
             sweep_knobs=bool(getattr(args, "sweep_knobs", False)),
             knob_candidates=getattr(args, "knob_candidates", None),
             verbose=args.verbose,
@@ -608,8 +617,11 @@ class SuiteConfig:
             raise ValueError("--engine must list at least one engine")
         if self.excluded_engines is not None:
             self.excluded_engines = list(dict.fromkeys(self.excluded_engines))
-        if self.engine_filter is not None and set(self.engine_filter) & set(
-            self.excluded_engines or ()
+        if any(
+            isinstance(engine_id, int)
+            for engine_id in set(self.engine_filter or ()).intersection(
+                self.excluded_engines or ()
+            )
         ):
             raise ValueError(
                 "--engine and --exclude-engine cannot select the same engine"
@@ -656,6 +668,10 @@ class SuiteConfig:
             raise ValueError("--knob requires --engine")
         if self.knobs and self.sweep_knobs:
             raise ValueError("--knob cannot be combined with --sweep-knobs")
+        if self.engine_knobs and self.sweep_knobs:
+            raise ValueError(
+                "Config engine knobs cannot be combined with --sweep-knobs"
+            )
         if self.sweep_knobs:
             if self.engine_filter is None:
                 raise ValueError("--sweep-knobs requires --engine")
@@ -730,7 +746,9 @@ class SuiteConfig:
             return None
         return self.plugin_paths[0]
 
-    def engine_selections_for(self, engine_ids: List[int]) -> List[EngineSelection]:
+    def engine_selections_for(
+        self, engine_ids: List[_EngineKey]
+    ) -> List[EngineSelection[_EngineKey]]:
         """Return ordered engine selections for the provided engine IDs.
 
         ``engine_ids`` is either the explicit ``--engine`` list, where duplicate
@@ -738,22 +756,17 @@ class SuiteConfig:
         Multiple plugin paths are only valid with an explicit engine list and
         are associated positionally with that list.
         """
-        if self.plugin_paths is None:
-            return [EngineSelection(engine_id) for engine_id in engine_ids]
-
-        if len(self.plugin_paths) == 1:
-            plugin_path = self.plugin_paths[0]
-            return [
-                EngineSelection(engine_id, plugin_path=plugin_path)
-                for engine_id in engine_ids
-            ]
-
-        if self.engine_filter is None or len(engine_ids) != len(self.plugin_paths):
+        paths = self.plugin_paths or ()
+        if len(paths) > 1 and len(engine_ids) != len(paths):
             raise ValueError(
                 "--plugin-path entry count must be 1 or match --engine count"
             )
-
+        shared_path = self.plugin_path
         return [
-            EngineSelection(engine_id, plugin_path=plugin_path)
-            for engine_id, plugin_path in zip(engine_ids, self.plugin_paths)
+            EngineSelection(
+                engine_id,
+                paths[i] if len(paths) > 1 else shared_path,
+                self.engine_knobs[i] if self.engine_knobs else None,
+            )
+            for i, engine_id in enumerate(engine_ids)
         ]

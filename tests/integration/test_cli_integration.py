@@ -165,3 +165,43 @@ def test_cli_unknown_knob_exits_2_with_incomplete_results(
     assert "bogus.nonexistent" in proc.stderr, proc.stderr
     data = json.loads(output.read_text())
     assert data["run"]["complete"] is False
+
+
+@pytest.mark.gpu
+def test_cli_runs_loaded_miopen_engines_from_glob(
+    hipdnn, plugin_path_cli_args: List[str], tmp_path: Path
+) -> None:
+    output = tmp_path / "results.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "dnn_benchmarking",
+            "-g",
+            str(GRAPHS_DIR / "sample_conv_fwd.json"),
+            "-e",
+            "MIOPEN*",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "-o",
+            str(output),
+            *plugin_path_cli_args,
+        ],
+        capture_output=True,
+        text=True,
+        cwd=PROJECT_ROOT,
+        timeout=600,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    data = json.loads(output.read_text())
+    rows = data["graphs"][0]["results"]
+    assert all(row["engine"]["name"].startswith("MIOPEN") for row in rows)
+    assert any(
+        row["engine"]["name"] == "MIOPEN_ENGINE" and row["verdict"] == "unchecked"
+        for row in rows
+    )
+    assert data["run"]["config"]["engine_filter"] == [
+        row["engine"]["id"] for row in rows
+    ]

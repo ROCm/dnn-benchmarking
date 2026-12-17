@@ -232,12 +232,24 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         or config.validation.provider is ReferenceProviderName.PYTORCH
     )
     metrics = config.metrics
+    selections = config.resolved_engine_selections
+    engine_filter = (
+        [s.engine_id for s in selections]
+        if selections is not None
+        else config.engine_filter
+    )
+    plugin_paths = config.plugin_paths
+    if selections is not None and plugin_paths is not None and len(plugin_paths) > 1:
+        plugin_paths = [s.plugin_path for s in selections]
+    engine_knobs = (
+        [s.knobs for s in selections] if selections and config.engine_knobs else None
+    )
     return {
         "runtime": config.runtime.value,
         "runtimes": [r.value for r in config.runtimes],
         "engine_filter": (
-            [engine_id_hex(e) for e in config.engine_filter]
-            if config.engine_filter is not None
+            [engine_id_hex(e) for e in engine_filter]
+            if engine_filter is not None
             else None
         ),
         "excluded_engines": (
@@ -245,11 +257,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
             if config.excluded_engines
             else None
         ),
-        "plugin_paths": (
-            [str(p) for p in config.plugin_paths]
-            if config.plugin_paths is not None
-            else None
-        ),
+        "plugin_paths": [str(p) for p in plugin_paths] if plugin_paths else None,
         "warmup_iters": config.warmup_iters,
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
@@ -260,6 +268,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "input_recipe": config.input_recipe,
         "input_recipe_version": INPUT_RECIPE_VERSION,
         "knobs": dict(config.knobs) if config.knobs else None,
+        "engine_knobs": engine_knobs if engine_knobs and any(engine_knobs) else None,
         "sweep_knobs": config.sweep_knobs,
         "validate": (
             config.validation.provider.value if config.validation.enabled else None

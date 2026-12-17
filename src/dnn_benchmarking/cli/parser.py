@@ -142,12 +142,34 @@ def parse_engine_id(token: str) -> int:
     return engine_id
 
 
-def _parse_engine_list(s: str) -> List[int]:
-    """Parse an ordered comma list of engines; duplicates are kept."""
+def parse_engine_selector(token: str) -> int | str:
+    """Parse an exact engine ID or preserve a case-sensitive glob."""
+    text = token.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("requires a non-empty engine selector")
+    if not any(char in text for char in "*?["):
+        return parse_engine_id(text)
+
+    start = text.find("[")
+    while start != -1:
+        first = start + 1
+        if text[first : first + 1] == "!":
+            first += 1
+        if text[first : first + 1] == "]":
+            first += 1
+        end = text.find("]", first)
+        if end == -1:
+            raise argparse.ArgumentTypeError(f"invalid engine glob {text!r}")
+        start = text.find("[", end + 1)
+    return text
+
+
+def _parse_engine_list(s: str) -> List[int | str]:
+    """Parse an ordered comma list of engine selectors."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one engine")
-    return [parse_engine_id(p) for p in parts]
+    return [parse_engine_selector(p) for p in parts]
 
 
 def _parse_plugin_path_list(s: str) -> List[Path]:
@@ -406,8 +428,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_parse_engine_list,
         default=_default(SuiteConfig, "engine_filter"),
         metavar="ENGINES",
-        help="comma list of engine names, decimal IDs or 0x hex IDs, run in order "
-        "(default: all discovered)",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?), run in order (default: all discovered)",
     ),
     CliOption(
         flags=("--exclude-engine",),
@@ -417,8 +439,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         action="extend",
         default=_default(SuiteConfig, "excluded_engines"),
         metavar="ENGINES",
-        help="comma list of engine names, decimal IDs or 0x hex IDs to exclude; "
-        "repeatable",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?) to exclude; repeatable",
         config_key="exclude_engine",
         config_kind=ConfigKind.STRING_LIST,
     ),
