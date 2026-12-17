@@ -14,6 +14,22 @@ from .pytorch_dispatch import capture_plan_kernels
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
 
 
+GRAPH_CAPTURE_NOT_ADVERTISED = (
+    "engine does not advertise SUPPORTS_GRAPH_CAPTURE; GPU times may include "
+    "host launch gaps and are not directly comparable with stall-gated times"
+)
+GRAPH_CAPTURE_QUERY_FAILED_PREFIX = (
+    "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include host launch gaps"
+)
+
+
+def is_graph_capture_opt_out(reason: Optional[str]) -> bool:
+    """Return True when a hipDNN row opted out of staging before arming a gate."""
+    return reason == GRAPH_CAPTURE_NOT_ADVERTISED or (
+        reason is not None and reason.startswith(GRAPH_CAPTURE_QUERY_FAILED_PREFIX)
+    )
+
+
 def _get_handle_stream(handle: Any) -> int:
     """Return a hipDNN handle's HIP stream pointer encoded as an integer."""
     get_stream = getattr(handle, "get_stream", None)
@@ -340,6 +356,19 @@ class Executor:
         if result.is_bad():
             raise ExecutionError(f"Graph execution failed: {result.get_message()}")
 
+    def _graph_capture_unavailable_reason(self) -> Optional[str]:
+        """Return why the engine backing the active plan cannot opt in."""
+        try:
+            from hipdnn_frontend import BehaviorNote
+
+            engine_id = self._graph.get_execution_plan_engine_id()
+            notes = self._graph.get_behavior_notes_for_engine(engine_id)
+            if BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
+                return GRAPH_CAPTURE_NOT_ADVERTISED
+            return None
+        except (ImportError, AttributeError, RuntimeError) as e:
+            return f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} ({e})"
+
     def benchmark(
         self,
         handle: Any,
@@ -380,6 +409,7 @@ class Executor:
                 timer="hip",
                 rotated_buffers=n_rot,
                 rotated_bytes=rotated_bytes if n_rot > 1 else None,
+                hip_staging_unavailable_reason=self._graph_capture_unavailable_reason,
             )
         except StallFallbackError:
             raise

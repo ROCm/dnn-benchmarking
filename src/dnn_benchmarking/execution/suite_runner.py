@@ -53,7 +53,7 @@ from ..execution.buffer_manager import (
     generate_input_data,
     input_fingerprint,
 )
-from ..execution.executor import Executor
+from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
 from ..execution.timing import (
     MIXED_MODE_RERUN_REASON,
@@ -323,7 +323,7 @@ def _measure_row(
         # sync inside the timed span.
         text = f"{m.mode} timing: {m.fallback_reason}"
         warn_once("timing", text)
-        warnings.append(text)
+        warnings.insert(0, text)
     if _throttled(row.clocks_after):
         warnings.append("throttled")
     row.warnings = warnings
@@ -1393,10 +1393,9 @@ def _with_stall_fallback(
 ) -> GraphResult:
     """Run one graph; if stall-gated timing fails, rerun every row unstalled.
 
-    Rows of one graph are compared with each other, so they must share a
-    timing mode: a declined arm or a watchdog release discards the partial
-    graph instead of mixing staged and events rows. Each rerun row records
-    the reason in ``timing.fallback_reason`` and ``warnings``.
+    Unexpected fallback discards the partial graph. Engines that do not
+    advertise graph capture opt out of staging before it starts; their
+    events rows can coexist with staged rows without forcing a rerun.
     """
     mixed_mode = False
     try:
@@ -1609,7 +1608,14 @@ def _run_graph(
             plan.timing.mode
             for r in graph.results
             for plan in (r.ootb, r.oracle if cuda_worker or is_cuda_torch() else None)
-            if r.status == "success" and plan is not None and plan.timing is not None
+            if r.status == "success"
+            and plan is not None
+            and plan.timing is not None
+            and not (
+                r.runtime == "hipdnn"
+                and plan.timing.mode == "events"
+                and is_graph_capture_opt_out(plan.timing.fallback_reason)
+            )
         }
         if "staged" in modes and "events" in modes:
             raise MixedModeFallbackError(

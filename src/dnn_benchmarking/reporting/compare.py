@@ -162,8 +162,17 @@ def _stat(row: Dict[str, Any], metric: str) -> Tuple[Optional[float], Optional[f
     return median, (p75 - p25) / median
 
 
+class _MixedBestTiming(ValueError):
+    """No best kernel time can be picked from unlike event spans."""
+
+
 def _pick(
-    graph: Dict[str, Any], by: str, metric: str, *, tuned: bool = False
+    graph: Dict[str, Any],
+    by: str,
+    metric: str,
+    *,
+    tuned: bool = False,
+    allow_mismatch: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Row to compare for ``best``/``ref``: fastest usable positive-median row.
 
@@ -187,6 +196,16 @@ def _pick(
         r for r in eligible if (ms := _stat(r, metric)[0]) is not None and ms > 0
     ]
     if positive:
+        if by == "best" and metric == "kernel" and not allow_mismatch:
+            modes, launches = set(), set()
+            for row in positive:
+                mode, _, launch = _timing_meta(row)
+                if mode is not None:
+                    modes.add(mode)
+                if launch is not None:
+                    launches.add(launch)
+            if len(modes) > 1 or len(launches) > 1:
+                raise _MixedBestTiming
         return min(positive, key=lambda r: _stat(r, metric)[0])
 
     nonpositive = [r for r in eligible if _stat(r, metric)[0] is not None]
@@ -206,6 +225,23 @@ def _pick(
     if tuned:
         return next((r for r in role_rows if r["verdict"] == "error"), None)
     return None
+
+
+def _pick_or_mixed(
+    graph: Dict[str, Any],
+    by: str,
+    metric: str,
+    *,
+    tuned: bool = False,
+    allow_mismatch: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    try:
+        return (
+            _pick(graph, by, metric, tuned=tuned, allow_mismatch=allow_mismatch),
+            False,
+        )
+    except _MixedBestTiming:
+        return None, True
 
 
 def _default(graph: dict, config: dict) -> Optional[dict]:
@@ -473,12 +509,25 @@ def compare(
 
         kind = "ref" if by == "ref" else "engine"
         row_pairs: Iterable[Tuple[Optional[dict], Optional[dict]]]
+        mixed_a = False
+        mixed_b = False
         if hipdnn_vs_pytorch:
-            ra = _pick(ga, "best", metric) or next(iter(ga["results"]), None)
+            ra, mixed_a = _pick_or_mixed(
+                ga, "best", metric, allow_mismatch=allow_mismatch
+            )
+            if not mixed_a and ra is None:
+                ra = next(iter(ga["results"]), None)
             if by == "default":
                 rows_b = [_default(gb, b["run"]["config"])]
             elif by == "best":
-                rows_b = [_pick(gb, by, metric, tuned=mode == "tuned")]
+                rb, mixed_b = _pick_or_mixed(
+                    gb,
+                    by,
+                    metric,
+                    tuned=mode == "tuned",
+                    allow_mismatch=allow_mismatch,
+                )
+                rows_b = [rb]
             else:
                 rows_b = gb["results"] or [None]
             row_pairs = ((ra, rb) for rb in rows_b)
@@ -489,13 +538,46 @@ def compare(
                 (_default(ga, a["run"]["config"]), _default(gb, b["run"]["config"]))
             ]
         else:
-            row_pairs = [
-                (
-                    _pick(ga, by, metric, tuned=mode == "tuned"),
-                    _pick(gb, by, metric, tuned=mode == "tuned"),
-                )
-            ]
+            ra, mixed_a = _pick_or_mixed(
+                ga,
+                by,
+                metric,
+                tuned=mode == "tuned",
+                allow_mismatch=allow_mismatch,
+            )
+            rb, mixed_b = _pick_or_mixed(
+                gb,
+                by,
+                metric,
+                tuned=mode == "tuned",
+                allow_mismatch=allow_mismatch,
+            )
+            row_pairs = [(ra, rb)]
         for ra, rb in row_pairs:
+            if mixed_a or mixed_b:
+                failed = [
+                    s
+                    for s, r in (("A", ra), ("B", rb))
+                    if r is not None and r["verdict"] == "failed"
+                ]
+                if failed:
+                    pair = _pair(
+                        name,
+                        ra if "A" in failed else None,
+                        rb if "B" in failed else None,
+                        metric,
+                        threshold,
+                        kind,
+                        allow_mismatch=allow_mismatch,
+                        hipdnn_vs_pytorch=hipdnn_vs_pytorch,
+                        config_backend=config_backend,
+                    )
+                    pair.label = f"{'+'.join(failed)} failed"
+                else:
+                    pair = _pair(name, None, None, metric, threshold)
+                    pair.label = "mixed timing or launch modes within a run"
+                pairs.append(pair)
+                continue
             if ra is not None and rb is not None and metric == "kernel":
                 _, ta, _ = _timing_meta(ra)
                 _, tb, _ = _timing_meta(rb)
