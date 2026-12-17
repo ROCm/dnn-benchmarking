@@ -149,11 +149,18 @@ def _normalize_pytorch_sdpa_settings(
             _one_of("--pytorch-sdpa-backend", PyTorchSdpaBackendName)
         ) from e
 
-    if rocm_fa_library is not None and not isinstance(rocm_fa_library, str):
-        raise ValueError("--pytorch-rocm-fa-library must be a string when set")
-    if rocm_fa_library is not None and selection is not PyTorchSdpaBackendName.FLASH:
+    if rocm_fa_library is not None and (
+        not isinstance(rocm_fa_library, str) or not rocm_fa_library.strip()
+    ):
+        raise ValueError("--pytorch-rocm-fa-library must be a nonblank string when set")
+    if rocm_fa_library is not None and selection not in (
+        PyTorchSdpaBackendName.DEFAULT,
+        PyTorchSdpaBackendName.FLASH,
+        PyTorchSdpaBackendName.EFFICIENT,
+    ):
         raise ValueError(
-            "--pytorch-rocm-fa-library requires --pytorch-sdpa-backend flash"
+            "--pytorch-rocm-fa-library requires --pytorch-sdpa-backend "
+            "default, flash, or efficient"
         )
     return selection, rocm_fa_library
 
@@ -436,7 +443,7 @@ class SuiteConfig:
         pytorch_sdpa_backend: Strict PyTorch SDPA category selection for
             PyTorch timing or reference execution.
         pytorch_rocm_fa_library: Optional ROCm Flash Attention implementation
-            preference forwarded to PyTorch with the Flash category.
+            preference forwarded to PyTorch with default, Flash, or efficient SDPA.
         pytorch_dispatch: Record each PyTorch plan's ``dispatch`` object
             (SDPA backend and GPU kernels) with one untimed torch.profiler
             launch. Off by default: torch.profiler runs one session per

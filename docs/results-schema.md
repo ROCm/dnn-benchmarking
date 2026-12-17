@@ -334,7 +334,7 @@ tuned child process recorded the object with the tuned state, so tuning
 | Key | Type | Meaning |
 |---|---|---|
 | `sdpa_backend` | string or null | The PyTorch SDPA backend that the launch called: `flash`, `efficient`, `math`, `cudnn` or `overrideable`. With `--pytorch-sdpa-backend default`, this is the choice of the PyTorch dispatcher. `null` when the launch called no PyTorch SDPA op: the graph has no SDPA node, or the tool computes the attention with its own formula (for example the backward formula of an ALiBi graph). When SDPA calls used different backends, the names are joined with `,` in the order of the first call. |
-| `fa_library` | string or null | The preferred ROCm Flash Attention library, `aotriton` or `ck`, when `sdpa_backend` includes `flash` on a ROCm build. `--pytorch-rocm-fa-library` sets it; else `torch.backends.cuda.preferred_rocm_fa_library()` gives it, and its `default` value is `aotriton`. PyTorch can use another library for an operation that the preferred library does not implement: `kernels` shows what ran. `null` otherwise. |
+| `fa_library` | string or null | The preferred ROCm Flash Attention library, `aotriton` or `ck`, when a ROCm launch runs `flash` or `efficient`. `--pytorch-rocm-fa-library` sets the preference. Otherwise, read it from `torch.backends.cuda.preferred_rocm_fa_library()`, where `default` means `aotriton`. PyTorch can use another library if the preferred library does not support the operation. Use `kernels` to see what ran. `null` for other backends or when PyTorch does not expose the preference. |
 | `kernels` | array of string or null | The distinct GPU kernel names of the launch, in the order of the first launch of each. Input fills, warmup launches, cache flushes, copies and the setup of the first call are not included. `null` when the profiler recorded no kernel (the row then has a warning). |
 ### correctness
 
@@ -369,9 +369,14 @@ plan's timed loop. Paths are relative to the row:
 | `profiling failed: <error>` | A profiling pass raised an exception. The timed values stay in the row. |
 | `dispatch not recorded: <reason>` | PyTorch rows only. The [dispatch](#dispatch) capture failed (`ootb.dispatch` is `null`), or the profiler recorded no GPU kernel (`ootb.dispatch.kernels` is `null`). stderr also shows it one time per process. The timed values stay in the row. |
 | `tuned run: dispatch not recorded: <reason>` | PyTorch rows with `--oracle` only. The same failure in the tuned child process, for `oracle.dispatch`. |
+| `PyTorch SDPA: default dispatch fell back to math` | A timed PyTorch forward used the math backend for at least one call. |
+| `PyTorch SDPA: the forward runs as a manual fp32 formula` | A timed PyTorch forward uses a manual formula for an attention sink or dropout mask. |
+| `PyTorch SDPA: no fused backward kernel applies ...` | A timed PyTorch backward uses the manual fp32 formula. |
 | `float64 reference not used (<reason>); using the graph data types` | `reference` row only. The float64 reference failed or did not fit in memory, so the engine rows of the graph met the native reference. |
 
 The tool never removes samples because of a warning.
+`compare --hipdnn-vs-pytorch` excludes baselines with the above SDPA
+warnings from the geometric mean and regression count.
 
 ### oracle
 
