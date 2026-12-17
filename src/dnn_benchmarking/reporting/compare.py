@@ -227,6 +227,23 @@ def _pick(
     return None
 
 
+def _pick_or_mixed(
+    graph: Dict[str, Any],
+    by: str,
+    metric: str,
+    *,
+    tuned: bool = False,
+    allow_mismatch: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], bool]:
+    try:
+        return (
+            _pick(graph, by, metric, tuned=tuned, allow_mismatch=allow_mismatch),
+            False,
+        )
+    except _MixedBestTiming:
+        return None, True
+
+
 def _default(graph: dict, config: dict) -> Optional[dict]:
     """Keep the heuristic first choice distinct from a measured best engine."""
     use_hipdnn = (
@@ -492,57 +509,75 @@ def compare(
 
         kind = "ref" if by == "ref" else "engine"
         row_pairs: Iterable[Tuple[Optional[dict], Optional[dict]]]
-        try:
-            if hipdnn_vs_pytorch:
-                ra = _pick(ga, "best", metric, allow_mismatch=allow_mismatch) or next(
-                    iter(ga["results"]), None
+        mixed_a = False
+        mixed_b = False
+        if hipdnn_vs_pytorch:
+            ra, mixed_a = _pick_or_mixed(
+                ga, "best", metric, allow_mismatch=allow_mismatch
+            )
+            if not mixed_a and ra is None:
+                ra = next(iter(ga["results"]), None)
+            if by == "default":
+                rows_b = [_default(gb, b["run"]["config"])]
+            elif by == "best":
+                rb, mixed_b = _pick_or_mixed(
+                    gb,
+                    by,
+                    metric,
+                    tuned=mode == "tuned",
+                    allow_mismatch=allow_mismatch,
                 )
-                if by == "default":
-                    rows_b = [_default(gb, b["run"]["config"])]
-                elif by == "best":
-                    rows_b = [
-                        _pick(
-                            gb,
-                            by,
-                            metric,
-                            tuned=mode == "tuned",
-                            allow_mismatch=allow_mismatch,
-                        )
-                    ]
-                else:
-                    rows_b = gb["results"] or [None]
-                row_pairs = ((ra, rb) for rb in rows_b)
-            elif by == "engine":
-                row_pairs = _same_engine_pairs(ga, gb)
-            elif by == "default":
-                row_pairs = [
-                    (_default(ga, a["run"]["config"]), _default(gb, b["run"]["config"]))
-                ]
+                rows_b = [rb]
             else:
-                row_pairs = [
-                    (
-                        _pick(
-                            ga,
-                            by,
-                            metric,
-                            tuned=mode == "tuned",
-                            allow_mismatch=allow_mismatch,
-                        ),
-                        _pick(
-                            gb,
-                            by,
-                            metric,
-                            tuned=mode == "tuned",
-                            allow_mismatch=allow_mismatch,
-                        ),
-                    )
-                ]
-        except _MixedBestTiming:
-            pair = _pair(name, None, None, metric, threshold)
-            pair.label = "mixed timing or launch modes within a run"
-            pairs.append(pair)
-            continue
+                rows_b = gb["results"] or [None]
+            row_pairs = ((ra, rb) for rb in rows_b)
+        elif by == "engine":
+            row_pairs = _same_engine_pairs(ga, gb)
+        elif by == "default":
+            row_pairs = [
+                (_default(ga, a["run"]["config"]), _default(gb, b["run"]["config"]))
+            ]
+        else:
+            ra, mixed_a = _pick_or_mixed(
+                ga,
+                by,
+                metric,
+                tuned=mode == "tuned",
+                allow_mismatch=allow_mismatch,
+            )
+            rb, mixed_b = _pick_or_mixed(
+                gb,
+                by,
+                metric,
+                tuned=mode == "tuned",
+                allow_mismatch=allow_mismatch,
+            )
+            row_pairs = [(ra, rb)]
         for ra, rb in row_pairs:
+            if mixed_a or mixed_b:
+                failed = [
+                    s
+                    for s, r in (("A", ra), ("B", rb))
+                    if r is not None and r["verdict"] == "failed"
+                ]
+                if failed:
+                    pair = _pair(
+                        name,
+                        ra if "A" in failed else None,
+                        rb if "B" in failed else None,
+                        metric,
+                        threshold,
+                        kind,
+                        allow_mismatch=allow_mismatch,
+                        hipdnn_vs_pytorch=hipdnn_vs_pytorch,
+                        config_backend=config_backend,
+                    )
+                    pair.label = f"{'+'.join(failed)} failed"
+                else:
+                    pair = _pair(name, None, None, metric, threshold)
+                    pair.label = "mixed timing or launch modes within a run"
+                pairs.append(pair)
+                continue
             if ra is not None and rb is not None and metric == "kernel":
                 _, ta, _ = _timing_meta(ra)
                 _, tb, _ = _timing_meta(rb)

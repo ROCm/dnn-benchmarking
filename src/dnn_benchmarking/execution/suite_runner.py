@@ -52,7 +52,7 @@ from ..execution.buffer_manager import (
     generate_input_data,
     input_fingerprint,
 )
-from ..execution.executor import GRAPH_CAPTURE_NOT_ADVERTISED, Executor
+from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
 from ..execution.timing import (
     MIXED_MODE_RERUN_REASON,
@@ -1613,7 +1613,7 @@ def _run_graph(
             and not (
                 r.runtime == "hipdnn"
                 and plan.timing.mode == "events"
-                and plan.timing.fallback_reason == GRAPH_CAPTURE_NOT_ADVERTISED
+                and is_graph_capture_opt_out(plan.timing.fallback_reason)
             )
         }
         if "staged" in modes and "events" in modes:

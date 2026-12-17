@@ -82,8 +82,9 @@ rows share one timing mode. Rows that did not fail their own probe record
 
 These cases can still produce different modes:
 
-- A hipDNN engine without the graph capture note uses `events` without
-  forcing other rows to rerun. The output warns about host launch gaps
+- A hipDNN engine without the graph capture note (or whose notes cannot be
+  queried) uses `events` without forcing other rows to rerun. The output warns
+  about host launch gaps
   and does not rank event-timed rows against staged rows.
   `compare --by best` also excludes mixed graphs for the kernel metric unless
   you pass `--allow-mismatch`. Use `compare --by engine` for like-for-like rows.

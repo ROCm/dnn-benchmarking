@@ -18,6 +18,16 @@ GRAPH_CAPTURE_NOT_ADVERTISED = (
     "engine does not advertise SUPPORTS_GRAPH_CAPTURE; GPU times may include "
     "host launch gaps and are not directly comparable with stall-gated times"
 )
+GRAPH_CAPTURE_QUERY_FAILED_PREFIX = (
+    "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include host launch gaps"
+)
+
+
+def is_graph_capture_opt_out(reason: Optional[str]) -> bool:
+    """Return True when a hipDNN row opted out of staging before arming a gate."""
+    return reason == GRAPH_CAPTURE_NOT_ADVERTISED or (
+        reason is not None and reason.startswith(GRAPH_CAPTURE_QUERY_FAILED_PREFIX)
+    )
 
 
 def _get_handle_stream(handle: Any) -> int:
@@ -357,10 +367,7 @@ class Executor:
                 return GRAPH_CAPTURE_NOT_ADVERTISED
             return None
         except (ImportError, AttributeError, RuntimeError) as e:
-            return (
-                "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include "
-                f"host launch gaps ({e})"
-            )
+            return f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} ({e})"
 
     def benchmark(
         self,
