@@ -739,6 +739,26 @@ def test_cross_file_baseline_dispatch(
     assert main(argv + ["--strict-coverage"]) == 1
 
 
+def test_cross_file_strict_math_without_dispatch_is_not_pooled(tmp_path, capsys):
+    baseline = _row("pytorch", 2, runtime="pytorch", validated=False)
+    a = _write(
+        tmp_path,
+        "pytorch.json",
+        [("g", "id", [baseline])],
+        pytorch_sdpa_backend="math",
+    )
+    b = _write(tmp_path, "hipdnn.json", [("g", "id", [_row("hipdnn", 4)])])
+
+    code, report = _json(capsys, [a, b, "--hipdnn-vs-pytorch"])
+    (pair,) = report["pairs"]
+    assert (pair["label"], pair["in_geomean"], pair["speedup"]) == (
+        "A not fused",
+        False,
+        0.5,
+    )
+    assert (code, report["geomean_speedup"], report["regressions"]) == (0, None, 0)
+
+
 @pytest.mark.parametrize("by", ["default", "best", "engine"])
 @given(
     cases=st.lists(

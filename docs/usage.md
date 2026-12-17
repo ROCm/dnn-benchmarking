@@ -1270,6 +1270,7 @@ with this flag.
 If A records a backend, the baseline label shows it, for example
 `pytorch[flash/ck]`. A baseline that runs math or a manual attention formula
 shows `A not fused`, even if another call in the graph uses fused attention.
+This also applies to a strict `math` baseline without a dispatch record.
 It does not enter the geometric mean or regression count. With
 `--strict-coverage`, this exclusion counts as lost coverage. The JSON
 report always includes the boolean `hipdnn_vs_pytorch`.

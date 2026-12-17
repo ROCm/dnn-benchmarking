@@ -117,7 +117,9 @@ def _engine_label(row: Dict[str, Any]) -> str:
     return e["name"] or e["id"] or row["runtime"]
 
 
-def _pytorch_baseline(row: Dict[str, Any]) -> Tuple[str, bool]:
+def _pytorch_baseline(
+    row: Dict[str, Any], config_backend: Optional[str]
+) -> Tuple[str, bool]:
     dispatch = (row["ootb"] or {}).get("dispatch") or {}
     backend = dispatch.get("sdpa_backend")
     library = dispatch.get("fa_library")
@@ -126,7 +128,8 @@ def _pytorch_baseline(row: Dict[str, Any]) -> Tuple[str, bool]:
         label += f"[{backend}{f'/{library}' if library else ''}]"
     warnings = row.get("warnings") or ()
     not_fused = (
-        (bool(backend) and not is_fused_sdpa(backend))
+        config_backend == "math"
+        or (bool(backend) and not is_fused_sdpa(backend))
         or MATH_BACKWARD_NOTE in warnings
         or MANUAL_FORWARD_NOTE in warnings
         or any(warning.startswith(MATH_FORWARD_NOTE) for warning in warnings)
@@ -290,6 +293,7 @@ def _pair(
     *,
     allow_mismatch: bool = False,
     hipdnn_vs_pytorch: bool = False,
+    config_backend: Optional[str] = None,
 ) -> Pair:
     a_ms, a_iqr = _stat(ra, metric) if ra else (None, None)
     b_ms, b_iqr = _stat(rb, metric) if rb else (None, None)
@@ -307,7 +311,7 @@ def _pair(
     )
     baseline_not_fused = False
     if hipdnn_vs_pytorch and ra is not None:
-        pair.engine_a, baseline_not_fused = _pytorch_baseline(ra)
+        pair.engine_a, baseline_not_fused = _pytorch_baseline(ra, config_backend)
     if ra is None and rb is None:
         pair.label = f"no {kind} row in either"
     for side, row, ms in (("A", ra, a_ms), ("B", rb, b_ms)):
@@ -453,6 +457,9 @@ def compare(
                     "--hipdnn-vs-pytorch expects a PyTorch baseline in A and "
                     "a hipDNN candidate in B: compare pytorch.json hipdnn.json"
                 )
+    config_backend = (
+        a["run"]["config"].get("pytorch_sdpa_backend") if hipdnn_vs_pytorch else None
+    )
     pairs: List[Pair] = []
     timer_mismatches = 0
     for ga, gb in matched:
@@ -504,6 +511,7 @@ def compare(
                     kind,
                     allow_mismatch=allow_mismatch,
                     hipdnn_vs_pytorch=hipdnn_vs_pytorch,
+                    config_backend=config_backend,
                 )
             )
     ratios = [p.speedup for p in pairs if p.in_geomean]
