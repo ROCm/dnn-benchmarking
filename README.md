@@ -15,7 +15,12 @@ in the same run. For each engine it measures the device time of one launch
 and, if you ask, compares the output with a PyTorch reference.
 
 - One timed loop for all runtimes. The headline number is the median device
-  time per launch (`kernel_med`), measured with a stall-gated event span.
+  time per launch (`kernel_med`). For per-launch timing, hipDNN uses a stall
+  gate only for engines that advertise `SUPPORTS_GRAPH_CAPTURE` and on devices
+  that support the gate. Other hipDNN engines use plain events. Their GPU
+  times can include host launch gaps and are not directly comparable with
+  stall-gated times. The benchmark labels these rows and does not rank them
+  against staged rows.
 - Each result records how it was measured: timing mode, cache mode, warmup,
   sample count, seed and first-call cost.
 - Results go to stdout as tables, progress goes to stderr, and `-o` writes a
@@ -87,6 +92,13 @@ before using `--validate pytorch` with that setup.
 
    ```bash
    dnn-benchmark compare base.json results.json
+   ```
+
+   To compare hipDNN rows in a mixed-runtime result with a separate
+   PyTorch baseline, add `--hipdnn-vs-pytorch`:
+
+   ```bash
+   dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
    ```
 
 More examples:

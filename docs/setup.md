@@ -175,8 +175,8 @@ Setup does not download that SDK in reuse mode.
 
 ROCm torch wheels can contain their own `libhipdnn_backend.so` alongside HIP
 and COMGR. When `--rocm-prefix` selects a different hipDNN install, the
-hipDNN CLI imports `hipdnn_frontend` before probing an optional PyTorch
-reference. This gives the selected prefix's hipDNN library on
+hipDNN CLI imports `hipdnn_frontend` before it loads PyTorch for kernel capture
+or an optional reference. This gives the selected prefix's hipDNN library on
 `LD_LIBRARY_PATH` the first chance to bind. `--runtime pytorch` imports torch
 first. On ROCm its optional HIP event timer can import the bindings later;
 the backend that torch mapped first remains loaded. A CPU or CUDA PyTorch
@@ -227,6 +227,10 @@ wheels, MIOpen and `miopen-provider` in lockstep without reading Quartz on
 every setup run, lets each architecture advance independently as its Quartz
 tests pass, and isolates upstream regressions to gated bump PRs
 (`tools/bump_rocm_pin.py` and `.github/workflows/bump-rocm-pin.yml`).
+
+The manifest has explicit entries for `gfx90a`, `gfx942`, `gfx950`,
+`gfx1100`, `gfx1101`, `gfx1150`, `gfx1151` and `gfx1201`. Their minimum
+version is `10.3.0a20261123`, which includes the kpack table-of-contents fix.
 
 To pull the newest passing nightly directly from
 [Quartz](https://github.com/ROCm/Quartz), pass `--rocm-version latest`:

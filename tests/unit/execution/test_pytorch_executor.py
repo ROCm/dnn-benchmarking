@@ -197,13 +197,16 @@ def torch_events_module(request, monkeypatch, fake_cuda):
     yield from _load_executor_module(monkeypatch, fake_cuda, is_rocm=is_rocm)
 
 
-def _prepared(module, monkeypatch, fake_cuda, sdpa="default", **policy):
+def _prepared(
+    module, monkeypatch, fake_cuda, sdpa="default", fa_library=None, **policy
+):
     compiled = RecordingCompiled(fake_cuda)
     monkeypatch.setattr(module.pytorch_ops, "compile_graph", lambda graph: compiled)
     executor = module.PyTorchCudaExecutor(
         {"nodes": []},
         TimingPolicy(**{"warmup_iters": 1, "iters": 2, **policy}),
         pytorch_sdpa_backend=sdpa,
+        pytorch_rocm_fa_library=fa_library,
         device="cuda:1",
     )
     executor.prepare()
@@ -375,9 +378,48 @@ def test_dispatch_profiles_one_replay_of_the_timed_inputs(
     assert fake_cuda.log == ["torch_device_sync", "trace_start", "stream_sync"]
     assert dispatch == {
         "sdpa_backend": "math",
-        "fa_library": None,  # a ROCm Flash library applies to Flash only
+        "fa_library": None,
         "kernels": ["bmm_kernel"],
     }
+
+
+@pytest.mark.parametrize(
+    "aten_op, backend, library",
+    [
+        ("_scaled_dot_product_efficient_attention", "efficient", "ck"),
+        ("_scaled_dot_product_attention_math", "math", None),
+    ],
+)
+def test_dispatch_attributes_ck_only_to_fused_backends(
+    rocm_module, monkeypatch, fake_cuda, aten_op, backend, library
+) -> None:
+    from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
+
+    preferred = "aotriton"
+
+    def preference(library=None):
+        nonlocal preferred
+        if library is not None:
+            preferred = library
+        return preferred
+
+    def profile_launch(launch):
+        launch()
+        return [{"cat": "cpu_op", "name": f"aten::{aten_op}"}]
+
+    monkeypatch.setattr(
+        _sdpa_backend.torch.backends.cuda,
+        "preferred_rocm_fa_library",
+        preference,
+        raising=False,
+    )
+    monkeypatch.setattr(rocm_module.pytorch_dispatch, "profile_launch", profile_launch)
+    executor, _ = _prepared(rocm_module, monkeypatch, fake_cuda, fa_library="ck")
+    executor.benchmark({1: "x"})
+
+    dispatch = executor.capture_dispatch()
+    assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == (backend, library)
+    assert preferred == "aotriton"
 
 
 def test_benchmark_before_prepare_raises(rocm_module) -> None:

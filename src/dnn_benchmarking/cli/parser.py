@@ -9,6 +9,7 @@ import math
 import re
 from dataclasses import dataclass, fields
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
@@ -142,12 +143,34 @@ def parse_engine_id(token: str) -> int:
     return engine_id
 
 
-def _parse_engine_list(s: str) -> List[int]:
-    """Parse an ordered comma list of engines; duplicates are kept."""
+def parse_engine_selector(token: str) -> int | str:
+    """Parse an exact engine ID or preserve a case-sensitive glob."""
+    text = token.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("requires a non-empty engine selector")
+    if not any(char in text for char in "*?["):
+        return parse_engine_id(text)
+
+    start = text.find("[")
+    while start != -1:
+        first = start + 1
+        if text[first : first + 1] == "!":
+            first += 1
+        if text[first : first + 1] == "]":
+            first += 1
+        end = text.find("]", first)
+        if end == -1:
+            raise argparse.ArgumentTypeError(f"invalid engine glob {text!r}")
+        start = text.find("[", end + 1)
+    return text
+
+
+def _parse_engine_list(s: str) -> List[int | str]:
+    """Parse an ordered comma list of engine selectors."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one engine")
-    return [parse_engine_id(p) for p in parts]
+    return [parse_engine_selector(p) for p in parts]
 
 
 def _parse_plugin_path_list(s: str) -> List[Path]:
@@ -165,6 +188,15 @@ def _parse_runtime_list(s: str) -> str:
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
     return s
+
+
+def _synthetic_filter(text: str, *, kind: str) -> tuple[str, ...]:
+    from ..execution.synthetic_kernels import OPERATIONS, SIZES, parse_filter
+
+    try:
+        return parse_filter(text, OPERATIONS if kind == "op" else SIZES)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def _parse_tag(s: str) -> str:
@@ -394,10 +426,33 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
         "(AITER's own backend selection) and one row per backend; aiter:auto "
         "runs only the aiter:auto row. Several runtimes add their rows to each "
-        "graph, for example hipdnn,rocke",
+        "graph, for example hipdnn,rocke. synthetic runs built-in FP32 kernels "
+        "without graph files and cannot be combined with other runtimes",
         config_key="runtime",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
+    ),
+    CliOption(
+        flags=("--synthetic-op",),
+        dest="synthetic_op",
+        group="Runtime/Selection",
+        action="extend",
+        parser_type=partial(_synthetic_filter, kind="op"),
+        metavar="OP",
+        help="select conv, matmul, sdpa, norm or batchnorm; repeat or separate with commas",
+        config_key="synthetic_op",
+        config_kind=ConfigKind.STRING_LIST,
+    ),
+    CliOption(
+        flags=("--synthetic-size",),
+        dest="synthetic_size",
+        group="Runtime/Selection",
+        action="extend",
+        parser_type=partial(_synthetic_filter, kind="size"),
+        metavar="SIZE",
+        help="select small or large synthetic kernels; repeat or separate with commas",
+        config_key="synthetic_size",
+        config_kind=ConfigKind.STRING_LIST,
     ),
     CliOption(
         flags=("--engine", "-e"),
@@ -406,8 +461,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_parse_engine_list,
         default=_default(SuiteConfig, "engine_filter"),
         metavar="ENGINES",
-        help="comma list of engine names, decimal IDs or 0x hex IDs, run in order "
-        "(default: all discovered)",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?), run in order (default: all discovered)",
     ),
     CliOption(
         flags=("--exclude-engine",),
@@ -417,8 +472,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         action="extend",
         default=_default(SuiteConfig, "excluded_engines"),
         metavar="ENGINES",
-        help="comma list of engine names, decimal IDs or 0x hex IDs to exclude; "
-        "repeatable",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?) to exclude; repeatable",
         config_key="exclude_engine",
         config_kind=ConfigKind.STRING_LIST,
     ),
@@ -502,8 +557,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "benchmark one hipDNN engine with a warm handle (requires one -e and "
-        "--plugin-path naming the plugin library file)",
+        "benchmark one hipDNN engine with a warm handle, without kernel "
+        "capture (requires one -e and --plugin-path naming the plugin library file)",
     ),
     _choice_option(
         ("--pytorch-sdpa-backend",),
@@ -521,20 +576,21 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         default=_default(SuiteConfig, "pytorch_rocm_fa_library"),
         metavar="LIBRARY",
         help="ROCm Flash Attention implementation passed to PyTorch "
-        "(e.g. aotriton); requires --pytorch-sdpa-backend flash",
+        "(e.g. ck); accepts SDPA backends default, flash, and efficient",
         config_key="pytorch_rocm_fa_library",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
     ),
-    _bool_option(
-        ("--pytorch-dispatch",),
-        "pytorch_dispatch",
-        "Runtime/Selection",
-        SuiteConfig,
-        "pytorch_dispatch",
-        "record the SDPA backend and GPU kernels of each PyTorch row: one "
-        "untimed torch.profiler launch after the timed loop; do not use while "
-        "another torch.profiler session runs in the process",
+    CliOption(
+        flags=("--pytorch-dispatch",),
+        dest="pytorch_dispatch",
+        group="Runtime/Selection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="accepted for compatibility; PyTorch dispatch is always recorded",
+        config_key="pytorch_dispatch",
+        config_kind=ConfigKind.SCALAR,
+        config_type=bool,
     ),
     # Validation
     _choice_option(
@@ -812,6 +868,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
     parser = _Parser(
         prog="dnn-benchmark",
         usage="%(prog)s -g PATH [PATH ...] [options]\n"
+        "       %(prog)s --runtime synthetic [options]\n"
         "       %(prog)s --config FILE [options]\n"
         "       %(prog)s compare ...",
         description="Benchmark and validate hipDNN graphs "

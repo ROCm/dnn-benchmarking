@@ -8,8 +8,8 @@ measures it. The code is `src/dnn_benchmarking/execution/timing.py`
 
 - The headline number is `kernel_med`: the median device time of one launch
   of the graph, in the table and in `ootb.kernel.median_ms`.
-- One loop implementation (`timing.measure`) times hipDNN engines, the
-  PyTorch runtime, the rocKE runtime and the AITER runtime. The runtimes get
+- One loop implementation (`timing.measure`) times hipDNN engines, cuDNN,
+  PyTorch, rocKE, AITER, and the synthetic runtime. The runtimes get
   the same warmup, stop rule, cache mode and statistics. rocKE rows launch
   with `rocke.runtime.no_fence`, because a fenced rocKE launch synchronizes
   the host after each call. AITER rows launch on the torch default stream.
@@ -20,8 +20,8 @@ measures it. The code is `src/dnn_benchmarking/execution/timing.py`
 
 ## What `kernel_med` measures
 
-The default mode is `staged`. Each timed iteration does these steps on the
-execution stream:
+When staging is available, the default mode is `staged`. Each timed
+iteration does these steps on the execution stream:
 
 1. Arm a stall gate. The stream stops at the gate.
 2. Record the start event.
@@ -45,6 +45,14 @@ on release or after 250 ms of device time. It does not depend on a Python
 watchdog thread or on stream memory operation support. It requires compute
 capability 7.0 or later, host memory mapping, and `cuda-bindings`.
 
+The synthetic runtime uses native HIP or CUDA events without framework bindings.
+A GPU gate polls mapped host memory until release or a 250 ms deadline.
+The cache sweep, input fill, and gate start occur outside the device event span.
+
+For hipDNN, the selected engine must also advertise
+`SUPPORTS_GRAPH_CAPTURE`. The benchmark uses this note to determine whether
+it can queue work on a stalled stream. It does not capture a graph.
+
 When staging is not available, the tool uses `events` mode and records the
 reason in `timing.fallback_reason`:
 
@@ -54,6 +62,8 @@ reason in `timing.fallback_reason`:
 | `CUDA stall gate unavailable: ...` | CUDA bindings, capability, module loading or signal allocation are unavailable. |
 | `hipdnn_frontend is missing staging bindings: ...` | An old `hipdnn_frontend` (for example, one without `HipStallGate.timed_out`). |
 | `device does not support hipStreamWaitValue32` | The device or driver has no stream wait-value support. |
+| `engine does not advertise SUPPORTS_GRAPH_CAPTURE; ...` | The selected hipDNN engine does not report the note. |
+| `could not query SUPPORTS_GRAPH_CAPTURE; ...` | The hipDNN binding cannot read the selected engine's notes. |
 | `host sync in enqueue: ...` | The PyTorch graph reads a device value on the host. A stalled stream would then never complete. |
 | `stall gate failed in this graph; every row remeasured unstalled` | See below. |
 | `another row in this graph fell back to events; every row remeasured in events mode` | One row on the graph fell back to `events` mode, so every row on that graph was remeasured in `events` mode. |
@@ -72,6 +82,12 @@ rows share one timing mode. Rows that did not fail their own probe record
 
 These cases can still produce different modes:
 
+- A hipDNN engine without the graph capture note (or whose notes cannot be
+  queried) uses `events` without forcing other rows to rerun. The output warns
+  about host launch gaps
+  and does not rank event-timed rows against staged rows.
+  `compare --by best` also excludes mixed graphs for the kernel metric unless
+  you pass `--allow-mismatch`. Use `compare --by engine` for like-for-like rows.
 - On ROCm, the tuned child can use a different mode than the OOTB plan.
   The oracle verdict is then `mixed-timing`. On CUDA, this triggers a
   graph-wide `events` rerun, including the tuned search.
@@ -244,10 +260,16 @@ The setup thus reads Q, K, V, O, `stats` and the mask once. If an earlier
 node of the graph computes one of these inputs, the row does not run: its
 setup cannot be outside the timed region.
 
-A timed iteration does one backward kernel call. With `enable_gqa`, the Flash
-backward writes dK and dV at the K/V head count, so the iteration does no
-other work. With expanded K and V, the iteration also sums dK and dV over
-each head group.
+A timed iteration calls one backward kernel. With `enable_gqa`, Flash
+backward writes dK and dV at the K/V head count. With expanded K and V, the
+iteration also sums dK and dV over each head group.
+
+For Flash, PyTorch pads the Q, K and V head dimensions to multiples of eight.
+Setup reuses the padded tensors that the forward probe saved. It pads the
+graph's O to match the saved output width. Each timed call pads dO when
+necessary, as in a PyTorch training step. The timing record lists
+`head_padding` for this work. The call slices the gradients to the original
+head dimensions. The slices are views and add no kernel launches.
 
 - With the default selection, the backward kernel is the one the forward
   dispatches to. If default dispatch chooses neither Flash nor
@@ -550,20 +572,24 @@ The row gets the warning `throttled` when either the post-loop
 `throttle_status` is nonzero or `throttle_any` is `true`. The tool does not
 set or lock clocks.
 
-## PyTorch dispatch record
+## Dispatch record
 
-With `--pytorch-dispatch`, a PyTorch row records which SDPA backend and which
-GPU kernels its timed path ran, in the plan's `dispatch` object (see
-[results-schema.md](results-schema.md#dispatch)). The option is off by
-default, and `dispatch` is then `null`. After the timed loop, the tool runs
-the graph one more time under `torch.profiler`, with CPU and GPU activities:
+hipDNN, cuDNN and PyTorch plans record GPU kernel names by default.
+Fast mode does not load PyTorch or record dispatch.
+For hipDNN, the command loads the hipDNN bindings before it loads PyTorch.
+On ROCm, an empty profiler session registers Kineto before hipDNN creates
+a handle or builds plans. This lets Kineto see kernel names when GPU code loads.
+If PyTorch cannot use the GPU, hipDNN still runs and adds a row warning.
+PyTorch plans also record the SDPA backend and Flash Attention library
+when applicable.
+See [the `dispatch` schema](results-schema.md#dispatch).
+After timing, the tool records one launch with `torch.profiler`:
 
 1. The tool synchronizes the device. No input-fill, warmup or cache-flush
    kernel is then in the trace.
-2. It runs one launch with the inputs that the timed loop primed. The setup
-   of the first call (fused-kernel probes, layout copies, host reads) does
-   not run again, so its kernels are not in the trace.
-3. It synchronizes the stream and stops the profiler.
+2. It launches the same built plan with the inputs that the timed loop primed.
+   PyTorch reuses the replay state from the timed loop.
+3. It synchronizes the GPU work before it stops the profiler.
 
 The launch is not timed and gives no sample. `elapsed_s` of the row includes
 it. The first profiler start in a process can take about one second.
@@ -585,7 +611,9 @@ it. The first profiler start in a process can take about one second.
   session of the same thread. It finds a Python `torch.profiler` session of
   another thread only through a private PyTorch flag
   (`torch.autograd.profiler._is_profiler_enabled`). PyTorch has no public
-  check for this case, so the capture is opt-in.
+  check for this case. Run the benchmark in a separate process when you
+  profile a caller that uses its Python API.
+
 ## Profiling child process
 
 `--pmc`, `--trace`, `--perf` and `--roofline` do not alter the parent's buffer

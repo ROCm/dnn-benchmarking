@@ -113,12 +113,16 @@ def test_benchmark_measures_and_writes_output(
     assert m.cache_mode == policy.cache_mode
     assert m.warmup_iters == policy.warmup_iters
     assert m.first_call_ms > 0
-    # The default stall-gated mode must engage where the device supports it;
-    # elsewhere events mode is legitimate only with a recorded reason.
-    if hipdnn.hip_can_use_stream_wait_value():
-        assert m.mode == "staged", m
+    engine_id = executor._graph.get_execution_plan_engine_id()
+    notes = executor._graph.get_behavior_notes_for_engine(engine_id)
+    if not hipdnn.hip_can_use_stream_wait_value():
+        assert m.mode == "events", m
+        assert m.fallback_reason == "device does not support hipStreamWaitValue32"
+    elif hipdnn.BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
+        assert m.mode == "events", m
+        assert "does not advertise SUPPORTS_GRAPH_CAPTURE" in m.fallback_reason
     else:
-        assert m.fallback_reason, m
+        assert m.mode == "staged", m
     assert output.shape == (16, 16, 16, 16)
     assert not np.allclose(output, 0)
 

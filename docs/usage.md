@@ -6,6 +6,7 @@ dnn_benchmarking` is the same command.
 
 ```text
 dnn-benchmark -g PATH [PATH ...] [options]
+dnn-benchmark --runtime synthetic [options]
 dnn-benchmark --config FILE [options]
 dnn-benchmark compare A.json B.json [options]
 ```
@@ -20,7 +21,7 @@ override a config file.
 
 | Option | Default | Description |
 |---|---|---|
-| `-g`, `--graph PATH [PATH ...]` | required | Graph JSON files, directories, globs, tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) or graph store prefixes (`s3://BUCKET/PREFIX/`). Quote globs so the shell does not expand them. See [Graph store](#graph-store). |
+| `-g`, `--graph PATH [PATH ...]` | required except for `synthetic` | Graph JSON files, directories, globs, tarballs (`.tar`, `.tar.gz`, `.tgz`, `.tar.bz2`, `.tar.xz`) or graph store prefixes (`s3://BUCKET/PREFIX/`). Quote globs so the shell does not expand them. See [Graph store](#graph-store). |
 | `--tag KEY=VALUE` | none | Run only the graphs whose `metadata` has this tag. Repeat the option for more terms: the terms of different keys must all match (AND), and one term of a key is sufficient (OR). Applies to every `--graph` source. |
 | `--config PATH` | none | TOML recipe. Explicit CLI flags override its values. See [Config files](#config-files). |
 
@@ -63,7 +64,9 @@ gives the store rules and the tag vocabulary. The public store is
 4. It skips, with a warning, each object whose content does not hash to its
    key, and each name under the prefix that is not an object key.
 5. It removes the cached objects that the store no longer lists.
-6. `--tag` then selects from the objects.
+6. It warns about [unfamiliar tags](graph-store.md#3-conventional-tags) on new
+   or changed objects. These warnings do not skip objects.
+7. `--tag` then selects from the objects.
 
 A listing or download error that remains after the retries stops the run
 with exit code 1. The objects that arrived stay in the cache with their
@@ -91,9 +94,11 @@ in the same way.
 
 | Option | Default | Description |
 |---|---|---|
-| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. See [Several runtimes](#several-runtimes). |
-| `-e`, `--engine ENGINES` | all discovered | Comma list of engines, run in the given order. See [Engine selection](#engine-selection). |
-| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engines from execution. Repeat for more engines. See [Engine selection](#engine-selection). |
+| `-r`, `--runtime RUNTIMES` | hipdnn | `hipdnn` runs engine plugins. `pytorch` runs PyTorch on ROCm or CUDA. `cudnn` runs cuDNN Frontend on NVIDIA. `rocke` launches rocKE SDPA kernels. `aiter` launches AITER SDPA kernels; `aiter:auto` runs only AITER's default. `synthetic` runs [built-in FP32 kernels](#synthetic-runtime). |
+| `--synthetic-op OP` | all | Select `conv`, `matmul`, `sdpa`, `norm`, or `batchnorm`. Repeat the option or separate values with commas. |
+| `--synthetic-size SIZE` | all | Select `small` or `large`. Repeat the option or separate values with commas. |
+| `-e`, `--engine ENGINES` | all discovered | Comma list of engine names, IDs or globs. See [Engine selection](#engine-selection). |
+| `--exclude-engine ENGINES` | none | Exclude a comma list of hipDNN engine names, IDs or globs. Repeat to add more. See [Engine selection](#engine-selection). |
 | `--knob KEY=VAL[,...]` | none | Comma list of explicit hipDNN knob settings (requires `--engine`). Validated strictly against the engine's exposed knobs. |
 | `--sweep-knobs`, `--no-sweep-knobs` | off | Run the unpinned baseline plus every exact candidate knob tuple for each `--engine` (uses candidate enumeration or `--knob-candidates`). |
 | `--knob-candidates PATH` | none | JSON file listing exact candidate knob-tuple objects for `--sweep-knobs`. |
@@ -103,8 +108,8 @@ in the same way.
 | `--fresh-state`, `--no-fresh-state` | off | Runs the command (and its `--oracle` tuned children) on a new, empty selection state in the system temporary directory, removed when the command ends. Use it for cold first-run numbers. See [Work directory](#work-directory---benchmark-work-dir). Recorded as `run.config.fresh_state`. |
 | `--fast`, `--no-fast` | off | Benchmark one hipDNN engine with a warm handle. Requires one `--engine` and one plugin library `--plugin-path`. See [Fast mode](#fast-mode---fast). |
 | `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}` | default | PyTorch SDPA category. A non-default category is strict: the graph fails if PyTorch cannot use it. GQA and MQA graphs use `enable_gqa` with `default` and `flash`. Other categories get K and V expanded once before timing. See [PyTorch SDPA setup](methodology.md#pytorch-sdpa-setup). SDPA backward graphs run the backward kernel of the selected category (`default`, `flash` or `efficient`); see [PyTorch SDPA backward](methodology.md#pytorch-sdpa-backward). |
-| `--pytorch-rocm-fa-library LIBRARY` | none | ROCm Flash Attention implementation for PyTorch, for example `aotriton`. Requires `--pytorch-sdpa-backend flash`. |
-| `--pytorch-dispatch`, `--no-pytorch-dispatch` | off | Records the SDPA backend and the GPU kernels of each PyTorch row in the plan's `dispatch` object. The tool runs one untimed `torch.profiler` launch after the timed loop. See [PyTorch dispatch record](#pytorch-dispatch-record). Recorded as `run.config.pytorch_dispatch`. |
+| `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
+| `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
@@ -382,20 +387,21 @@ See [Profiling](#profiling) below.
 
 ## Engine selection
 
-`--engine` accepts three forms. You can mix them in one list:
+`--engine` accepts four forms. You can mix them in one list:
 
 | Form | Example | Meaning |
 |---|---|---|
 | Name | `MIOPEN_ENGINE_DETERMINISTIC` | Case-sensitive engine name. The tool calculates the ID with 64-bit FNV-1a, as hipDNN does. |
 | Hex ID | `0xA258541A6DAA1DE3` | The `engine.id` format of the result file. Values above `0x7FFF...` wrap to a negative signed ID. |
 | Decimal ID | `-6748551569128940061` | Signed 64-bit ID. |
+| Glob | `hipkernel:Gfx*Attention*` | A case-sensitive pattern over loaded engine names. `*` matches zero or more characters, and `?` matches one character. |
 
-The three examples select the same engine. A list that starts with a negative
+The first three examples select the same engine. A list that starts with a negative
 decimal ID needs the `=` form, `--engine=-6748551569128940061,0x1A`: argparse
 reads `-e -6748551569128940061,0x1A` as an option and rejects it. A single
 negative ID (`-e -6748551569128940061`) works without `=`.
 
-The tool keeps the list order and duplicate entries. Use duplicates to time
+The tool keeps list order and exact duplicates. Use exact duplicates to time
 the same engine from two plugin builds:
 
 ```bash
@@ -407,19 +413,37 @@ dnn-benchmark -g graphs/sample_conv_fwd.json \
 If no loaded plugin provides an engine in `--engine`, the run stops with exit
 code 2 and names the engine. With a comma list in `--plugin-path`, the tool
 checks each engine against its own plugin path before the first graph.
+
+Quote glob patterns so the shell does not expand them:
+
+```bash
+dnn-benchmark -g 'graphs/*.json' \
+  --engine 'hipkernel:flydsl_*' --exclude-engine 'hipkernel:flydsl_rmsnorm*'
+dnn-benchmark -g 'graphs/*.json' --engine 'hipkernel:Gfx*Attention*'
+```
+
+Each glob expands in engine name order. An inclusion glob with no match
+stops the run with exit code 2 and names the pattern. If a glob overlaps
+another selection, the tool keeps the first match. If the matches specify
+different plugin paths or knob settings, the run stops with exit code 2.
+`run.config.engine_filter` records the expanded IDs before exclusions.
+
 To list the engine names and IDs of a plugin directory, run
 `hipdnn_list_engines --plugin-dir <dir>`.
 
-`--exclude-engine` accepts a comma list of the same name and ID forms.
-Repeat it to add more engines. Duplicate IDs are removed in first-seen order.
+`--exclude-engine` accepts the same forms. Repeat it to add more engines.
+The tool removes duplicate IDs in first-seen order.
 An excluded engine is not built, timed, tuned or profiled. It adds no result
 row. Other runtimes are not affected. The run records the IDs in
 `run.config.excluded_engines`.
 
-The same engine cannot appear in both `--engine` and `--exclude-engine`,
-even when one uses a name and the other uses an ID. The run stops with exit
-code 2. An exclusion that no loaded plugin provides also stops with exit
-code 2. With multiple plugin paths, any one of them can provide the engine.
+An exclusion glob with no match does nothing. An exact exclusion that no
+loaded plugin provides stops the run with exit code 2. With multiple plugin
+paths, any one of them can provide the engine.
+
+An engine cannot be in both lists as an exact selector, even if one uses its
+name and the other uses its ID. When either match comes from a glob, the
+exclusion takes precedence.
 
 ```bash
 dnn-benchmark -g graphs/sample_conv_fwd.json \
@@ -464,6 +488,57 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
   the reference row would time the same PyTorch graph again.
 - `run.config.runtime` is the first runtime, and `run.config.runtimes` lists
   all of them (see [results-schema.md](results-schema.md)).
+
+## Synthetic runtime
+
+Use `--runtime synthetic` to measure a fixed set of single-precision (FP32)
+kernels. Do not give `--graph` or select another runtime.
+
+```bash
+dnn-benchmark --runtime synthetic --warmup 2 --iters 10 -o synthetic.json
+dnn-benchmark --runtime synthetic --synthetic-op matmul,sdpa --synthetic-size small \
+  --benchmark-work-dir /tmp/dnn-work -o small.json
+```
+
+The runtime compiles one built-in C++ module through HIP Runtime Compilation
+(HIPRTC) on AMD or NVIDIA Runtime Compilation (NVRTC) on NVIDIA.
+It needs the runtime compiler and GPU driver libraries, not PyTorch or hipDNN.
+On a host with both, the runtime tries HIPRTC first.
+For HIPRTC, the runtime checks `ROCM_PATH` and the installed ROCm SDK wheel
+before it uses system library names.
+It launches one fixed kernel per problem, with no library or solver selection.
+The runtime reports the fixed kernel name without starting PyTorch or Kineto.
+The seeded input fill runs on the device before timing. The tool does not read
+or validate the outputs.
+
+Each operation runs `small` first, then `large`. Filters keep this order.
+In a TOML recipe, an empty list for `synthetic_op` or `synthetic_size`
+selects all values for that filter.
+
+| Operation | Kernel and shape axes | Small | Large |
+|---|---|---|---|
+| `conv` | Tiled 3×3 convolution, stride 1 and padding 1; batch, height, width, input channels, output channels | 2 × 32 × 32 × 16 × 32 | 4 × 128 × 128 × 64 × 64 |
+| `matmul` | Tiled matrix multiplication; M, N, K | 384 × 384 × 384 | 1536 × 1536 × 1536 |
+| `sdpa` | Tiled scaled dot-product attention with online softmax; heads, sequence length, head dimension | 8 × 128 × 32 | 16 × 1024 × 32 |
+| `norm` | Two-pass row layer normalization; rows, hidden dimension | 1024 × 512 | 65536 × 1024 |
+| `batchnorm` | Inference batch normalization; batch, channels, height, width | 16 × 64 × 32 × 32 | 320 × 128 × 32 × 32 |
+
+Small problems target cache-resident runs. Large problems stress memory
+bandwidth or run sustained compute. Times depend on the GPU and its clocks.
+The runtime uses the shared device timer, including `--warmup`, `--iters`,
+`--min-time-ms`, `--timing-block`, and all three `--cache-mode` values.
+
+`--benchmark-work-dir` enables a cache at
+`<work>/cache/synthetic/<arch>-<compiler>-<source_sha12>/`.
+Without this option, each run compiles the module again. On NVIDIA, the
+cache stores PTX. The driver can still compile PTX when it loads the module.
+
+Synthetic mode does not support graph inputs, `--tag`, `--validate pytorch`,
+`--oracle`, `--autotune`, `--fast`, or `--fresh-state`. Engine selection,
+profiling passes, PyTorch SDPA options, and non-default input recipes also
+return exit code 2. The synthetic input generator uses `--seed`.
+
+The result uses [schema v3](results-schema.md#synthetic-results).
 
 ## cuDNN runtime
 
@@ -517,33 +592,42 @@ dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch \
 ```
 
 `--pytorch-rocm-fa-library` passes the value unchanged to PyTorch
-(`preferred_rocm_fa_library`). PyTorch rejects an unknown library. PyTorch
-can use a different Flash implementation when the preferred one does not
-support an input.
+(`preferred_rocm_fa_library`). PyTorch rejects an unknown library and
+rejects `ck` if the build or GPU does not support it.
+PyTorch can use a different library if the preferred library does not
+support an input. With `default`, PyTorch can also fall back to `math`.
+Select strict `flash` or `efficient` to prevent a fallback to `math`.
+If a timed forward falls back to `math`, the row includes a warning.
 
 ### PyTorch dispatch record
 
-`--pytorch-dispatch` records what each PyTorch row ran: the SDPA backend, the
-ROCm Flash Attention library and the GPU kernel names. The tool runs one more
-launch of the graph under `torch.profiler`, after the timed loop. The launch
-gives no sample. See
-[PyTorch dispatch record](methodology.md#pytorch-dispatch-record).
+PyTorch rows record the scaled dot-product attention (SDPA) backend, the
+preferred ROCm Flash Attention library, and GPU kernel names by default.
+The tool runs one more launch with `torch.profiler` after the timed loop.
+This launch gives no sample. See [Dispatch record](methodology.md#dispatch-record).
 
 ```bash
-dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch --pytorch-dispatch -v
+dnn-benchmark -g graphs/sample_sdpa.json --runtime pytorch -o result.json
 ```
 
-The option is off by default. `torch.profiler` runs one session for each
-process, and a second session cancels the first. The tool does not start a
-capture when it finds an active session. PyTorch has no public check that
-finds a session of another thread. Thus, do not use `--pytorch-dispatch` when
-the process runs its own `torch.profiler` session, for example when you call
-the tool from Python under a profiler. Without the option, `dispatch` is
-`null` on all rows.
+This also applies to timed reference rows from `--validate pytorch`.
+With `--oracle`, the tuned child records `oracle.dispatch`.
+The legacy flags and the `pytorch_dispatch` recipe key are accepted but
+do not change this behavior.
 
-The option has an effect only with `--runtime pytorch` or
-`--validate pytorch`. Otherwise the tool shows a warning. With `--oracle`,
-the tuned child process records `oracle.dispatch` too.
+### GPU kernel names for hipDNN and cuDNN
+
+The tool records GPU kernel names by default in `ootb.dispatch.kernels`
+for hipDNN and cuDNN. With `--oracle`, the tuned child records
+`oracle.dispatch.kernels` for its plan.
+
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json -o result.json
+```
+
+If the profiler cannot record the kernels, the tool keeps the timing
+results and adds a row warning. See
+[Dispatch record](methodology.md#dispatch-record).
 
 ### PyTorch kernel selection
 
@@ -851,6 +935,9 @@ value in the environment without `--autotune`.
 
 `--fast` benchmarks a single engine. It keeps the hipDNN handle and plugin
 loaded between graphs, including for `MIOPEN_ENGINE`.
+It does not load PyTorch or record GPU kernel names.
+The plan's `dispatch` field is `null`, with no capture warning.
+For SDPA backward graphs, the tool uses NumPy to prepare the inputs.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' --fast -e MIOPEN_ENGINE \
@@ -1010,21 +1097,36 @@ differences:
 | `version` | none. Must be `1` when present. |
 | `graphs` (list of paths) | `--graph`. A `s3://` entry stays as written. |
 | `tags` (list of `"KEY=VALUE"` strings) | `--tag` |
-| `exclude_engine` (list of engine name or ID strings, with optional commas) | `--exclude-engine` |
-| `[[engines]]` tables with `id` and optional `plugin_path` | `--engine` and `--plugin-path` |
+| `exclude_engine` (list of engine names, IDs or globs, with optional commas) | `--exclude-engine` |
+| `[[engines]]` tables with `id` and optional `plugin_path` and `knobs` | `--engine`, `--plugin-path` and per-entry knob settings |
+| `synthetic_op`, `synthetic_size` (lists of strings, with optional commas) | `--synthetic-op`, `--synthetic-size` |
 
 `sample_configs/config.toml.example` lists every key. An unknown key, a
 wrong type or a value outside the choices stops the run with exit code 2.
 
 Rules for `[[engines]]`:
 
-- `id` is an engine name, a decimal ID or a `"0x..."` hex ID.
+- `id` is an engine name, a decimal ID, a `"0x..."` hex ID or a case-sensitive glob.
 - If one entry sets `plugin_path`, every entry must set it, and the top-level
   `plugin_path` must be unset.
+- An entry applies its `plugin_path` and `knobs` to each engine it matches.
+  Use integers, finite floats or strings for knob values. Quote knob names
+  that contain dots. CLI `--knob` overrides those settings by knob name.
+  Config engine knobs cannot be used with `--sweep-knobs`.
 - `--engine` or `--plugin-path` on the command line replaces the whole engine
   list. A top-level `plugin_path` stays when you give only `--engine`.
 - `--engine` replaces `exclude_engine` from the config file. An explicit
-  `--exclude-engine` still applies and must not overlap `--engine`.
+  `--exclude-engine` still applies.
+
+```toml
+exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
+
+[[engines]]
+id = "hipkernel:flydsl_*"
+
+[[engines]]
+id = "hipkernel:Gfx*Attention*"
+```
 
 ## Output
 
@@ -1084,9 +1186,8 @@ A graph with no applicable engine shows the reason from hipDNN.
 
 `-v` adds a block for each row with the plugin path, costs (build, first
 call, row total), timing mode, a statistics table for kernel and submit time,
-clocks before and after the loop, FLOPs, I/O and VRAM, correctness, the
-PyTorch SDPA backend and GPU kernels (`dispatch` lines, with
-`--pytorch-dispatch`), oracle and profiling results, and all warnings.
+clocks before and after the loop, FLOPs, I/O and VRAM, correctness,
+dispatch data when available, oracle and profiling results, and all warnings.
 
 ### Result files
 
@@ -1106,7 +1207,7 @@ with code 143 without it. The file then holds the last periodic write.
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. A run where every row is skipped also exits 0. |
-| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, a tarball that cannot be read, a graph store that cannot be listed or read, or a runtime that is not available at startup (hipDNN, PyTorch, rocKE or the reference provider). |
+| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
 | 2 | Usage error: a bad flag (a `--tag` without `KEY=VALUE`, a store URL without a bucket), a bad config file, an option that the runtime does not support, an unknown `--engine`, an unknown `--knob` ID or wrong `--knob` value type, an unreadable or malformed `--knob-candidates` file, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. If `-o` is set and a fatal `--knob` fails mid-run, the written file holds the graphs finished so far with `run.complete = false`. Per-graph `--knob` domain or range mismatches skip that row instead. |
 | 3 | At least one engine row failed validation. |
 | 130 | Interrupted by SIGINT (Ctrl-C). |
@@ -1141,6 +1242,7 @@ reads JSON only, not CSV.
 |---|---|---|
 | `--by {best,default,ref,engine}` | best | `best`: fastest usable engine. `default`: first-ranked hipDNN or cuDNN. `ref`: PyTorch reference. `engine`: same engine in both files. |
 | `--mode {ootb,tuned}` | ootb | Compare the OOTB or tuned plans. |
+| `--hipdnn-vs-pytorch` | off | Compare the PyTorch out-of-the-box (OOTB) baseline in A with hipDNN engines in B. `--mode` selects B's plan only. |
 | `--metric {kernel,host}` | kernel | Compare kernel medians or submit medians. |
 | `--threshold PCT` | 5 | Regression threshold in percent. |
 | `--allow-mismatch` | off | Compare also when `run.config` (`cache_mode`, `timing_block`, `input_recipe`), row timing/launch mode, or validation state differs. |
@@ -1182,6 +1284,10 @@ Rules:
   When no passing row exists but a `failed` row exists, `best` reports
   `A failed` / `B failed` rather than `no A/B row`. A nonpositive median never
   preempts a positive-median sibling.
+- With `--by best --metric kernel`, if eligible rows for a graph in either run
+  use different timing or launch modes, `compare` excludes the graph from the
+  geometric mean and reports `mixed timing or launch modes within a run`.
+  Use `--by engine` for like-for-like pairs or `--allow-mismatch` to override.
 - Pairs whose kernel `timing.mode` (`staged` vs `events` vs `block`) or
   `timing.launch_mode` (`raw` vs `graph_replay`) differ are excluded from the
   geometric mean with label `mixed timing (...)` / `mixed launch (...)` unless
@@ -1234,6 +1340,40 @@ another row if the first is missing, fails or has no tuned result.
 Use `--by best` to compare the fastest measured engine separately.
 Use `--by ref` for PyTorch-to-PyTorch using the reference rows, or `--by
 engine` for files collected with `--runtime pytorch` on both hosts.
+
+To compare hipDNN with a separate PyTorch baseline, collect both files
+back-to-back on the same node. Put the PyTorch-only baseline in A and the
+hipDNN result in B. B can contain other runtimes. For a strict CK Flash
+baseline, collect A with `--runtime pytorch --pytorch-sdpa-backend flash
+--pytorch-rocm-fa-library ck`.
+
+```bash
+dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
+dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by best --mode tuned
+dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by engine
+```
+
+The flag uses only PyTorch engine rows in A and hipDNN engine rows in B.
+A always uses the OOTB plan. If A has multiple eligible rows, use the
+fastest, as in `--by best`. `--by default` uses B's first-ranked hipDNN
+engine. `--by best` uses B's fastest eligible hipDNN engine. `--by engine`
+pairs each hipDNN engine with the same baseline, regardless of engine name.
+In that mode, the summary counts each engine pair separately.
+
+A speedup above 1 means hipDNN is faster. `REGRESSION` means hipDNN is
+slower than the baseline beyond the noise band. The timing compatibility
+checks still apply. An unchecked PyTorch baseline can pair with a validated
+hipDNN row that passed. Failed validation still excludes the pair.
+For matching graphs, reversed files give exit code 2. Do not use `--by ref`
+with this flag.
+
+If A records a backend, the baseline label shows it, for example
+`pytorch[flash/ck]`. A baseline that runs math or a manual attention formula
+shows `A not fused`, even if another call in the graph uses fused attention.
+This also applies to a strict `math` baseline without a dispatch record.
+It does not enter the geometric mean or regression count. With
+`--strict-coverage`, this exclusion counts as lost coverage. The JSON
+report always includes the boolean `hipdnn_vs_pytorch`.
 
 To compare rocKE with hipDNN, see [rocKE runtime](#rocke-runtime).
 

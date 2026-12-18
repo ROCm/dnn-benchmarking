@@ -40,8 +40,10 @@ from ..common.exceptions import (
 )
 from ..config.benchmark_config import (
     AiterRows,
+    EngineSelection,
     PyTorchSdpaBackendName,
     ReferencePrecision,
+    RuntimeName,
     SuiteConfig,
     TimingPolicy,
 )
@@ -51,7 +53,7 @@ from ..execution.buffer_manager import (
     generate_input_data,
     input_fingerprint,
 )
-from ..execution.executor import Executor
+from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
 from ..execution.timing import (
     MIXED_MODE_RERUN_REASON,
@@ -87,7 +89,7 @@ from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRe
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .pytorch_dispatch import DISPATCH_NOTICE, preload_torch, try_capture_dispatch
 from .pytorch_worker import PyTorchWorker
 from .worker_process import WorkerError
 from .rocke_sdpa import (
@@ -321,7 +323,7 @@ def _measure_row(
         # sync inside the timed span.
         text = f"{m.mode} timing: {m.fallback_reason}"
         warn_once("timing", text)
-        warnings.append(text)
+        warnings.insert(0, text)
     if _throttled(row.clocks_after):
         warnings.append("throttled")
     row.warnings = warnings
@@ -429,12 +431,13 @@ def _graph_context(
     """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
     graph_name = graph_json.get("name", graph_path.stem)
     if input_data is None:
-        if config.input_recipe == "centered":
-            input_data = generate_input_data(tensor_infos, config.seed, graph_json)
-        else:
-            input_data = generate_input_data(
-                tensor_infos, config.seed, graph_json, recipe=config.input_recipe
-            )
+        input_data = generate_input_data(
+            tensor_infos,
+            config.seed,
+            graph_json,
+            recipe=config.input_recipe,
+            use_torch=not config.fast,
+        )
     fp = input_fingerprint(input_data, config.input_recipe, config.seed)
     # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
     tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
@@ -663,8 +666,7 @@ def _time_pytorch_row(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
-            if config.pytorch_dispatch:
-                _record_dispatch(row, ctx, executor)
+            _record_dispatch(row, executor.capture_dispatch)
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -753,26 +755,12 @@ def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineRes
 
 
 def _record_dispatch(
-    row: ProviderEngineResult, ctx: _GraphContext, executor: Any
+    row: ProviderEngineResult, capture: Callable[[], Dict[str, Any]]
 ) -> None:
-    """Set ``row.ootb.dispatch`` from one profiled launch; never fails the row.
-
-    A failed capture leaves ``dispatch`` null; a trace without GPU kernels
-    leaves ``dispatch.kernels`` null. Each adds a row warning.
-    """
-    try:
-        dispatch = executor.capture_dispatch()
-    except Exception as e:
-        reason = f"{type(e).__name__}: {e}"
-    else:
-        row.ootb.dispatch = dispatch
-        if dispatch["kernels"]:
-            return
-        dispatch["kernels"] = None
-        reason = "the profiler saw no GPU kernel"
-    warning = f"{DISPATCH_NOT_RECORDED}: {reason}"
-    warn_once("dispatch", f"{ctx.graph_name}: {warning}")
-    row.warnings = (row.warnings or []) + [warning]
+    row.ootb.dispatch, warning = try_capture_dispatch(capture)
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [warning]
 
 
 class EnginePrimer:
@@ -884,6 +872,11 @@ def run_single_provider_engine(
                 )
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
+
+            if not config.fast:
+                _record_dispatch(
+                    row, lambda: executor.capture_dispatch(handle, variant_pack)
+                )
 
             def execute() -> None:
                 executor.execute_once(handle, variant_pack)
@@ -1400,10 +1393,9 @@ def _with_stall_fallback(
 ) -> GraphResult:
     """Run one graph; if stall-gated timing fails, rerun every row unstalled.
 
-    Rows of one graph are compared with each other, so they must share a
-    timing mode: a declined arm or a watchdog release discards the partial
-    graph instead of mixing staged and events rows. Each rerun row records
-    the reason in ``timing.fallback_reason`` and ``warnings``.
+    Unexpected fallback discards the partial graph. Engines that do not
+    advertise graph capture opt out of staging before it starts; their
+    events rows can coexist with staged rows without forcing a rerun.
     """
     mixed_mode = False
     try:
@@ -1502,6 +1494,10 @@ def run_graph(
     stall-gate failure reruns the whole graph without stalling
     (``_with_stall_fallback``), so all rows share one timing mode.
     """
+    if not config.fast and (
+        RuntimeName.HIPDNN in config.runtimes or RuntimeName.CUDNN in config.runtimes
+    ):
+        preload_torch()
 
     def attempt(cfg: SuiteConfig) -> GraphResult:
         with ExitStack() as resources:
@@ -1612,7 +1608,14 @@ def _run_graph(
             plan.timing.mode
             for r in graph.results
             for plan in (r.ootb, r.oracle if cuda_worker or is_cuda_torch() else None)
-            if r.status == "success" and plan is not None and plan.timing is not None
+            if r.status == "success"
+            and plan is not None
+            and plan.timing is not None
+            and not (
+                r.runtime == "hipdnn"
+                and plan.timing.mode == "events"
+                and is_graph_capture_opt_out(plan.timing.fallback_reason)
+            )
         }
         if "staged" in modes and "events" in modes:
             raise MixedModeFallbackError(
@@ -1660,11 +1663,10 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
         reporter: Reporter,
     ) -> RuntimePlan:
         message = None
-        if config.engine_filter is not None:
-            # Explicit --engine is a selection, not a post-discovery filter.
-            # Keep the caller's order so per-engine plugin paths are
-            # deterministic.
-            engine_ids = list(config.engine_filter)
+        if config.resolved_engine_selections is not None:
+            selections = config.resolved_engine_selections
+        elif config.engine_filter is not None:
+            selections = config.engine_selections_for(config.engine_filter)
         else:
             try:
                 # SuiteConfig requires --engine with several plugin paths, so
@@ -1680,23 +1682,19 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 return RuntimePlan(
                     "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
                 )
+            selections = config.engine_selections_for(engine_ids)
         excluded = set(config.excluded_engines or ())
-        filtered_ids = [
-            engine_id for engine_id in engine_ids if engine_id not in excluded
-        ]
-        if engine_ids and not filtered_ids:
+        included = [s for s in selections if s.engine_id not in excluded]
+        if selections and not included:
             message = "all applicable engines excluded by --exclude-engine"
-        engine_ids = filtered_ids
-        selections = config.engine_selections_for(engine_ids)
+        engine_ids = [s.engine_id for s in included]
         return RuntimePlan(
             "hipdnn",
             engine_ids=engine_ids,
             rows=lambda ctx: [
                 row
-                for s in selections
-                for row in _run_engine_selection(
-                    ctx, handle, primer, s.engine_id, s.plugin_path
-                )
+                for selection in included
+                for row in _run_engine_selection(ctx, handle, primer, selection)
             ],
             message=message,
             needs_inputs=bool(engine_ids) or config.validation.enabled,
@@ -1709,10 +1707,10 @@ def _run_engine_selection(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
-    plugin_path: Optional[Path],
+    selection: EngineSelection[int],
 ) -> List[ProviderEngineResult]:
     """Run an engine selection and release any plugin-scoped handle."""
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
     owned_handle = handle is None
     hipdnn = None
     if owned_handle:
@@ -1738,7 +1736,7 @@ def _run_engine_selection(
                 )
             ]
     try:
-        return _measure_engine_selection(ctx, handle, primer, engine_id, plugin_path)
+        return _measure_engine_selection(ctx, handle, primer, selection)
     finally:
         if owned_handle:
             hipdnn.destroy_handle(handle)
@@ -1748,9 +1746,9 @@ def _measure_engine_selection(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
-    plugin_path: Optional[Path],
+    selection: EngineSelection[int],
 ) -> List[ProviderEngineResult]:
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
     name, version = _engine_identity(handle, engine_id)
 
     def run(label: str = name, **kwargs: Any) -> ProviderEngineResult:
@@ -1761,6 +1759,8 @@ def _measure_engine_selection(
 
     if not ctx.config.sweep_knobs:
         knobs = ctx.config.knobs
+        if selection.knobs:
+            knobs = selection.knobs | (knobs or {})
         return [
             _report_row(
                 ctx.reporter,
@@ -2088,6 +2088,8 @@ def _run_executor_row(
                 )
             else:
                 _measure_row(row, ctx, executor.benchmark)
+            if runtime == "cudnn":
+                _record_dispatch(row, executor.capture_dispatch)
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.

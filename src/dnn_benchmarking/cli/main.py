@@ -20,7 +20,7 @@ from ..common.work_dir import (
     kept_state,
     work_dir,
 )
-from ..config.benchmark_config import RuntimeName, parse_runtimes
+from ..config.benchmark_config import RuntimeName, SuiteConfig, parse_runtimes
 from .config_file import apply_config_file
 from .parser import create_parser
 
@@ -146,6 +146,8 @@ def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:
                 f"Graph store {url}: ignored {len(synced.ignored)} name(s) that "
                 f"are not object keys, first {synced.ignored[0]}"
             )
+        for warning in synced.tag_warnings:
+            reporter.warning(f"Graph store {url}: {warning}")
         files.extend(str(p) for p in synced.paths)
     return files
 
@@ -213,6 +215,20 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
         apply_config_file(args)
     except ValueError as e:
         parser.error(str(e))
+    if RuntimeName.SYNTHETIC in parse_runtimes(args.runtime):
+        if args.graph or args.tag or args.internal_profiling_run:
+            parser.error(
+                "--runtime synthetic does not accept graph inputs or profiling"
+            )
+        from ..reporting.reporter import Reporter
+        from .suite_runner_cli import run_suite_cli
+
+        return run_suite_cli(
+            args,
+            graph_paths=[],
+            reporter=Reporter(quiet=args.quiet, verbose=args.verbose),
+            argv=[sys.argv[0], *argv],
+        )
     # After parsing (--autotune, --fresh-state and --benchmark-work-dir can
     # come from the config file), before any GPU runtime initialises.
     try:
@@ -233,9 +249,6 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
         return run_internal_profiling(args)
     if not args.graph:
         parser.error("--graph is required unless --config provides graphs")
-    # Report option errors as usage errors (exit 2) before a missing graph
-    # can give exit 1. run_suite_cli builds the config again from args.
-    from ..config.benchmark_config import SuiteConfig
     from ..graph.store import is_store_url, split_store_url
 
     try:

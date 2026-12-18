@@ -156,6 +156,10 @@ def test_oracle_times_a_knob_built_plan(hipdnn, plugin_path_cli_args, tmp_path) 
     assert ootb["build_ms"] > 0 and oracle["build_ms"] > 0
     assert oracle["kernel"]["median_ms"] > 0
     assert oracle["tuning_available"] is True
+    for plan in (ootb, oracle):
+        dispatch = plan["dispatch"]
+        assert dispatch and dispatch["kernels"], (row["warnings"], proc.stderr)
+        assert all("<unknown kernel>" not in name for name in dispatch["kernels"])
     # The provider logs no tuning line for plain convolution plans, so the
     # knob is pinned by the unit test
     # test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy.
@@ -259,7 +263,6 @@ def test_pytorch_sdpa_row_records_its_backend_and_kernels(
         benchmark_iters=2,
         runtime=RuntimeName.PYTORCH,
         pytorch_sdpa_backend=selection,
-        pytorch_dispatch=True,
     )
     result = run_graph(
         path,
@@ -277,13 +280,139 @@ def test_pytorch_sdpa_row_records_its_backend_and_kernels(
     dispatch = json.loads(json.dumps(row.to_dict()))["ootb"]["dispatch"]
     kernels = dispatch["kernels"]
     assert kernels and len(set(kernels)) == len(kernels), (dispatch, row.warnings)
+    assert all("<unknown kernel>" not in name for name in kernels)
     if selection is not PyTorchSdpaBackendName.DEFAULT:
         assert dispatch["sdpa_backend"] == selection.value, dispatch
-    flash = dispatch["sdpa_backend"] == "flash"
-    if flash and torch_support.is_rocm_build():
+    backends = (dispatch["sdpa_backend"] or "").split(",")
+    if torch_support.is_rocm_build() and {"flash", "efficient"}.intersection(backends):
         assert dispatch["fa_library"] in {"aotriton", "ck"}, dispatch
     else:
         assert dispatch["fa_library"] is None, dispatch
+
+
+@pytest.fixture
+def rocm_ck(torch_gpu):
+    if torch_gpu.version.hip is None:
+        pytest.skip("CK SDPA requires ROCm PyTorch")
+    preference = getattr(torch_gpu.backends.cuda, "preferred_rocm_fa_library", None)
+    if preference is None:
+        pytest.skip("PyTorch does not expose the ROCm attention library preference")
+    previous = preference()
+    try:
+        if preference("ck").name.lower() != "ck":
+            pytest.skip("PyTorch did not select CK")
+    except (RuntimeError, ValueError) as error:
+        pytest.skip(f"PyTorch cannot select CK: {error}")
+    finally:
+        preference(previous)
+    return torch_gpu
+
+
+def test_pytorch_efficient_ck_dispatch_with_bias(rocm_ck, tmp_path) -> None:
+    _, graph, _ = load_graph("sample_sdpa.json")
+    graph["nodes"][0]["inputs"]["attn_mask_tensor_uid"] = 5
+    graph["tensors"].append(
+        {
+            "uid": 5,
+            "name": "bias",
+            "dims": [1, 1, 16, 16],
+            "strides": [256, 256, 16, 1],
+            "data_type": "bfloat16",
+            "virtual": False,
+        }
+    )
+    graph_path = tmp_path / "biased_sdpa.json"
+    graph_path.write_text(json.dumps(graph))
+    output = tmp_path / "results.json"
+    proc = run_capped(
+        [
+            sys.executable,
+            "-m",
+            "dnn_benchmarking",
+            "-g",
+            str(graph_path),
+            "--runtime",
+            "pytorch",
+            "--pytorch-sdpa-backend",
+            "efficient",
+            "--pytorch-rocm-fa-library",
+            "ck",
+            "--pytorch-dispatch",
+            "--warmup",
+            "1",
+            "--iters",
+            "2",
+            "--benchmark-work-dir",
+            str(tmp_path / "work"),
+            "-o",
+            str(output),
+        ],
+        120,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    [result] = json.loads(output.read_text())["graphs"]
+    [row] = result["results"]
+    assert row["verdict"] == "unchecked", row
+    dispatch = row["ootb"]["dispatch"]
+    assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == ("efficient", "ck")
+    assert dispatch["kernels"]
+
+
+def test_pytorch_flash_ck_backward_matches_reference_with_unaligned_heads(
+    rocm_ck,
+) -> None:
+    from dnn_benchmarking.execution.buffer_manager import generate_input_data
+    from dnn_benchmarking.execution.pytorch_buffer_manager import (
+        PyTorchCudaBufferManager,
+    )
+    from dnn_benchmarking.execution.pytorch_executor import PyTorchCudaExecutor
+    from dnn_benchmarking.graph import GraphLoader
+    from dnn_benchmarking.validation import ReferenceProviderRegistry
+
+    _, graph, _ = load_graph("sample_sdpa_backward.json")
+    graph["name"] = "sdpa_backward_2x2x64x60"
+    graph["io_data_type"] = graph["intermediate_data_type"] = "half"
+    for tensor in graph["tensors"]:
+        width = 1 if tensor["name"] == "stats" else 60
+        tensor["dims"] = [2, 2, 64, width]
+        tensor["strides"] = [2 * 64 * width, 64 * width, width, 1]
+        tensor["data_type"] = "float" if width == 1 else "half"
+    graph["nodes"][0]["parameters"]["attn_scale_value"] = 60**-0.5
+    infos = GraphLoader().extract_tensor_info(graph)
+    inputs = generate_input_data(infos, seed=0, graph_json=graph)
+    reference = ReferenceProviderRegistry.get_provider("pytorch").compute_reference(
+        graph, inputs
+    )
+    executor = PyTorchCudaExecutor(
+        graph,
+        TimingPolicy(warmup_iters=1, iters=2),
+        pytorch_sdpa_backend=PyTorchSdpaBackendName.FLASH,
+        pytorch_rocm_fa_library="ck",
+    )
+    executor.prepare()
+
+    with PyTorchCudaBufferManager(infos, device=executor.device) as buffers:
+        buffers.allocate_all()
+        buffers.load_input_data(inputs)
+        buffers.zero_outputs()
+        measurement = executor.benchmark(buffers.get_tensors())
+        dispatch = executor.capture_dispatch()
+        assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == ("flash", "ck")
+        assert dispatch["kernels"]
+        assert "head_padding" in measurement.timed_work_notes
+        executor.execute_once(buffers.get_tensors())
+        for uid in graph["nodes"][0]["outputs"].values():
+            if uid is not None:
+                actual = buffers.get_output_tensor(uid).float().cpu()
+                expected = rocm_ck.from_numpy(reference[uid].host_data()).float()
+                rocm_ck.testing.assert_close(
+                    actual,
+                    expected,
+                    rtol=3e-2,
+                    atol=3e-3,
+                    msg=lambda detail: f"Gradient tensor {uid}: {detail}",
+                )
 
 
 def test_nondefault_sdpa_backend_errors_without_native_sdpa(torch_gpu) -> None:

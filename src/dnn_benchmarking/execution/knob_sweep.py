@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..common.exceptions import ExecutionError, InvalidKnobError, KnobConstraintError
+from ..common.rocm_runtime import profiler_child_env
 
 
 @dataclass(frozen=True)
@@ -137,7 +138,12 @@ def enumerate_candidates(
         cmd += ["--plugin-dir", str(pdir)]
     try:
         proc = subprocess.run(
-            cmd, check=False, capture_output=True, text=True, timeout=60
+            cmd,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=profiler_child_env(),
         )
     except (OSError, subprocess.SubprocessError) as e:
         raise ExecutionError(f"hipdnn_bench enumerate failed: {e}") from e

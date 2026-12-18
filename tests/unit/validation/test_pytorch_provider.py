@@ -2572,7 +2572,7 @@ class TestPyTorchProviderNewOps:
                     torch.from_numpy(wrong_dv.astype(np.float32)),
                 )
 
-            return sdpa_mod._FusedBackward(call, 1, 1)
+            return sdpa_mod._FusedBackward(call, 1, 1, False)
 
         monkeypatch.setattr(
             sdpa_mod, "_prepare_fused_backward", fake_prepare_fused_backward
@@ -2589,10 +2589,12 @@ class TestPyTorchProviderNewOps:
             self._SCALE_INV: torch.from_numpy(inputs[self._SCALE_INV]),
         }
 
-        pytorch_ops.execute_graph(graph, tensors)
+        replay = pytorch_ops.ReplayTensors(tensors)
+        pytorch_ops.compile_graph(graph).execute(replay)
+        assert sdpa_mod.MATH_BACKWARD_NOTE in replay.notes
 
         for uid, grad in ((self._DQ, dq), (self._DK, dk), (self._DV, dv)):
-            np.testing.assert_allclose(tensors[uid].numpy(), grad, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(replay[uid].numpy(), grad, rtol=1e-4, atol=1e-4)
 
     @pytest.mark.parametrize("dtype", ["float", "bfloat16"])
     def test_sdpa_alibi_forward_correct_across_block_boundaries(

@@ -49,6 +49,7 @@ from ..execution.oracle import (
     TUNED_CHILD_ENV,
     output_file,
 )
+from ..execution.pytorch_dispatch import preload_torch, try_capture_dispatch
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import StallFallbackError
@@ -116,6 +117,7 @@ def _run(args: argparse.Namespace) -> dict:
     initialize_pip_rocm_runtime()
     import hipdnn_frontend as hipdnn
 
+    preload_torch()
     set_plugin_path(hipdnn, args.plugin_path)
     handle = hipdnn.Handle()
     try:
@@ -169,6 +171,9 @@ def _measure(args: argparse.Namespace, handle) -> dict:
             )
         else:
             m = executor.benchmark(handle, variant_pack)
+        dispatch, warning = try_capture_dispatch(
+            lambda: executor.capture_dispatch(handle, variant_pack)
+        )
         if args.save_outputs:
             # An engine that does not write its rng_dump then leaves NaN,
             # which the parent's dump check rejects.
@@ -186,6 +191,8 @@ def _measure(args: argparse.Namespace, handle) -> dict:
         "build_ms": executor.build_time_ms,
         "workspace_bytes": executor.workspace_size,
         "tuning_available": tuning_available,
+        "dispatch": dispatch,
+        "dispatch_warning": warning,
     }
 
 
