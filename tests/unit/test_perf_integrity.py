@@ -1345,16 +1345,24 @@ def test_setup_env_sets_dvc_global_config_dir(tmp_path, monkeypatch) -> None:
     desc_dir = dvc_root / "desc"
     desc_dir.mkdir(parents=True)
     (desc_dir / "a.dvc").write_text("md5: 123\n")
+    mod.run_git(["init", "-q"], cwd=dvc_root)
     monkeypatch.setattr(mod, "ROCM_LIBRARIES_DIR", dvc_root)
     monkeypatch.setattr(mod, "PROVIDER_DESCRIPTOR_ROOT", desc_dir)
 
     captured: Dict[str, Any] = {}
-    monkeypatch.setattr(mod, "run", lambda cmd, **kw: captured.update(cmd=cmd, **kw))
+    run = mod.run
 
-    monkeypatch.setattr(mod.Setup, "py", property(lambda self: "/usr/bin/python3"))
-    setup = mod.Setup.__new__(mod.Setup)
-    setup.workspace = tmp_path / "ws"
-    setup.env = {}
+    def run_command(cmd, **kwargs):
+        if cmd[0] == "git":
+            return run(cmd, **kwargs)
+        captured.update(cmd=cmd, **kwargs)
+
+    monkeypatch.setattr(mod, "run", run_command)
+    monkeypatch.delenv("DVC_GLOBAL_CONFIG_DIR", raising=False)
+    parser = mod.build_parser()
+    setup = mod.Setup(
+        parser.parse_args(["--workspace", str(tmp_path / "ws"), "--all-descriptors"])
+    )
     setup.pull_provider_artifacts()
     cfg_dir = Path(captured["env"]["DVC_GLOBAL_CONFIG_DIR"])
     assert (cfg_dir / "config").is_file()

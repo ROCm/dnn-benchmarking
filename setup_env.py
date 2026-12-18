@@ -129,6 +129,13 @@ WINDOWS_DEFAULT_GPU_ARCH = "gfx1151"
 # A whole gfx target name as the ROCm tools print it (gfx90a, gfx942,
 # gfx1151), not the prefix of a generic ISA such as gfx9-4-generic.
 _GFX_ARCH = re.compile(r"\bgfx[0-9a-f]+(?![\w-])")
+_DESCRIPTOR_ARCH = re.compile(
+    r"(?<![a-z0-9])(gfx[0-9]+(?:-[0-9]+)*-generic|gfx[0-9]{2,3}[0-9a-f])"
+    r"(?![a-z0-9])"
+)
+_CONCRETE_DESCRIPTOR_ARCH = re.compile(r"gfx[0-9]{2,3}[0-9a-f]")
+_PLUGIN_STAGING_MARKER = ".dnn-bench-plugin-staging"
+_PLUGIN_DIRS = (Path("bin/hipdnn_plugins"), Path("lib/hipdnn_plugins"))
 
 # Bound for the arch-detection tools, which hang on a wedged driver.
 DETECT_TIMEOUT_S = 30
@@ -1110,7 +1117,18 @@ def build_parser() -> argparse.ArgumentParser:
             "precedence over venv discovery."
         ),
     )
-    parser.add_argument(
+    stages = parser.add_mutually_exclusive_group()
+    stages.add_argument(
+        "--sdk-only",
+        action="store_true",
+        help="Install ROCm PyTorch, SDK wheels and build dependencies without building plugins.",
+    )
+    stages.add_argument(
+        "--plugins-only",
+        action="store_true",
+        help="Build hipDNN, its providers and bindings using a prepared ROCm SDK venv.",
+    )
+    stages.add_argument(
         "--reuse-artifacts",
         action="store_true",
         help=(
@@ -1120,6 +1138,20 @@ def build_parser() -> argparse.ArgumentParser:
             "build and no --clean. "
             "CUDA needs no hipDNN bindings."
         ),
+    )
+    parser.add_argument(
+        "--plugin-staging-dir",
+        type=Path,
+        metavar="DIR",
+        help=(
+            "Export hipDNN, provider plugins and the bindings wheel to a dedicated "
+            "directory instead of installing them into the SDK and venv."
+        ),
+    )
+    parser.add_argument(
+        "--all-descriptors",
+        action="store_true",
+        help="Pull descriptors for every GPU architecture instead of the build targets.",
     )
     parser.add_argument(
         "--no-aiter",
@@ -1198,6 +1230,13 @@ class Setup:
     def __init__(self, args: argparse.Namespace) -> None:
         self.mode = args.mode
         self.reuse_artifacts = args.reuse_artifacts
+        self.sdk_only = args.sdk_only
+        self.plugins_only = args.plugins_only
+        self.plugin_staging_dir = (
+            args.plugin_staging_dir.absolute() if args.plugin_staging_dir else None
+        )
+        self.all_descriptors = args.all_descriptors
+        self._filtered_descriptors = False
         self.with_aiter = args.aiter
         self.auto_yes = args.yes
         self.clean = args.clean
@@ -1208,6 +1247,10 @@ class Setup:
         self.rocm_version = args.rocm_version
         self.editable_install = args.editable_install
         self.extra_cmake_args = list(args.cmake_args)
+        self.cmake_defines = {}
+        for arg in self.extra_cmake_args:
+            name, value = arg[2:].split("=", 1)
+            self.cmake_defines[name.split(":", 1)[0]] = value
         self.resolved_torch_index_url = ""
         self.installed_torch_mode = "missing"
         self.plugin_engines_dir = None
@@ -1216,7 +1259,9 @@ class Setup:
         self.n_stages = 0
         self._stage_index = 0
 
-        self.do_build = not self.reuse_artifacts and self.mode != "cuda"
+        self.do_build = not (
+            self.reuse_artifacts or self.sdk_only or self.mode == "cuda"
+        )
 
         # Resolve: this path is written into activate.local, which is sourced
         # from arbitrary working directories.
@@ -1896,6 +1941,11 @@ class Setup:
             return self.require_rocm_wheel_libraries_prefix()
         return self.resolve_installed_rocm_prefix()
 
+    def prepare_sdk(self) -> None:
+        prefix = self.require_rocm_wheel_libraries_prefix()
+        toolchain = self.ensure_rocm_wheel_devel_prefix(self.resolved_torch_index_url)
+        self._set_rocm_environment(prefix, toolchain)
+
     @functools.cached_property
     def toolchain_prefix(self) -> str:
         """ROCm compiler/devel prefix for the binding and provider builds.
@@ -1906,8 +1956,11 @@ class Setup:
         if self.rocm_prefix:
             return self.resolve_installed_rocm_prefix()
         if self.mode == "rocm":
-            # Reuse must not install the devel SDK into an existing venv.
-            index_url = "" if self.reuse_artifacts else self.resolved_torch_index_url
+            index_url = (
+                ""
+                if self.reuse_artifacts or self.plugins_only
+                else self.resolved_torch_index_url
+            )
             return self.ensure_rocm_wheel_devel_prefix(index_url)
         return self.resolve_installed_rocm_prefix()
 
@@ -2218,24 +2271,95 @@ class Setup:
 
     def install_build_deps(self) -> None:
         """pip packages the source build runs in the venv interpreter."""
-        # `build` packs the hipdnn_frontend wheel. rocKE (Linux only, see
-        # rocke_args) packs its kernels with rocm_kpack, which the configure
-        # imports from Python3_EXECUTABLE; its msgpack/zstandard deps are not
-        # pulled in.
-        deps = ["build"]
+        deps = ["build", "dvc[s3]>=3,<4"]
         if not IS_WINDOWS:
-            deps += [
-                "dvc[s3]>=3,<4",
-                "msgpack>=1.0.0",
-                "zstandard>=0.20.0",
-            ]
+            deps += ["msgpack>=1.0.0", "zstandard>=0.20.0"]
         self.pip("install", *deps)
 
+    def _descriptor_targets(self) -> set[str]:
+        if self.all_descriptors:
+            return set()
+        targets = self.cmake_defines.get("GPU_TARGETS", self.gpu_arch)
+        targets = targets or self.cmake_defines.get("AMDGPU_TARGETS", self.gpu_arch)
+        arches = {target.split(":", 1)[0] for target in targets.split(";")}
+        if not all(_CONCRETE_DESCRIPTOR_ARCH.fullmatch(arch) for arch in arches):
+            return set()
+        return arches
+
+    def _select_descriptor_pointers(self, pointers: list[Path]) -> list[Path]:
+        arches = self._descriptor_targets()
+        if not arches:
+            return pointers
+        families_path = (
+            PROVIDER_DESCRIPTOR_ROOT.parents[3] / "flydsl/generators/arch_families.json"
+        )
+        families = (
+            json.loads(families_path.read_text(encoding="utf-8"))
+            if families_path.is_file()
+            else {}
+        )
+        family_arches = {
+            family: set(info["members"]) for family, info in families.items()
+        }
+        targets = arches | {
+            family for family, members in family_arches.items() if arches & members
+        }
+        selected = []
+        covered = set()
+        for pointer in pointers:
+            labels = set(
+                _DESCRIPTOR_ARCH.findall(
+                    pointer.relative_to(PROVIDER_DESCRIPTOR_ROOT.parent).as_posix()
+                )
+            )
+            for label in labels & targets:
+                covered.update(family_arches.get(label, (label,)))
+            if all(
+                label in targets
+                or (label.endswith("-generic") and label not in families)
+                for label in labels
+            ):
+                selected.append(pointer)
+        return selected if arches <= covered else pointers
+
+    @staticmethod
+    def _clean_descriptor_outputs(
+        roots: tuple[Path, ...], pointers: list[Path]
+    ) -> None:
+        outputs = {pointer.with_suffix("") for pointer in pointers}
+        untracked = run_git(
+            [
+                "-C",
+                str(ROCM_LIBRARIES_DIR),
+                "ls-files",
+                "--others",
+                "-z",
+                "--",
+                *(root.relative_to(ROCM_LIBRARIES_DIR).as_posix() for root in roots),
+            ],
+            capture_output=True,
+        ).stdout
+        for name in untracked.split(b"\0"):
+            if not name or name.endswith(b"/"):
+                continue
+            path = ROCM_LIBRARIES_DIR / os.fsdecode(name)
+            if (
+                path.suffix == ".dvc"
+                or path in outputs
+                or not outputs.isdisjoint(path.parents)
+            ):
+                continue
+            path.unlink(missing_ok=True)
+            for parent in path.parents:
+                if parent in roots:
+                    break
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+
     def pull_provider_artifacts(self) -> None:
-        """Materialize every DVC-backed kernel-ingestor descriptor."""
-        # hip-kernel-provider checks both descriptors/ and sibling
-        # test_descriptors/ when HIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON,
-        # even with HIPKERNELPROVIDER_ENABLE_TESTS=OFF.
+        """Materialize the selected DVC-backed kernel-ingestor descriptors."""
         roots = (
             PROVIDER_DESCRIPTOR_ROOT,
             PROVIDER_DESCRIPTOR_ROOT.parent / "test_descriptors",
@@ -2243,17 +2367,18 @@ class Setup:
         pointers = sorted(
             pointer for root in roots for pointer in root.glob("**/*.dvc")
         )
-        if not pointers:
-            return
+        selected = self._select_descriptor_pointers(pointers)
+        self._filtered_descriptors = len(selected) < len(pointers)
+        self._clean_descriptor_outputs(roots, selected)
         targets = [
-            pointer.relative_to(ROCM_LIBRARIES_DIR).as_posix() for pointer in pointers
+            pointer.relative_to(ROCM_LIBRARIES_DIR).as_posix() for pointer in selected
         ]
+        if not targets:
+            return
         env = dict(self.env)
         ca_bundle = env.get("PIP_CERT") or env.get("SSL_CERT_FILE")
         if ca_bundle:
             env.setdefault("AWS_CA_BUNDLE", ca_bundle)
-        # Keep the DVC cache inside the writable workspace when no global DVC
-        # config dir is set, avoiding EROFS failures on read-only repo mounts.
         if not env.get("DVC_GLOBAL_CONFIG_DIR"):
             dvc_cfg_dir = self.workspace / "dvc-config"
             dvc_cache = self.workspace / "dvc-cache"
@@ -2263,33 +2388,33 @@ class Setup:
                 f"[cache]\n    dir = {dvc_cache}\n", encoding="utf-8"
             )
             env["DVC_GLOBAL_CONFIG_DIR"] = str(dvc_cfg_dir)
-        print(f"Pulling {len(targets)} provider descriptor artifact(s)...")
-        run(
-            [self.py, "-m", "dvc", "pull", *targets],
-            cwd=ROCM_LIBRARIES_DIR,
-            env=env,
-        )
+        print(f"Pulling {len(targets)}/{len(pointers)} descriptor artifacts...")
+        batch_size = 64 if IS_WINDOWS else 1000
+        for start in range(0, len(targets), batch_size):
+            run(
+                [
+                    self.py,
+                    "-m",
+                    "dvc",
+                    "pull",
+                    "--force",
+                    *targets[start : start + batch_size],
+                ],
+                cwd=ROCM_LIBRARIES_DIR,
+                env=env,
+            )
 
     def rocke_args(self, toolchain_prefix: str) -> list[str]:
-        """Configure defines that build rocKE, FlyDSL and their ingestor engines.
-
-        Every rocKE engine, including descriptor-backed ones such as
-        hipkernel:Gfx950AttentionDense, ships only with both rocKE gates ON.
-        FlyDSL's prebuilt objects (for example the SDPA backward engines
-        hipkernel:flydsl_sdpa_bwd_split and hipkernel:flydsl_sdpa_bwd_merged)
-        ship only with the ingestor ON too. pull_provider_artifacts fetches
-        their DVC directories; REQUIRE_DVC_DESCRIPTORS makes a missing one a
-        configure error, not an engine that silently ships no kernels. Linux
-        only: the Windows ROCm build of rocKE is untested, so Windows keeps the
-        rocm-libraries defaults (all OFF).
-        """
+        """Enable rocKE, FlyDSL and the kernel ingestor on Linux."""
         if IS_WINDOWS:
             return []
         args = [
             "-DHIPKERNELPROVIDER_ENABLE_ROCKE=ON",
             "-DHIPDNN_ENABLE_KERNEL_INGESTOR=ON",
             "-DHIPKERNELPROVIDER_ENABLE_FLYDSL=ON",
-            "-DHIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON",
+            # Upstream checks every pointer, including those omitted on purpose.
+            "-DHIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS="
+            + ("OFF" if self._filtered_descriptors else "ON"),
             "-DHIPKERNELPROVIDER_KPACK_ALLOW_FETCH=ON",
             f"-DPython3_EXECUTABLE={self.py}",
             # The ingestor headers' std::stable_sort trips libstdc++ 12's
@@ -2377,10 +2502,58 @@ class Setup:
             [cmake, "--build", str(build_dir)],
             env=self._build_env(),
         )
-        run(
-            [cmake, "--install", str(build_dir)],
-            env=self._build_env(),
+        configured_prefix = self.cmake_defines.get(
+            "CMAKE_INSTALL_PREFIX", install_prefix
         )
+        destination = self.plugin_staging_dir or ROCM_LIBRARIES_DIR / configured_prefix
+        parent = destination.parent if self.plugin_staging_dir else destination
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".hipdnn-install-", dir=parent) as tmp:
+            staging = Path(tmp) / "prefix"
+            staging.mkdir()
+            install_env = self._build_env()
+            install_env.pop("DESTDIR", None)
+            run(
+                [cmake, "--install", str(build_dir), "--prefix", str(staging)],
+                env=install_env,
+            )
+            if not any(staging.iterdir()):
+                fail(f"CMake did not install any hipDNN artifacts into {staging}.")
+            if self.plugin_staging_dir:
+                self._check_plugin_staging_dir()
+                (staging / _PLUGIN_STAGING_MARKER).touch()
+                if destination.exists():
+                    destination.rename(Path(tmp) / "previous")
+                staging.rename(destination)
+            else:
+                for relative in _PLUGIN_DIRS:
+                    old = destination / relative
+                    if old.exists() or old.is_symlink():
+                        old.rename(Path(tmp) / f"previous-{relative.parts[0]}")
+                self._overlay_install(staging, destination)
+
+    def _check_plugin_staging_dir(self) -> None:
+        path = self.plugin_staging_dir
+        if path.is_symlink() or (
+            path.exists()
+            and (
+                not path.is_dir()
+                or (
+                    any(path.iterdir())
+                    and not (path / _PLUGIN_STAGING_MARKER).is_file()
+                )
+            )
+        ):
+            fail(f"Use an empty directory or a previous setup export: {path}")
+
+    @staticmethod
+    def _overlay_install(source: Path, destination: Path) -> None:
+        for entry in source.iterdir():
+            target = destination / entry.name
+            if entry.is_dir() and not entry.is_symlink() and target.is_dir():
+                Setup._overlay_install(entry, target)
+            else:
+                entry.replace(target)
 
     @staticmethod
     def _resolve_hipdnn_bindings_layout(
@@ -2420,6 +2593,8 @@ class Setup:
         bindings_build = build_root / "frontend_bindings"
         wheel_dir = build_root / "wheel_package"
         prefix_path, program_path = self._cmake_paths(install_prefix, toolchain_prefix)
+        if self.plugin_staging_dir:
+            prefix_path = f"{self.plugin_staging_dir};{prefix_path}"
         configure_args = [
             "-S",
             str(bindings_source),
@@ -2434,8 +2609,6 @@ class Setup:
             f"-DPython_EXECUTABLE={self.py}",
         ]
         self._reset_build_dir(bindings_build, configure_args)
-        # The packer's output, not a build cache: a wheel left by an earlier
-        # run would make the pick below ambiguous or stale.
         if wheel_dir.exists():
             rmtree(wheel_dir)
 
@@ -2455,6 +2628,11 @@ class Setup:
         wheels = sorted(wheel_dir.glob("hipdnn_frontend-*.whl"))
         if len(wheels) != 1:
             fail(f"expected exactly one hipdnn_frontend wheel in {wheel_dir}")
+        if self.plugin_staging_dir:
+            exported_wheels = self.plugin_staging_dir / "wheels"
+            exported_wheels.mkdir()
+            shutil.copy2(wheels[0], exported_wheels)
+            return
         self.pip("install", "--force-reinstall", str(wheels[0]))
 
         if IS_WINDOWS:
@@ -2478,7 +2656,9 @@ class Setup:
             # Belt-and-suspenders for any torch C++/HIP extension compile (none
             # today: the bindings are nanobind host code linking hip::host).
             self.env.setdefault("PYTORCH_ROCM_ARCH", self.gpu_arch)
-        install_prefix = self.install_prefix = self.select_binding_prefix()
+        install_prefix = self.install_prefix = (
+            self.install_prefix or self.select_binding_prefix()
+        )
         print(f"Using hipDNN/ROCm prefix: {install_prefix}")
         toolchain_prefix = self.toolchain_prefix
         if self.do_build:
@@ -2490,6 +2670,8 @@ class Setup:
                 "Drop --reuse-artifacts to build from source, or pass a usable "
                 "--rocm-prefix.",
             )
+        if self.plugin_staging_dir:
+            return
 
         plugin_candidates = (
             Path(install_prefix) / "bin/hipdnn_plugins/engines",
@@ -2503,6 +2685,9 @@ class Setup:
         if not self.plugin_engines_dir:
             warn(f"no native hipDNN engine plugins found under {install_prefix}.")
 
+        self._set_rocm_environment(install_prefix, toolchain_prefix)
+
+    def _set_rocm_environment(self, install_prefix: str, toolchain_prefix: str) -> None:
         self.env["ROCM_PATH"] = install_prefix
         if not IS_WINDOWS:
             # Install prefix first: the ROCm devel wheel ships its own, older
@@ -2686,13 +2871,14 @@ class Setup:
             sys.stderr.write(result.stderr)
             fail("dnn_benchmarking failed to import.")
 
-        result = self.probe("import hipdnn_frontend; print('hipdnn_frontend OK')")
-        if result.returncode == 0:
-            sys.stdout.write(result.stdout)
-        else:
-            warn(
-                "hipdnn_frontend could not be imported (ROCm runtime or bindings missing)."
-            )
+        if not (self.sdk_only or self.plugin_staging_dir):
+            result = self.probe("import hipdnn_frontend; print('hipdnn_frontend OK')")
+            if result.returncode == 0:
+                sys.stdout.write(result.stdout)
+            else:
+                warn(
+                    "hipdnn_frontend could not be imported (ROCm runtime or bindings missing)."
+                )
 
         result = subprocess.run(
             [self.py, "-m", "dnn_benchmarking", "--help"],
@@ -2797,21 +2983,34 @@ class Setup:
         if self.reuse_artifacts and has_venv and not self.clean:
             self.require_torch_mode(self.mode)
             self.require_same_torch_source(check_arch=self.mode == "rocm")
+        if self.plugins_only:
+            if not has_venv:
+                fail("--plugins-only needs a venv prepared with --sdk-only.")
+            self.require_torch_mode("rocm")
+            self.require_same_torch_source(check_arch=True)
+            self.install_prefix = self.select_binding_prefix()
+            self.toolchain_prefix
+        if self.plugin_staging_dir:
+            self._check_plugin_staging_dir()
         self.workspace.mkdir(parents=True, exist_ok=True)
-        # CUDA torch needs no hipDNN bindings, engine plugins or ROCm prefix.
         cuda = self.mode == "cuda"
         self.confirm_build()
         if self.do_build:
-            # Before any stage downloads wheels: an old cmake fails only at
-            # the hipDNN build, many minutes later.
             self.cmake
 
-        stages = [
-            ("Virtual environment", self.setup_venv),
-            (f"PyTorch (--mode {self.mode})", self.install_torch),
-            ("dnn-benchmarking package", self.install_package),
-        ]
-        if cuda:
+        stages = []
+        if not self.plugins_only:
+            stages = [
+                ("Virtual environment", self.setup_venv),
+                (f"PyTorch (--mode {self.mode})", self.install_torch),
+                ("dnn-benchmarking package", self.install_package),
+            ]
+        if self.sdk_only:
+            stages += [
+                ("ROCm SDK", self.prepare_sdk),
+                ("Build dependencies", self.install_build_deps),
+            ]
+        elif cuda:
             print(
                 "CUDA torch: skipping hipDNN/provider builds, hipDNN Python "
                 "bindings, and ROCm environment setup."
@@ -2819,24 +3018,28 @@ class Setup:
             stages.append(("cuDNN Frontend", self.install_cudnn_frontend))
         else:
             if self.do_build:
-                stages += [
-                    ("rocm-libraries sources", self.ensure_rocm_libraries_checkout),
-                    ("Build dependencies", self.install_build_deps),
-                    ("Provider descriptor artifacts", self.pull_provider_artifacts),
-                ]
+                stages.append(
+                    ("rocm-libraries sources", self.ensure_rocm_libraries_checkout)
+                )
+                if not self.plugins_only:
+                    stages.append(("Build dependencies", self.install_build_deps))
+                stages.append(
+                    ("Provider descriptor artifacts", self.pull_provider_artifacts)
+                )
             stages += [
                 ("hipDNN and provider plugins", self.build_hipdnn),
                 ("hipDNN Python bindings", self.install_bindings),
             ]
-            if not IS_WINDOWS:
-                # The Windows ROCm build of rocKE is untested (see rocke_args).
-                stages.append(("rocKE Python packages", self.install_rocke_packages))
-            # AITER's source install needs FlyDSL, which ships Linux wheels only.
-            if not IS_WINDOWS and self.with_aiter:
-                stages.append(("AITER", self.install_aiter))
-            stages.append(
-                ("amdsmi and rocprofiler libraries", self.install_runtime_extras)
-            )
+            if not self.plugins_only and not self.plugin_staging_dir:
+                if not IS_WINDOWS:
+                    stages.append(
+                        ("rocKE Python packages", self.install_rocke_packages)
+                    )
+                    if self.with_aiter:
+                        stages.append(("AITER", self.install_aiter))
+                stages.append(
+                    ("amdsmi and rocprofiler libraries", self.install_runtime_extras)
+                )
         stages.append(("Verify installation", self.verify))
 
         self.n_stages = len(stages)
@@ -2845,11 +3048,18 @@ class Setup:
                 step()
 
         self._print_complete(cuda=cuda)
-        if not cuda:
+        if not (cuda or self.sdk_only or self.plugins_only or self.plugin_staging_dir):
             self.report_profiling_sources()
         return 0
 
     def _print_complete(self, cuda: bool = False) -> None:
+        if self.sdk_only:
+            print(f"ROCm SDK prepared in {self.venv_dir}.")
+            print("Run --plugins-only to build hipDNN.")
+            return
+        if self.plugin_staging_dir:
+            print(f"HipDNN plugin export and bindings wheel: {self.plugin_staging_dir}")
+            return
         print("")
         print("Setup complete. Activate the virtual environment with:")
         if IS_WINDOWS:
@@ -2899,6 +3109,14 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.rocm_version and args.mode != "rocm":
         parser.error("--rocm-version needs --mode rocm")
+    if (args.sdk_only or args.plugins_only) and args.mode != "rocm":
+        parser.error("--sdk-only and --plugins-only need --mode rocm")
+    if args.plugins_only and args.clean:
+        parser.error("--plugins-only cannot be combined with --clean")
+    if args.plugin_staging_dir and (
+        args.sdk_only or args.reuse_artifacts or args.mode == "cuda"
+    ):
+        parser.error("--plugin-staging-dir needs a hipDNN source build")
     setup = Setup(args)
     try:
         return setup.run()

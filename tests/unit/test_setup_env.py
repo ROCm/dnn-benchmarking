@@ -163,9 +163,13 @@ def test_superbuild_reuses_its_build_dir_only_for_the_same_configure_line(
     commands = []
     monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", rocm_libraries)
     monkeypatch.setattr(setup_env.Setup, "_detect_gpu_arch", staticmethod(lambda: ""))
-    monkeypatch.setattr(
-        setup_env, "run", lambda cmd, **kwargs: commands.append(list(cmd))
-    )
+
+    def run_cmake(cmd, **kwargs):
+        commands.append(list(cmd))
+        if "--install" in cmd:
+            (Path(cmd[-1]) / "installed.txt").touch()
+
+    monkeypatch.setattr(setup_env, "run", run_cmake)
     monkeypatch.setattr(setup_env, "require_working_cmake", lambda: "cmake")
     monkeypatch.setattr(setup_env.shutil, "which", lambda name: name)
 
@@ -2684,48 +2688,296 @@ def test_rocke_install_honours_no_editable(
     assert calls == [tuple(package_dirs.get(a, a) for a in call) for call in expected]
 
 
-def test_pull_provider_artifacts_includes_sibling_test_descriptors(
-    setup_env, tmp_path, monkeypatch
-) -> None:
-    """REQUIRE_DVC_DESCRIPTORS=ON validates test_descriptors/ even when tests are OFF."""
-    rl = tmp_path / "rl"
-    ingestor = (
-        rl
-        / "dnn-providers"
-        / "hip-kernel-provider"
-        / "src"
-        / "engines"
-        / "kernel_ingestor_engine"
-    )
-    prod = ingestor / "descriptors" / "FlyDSL" / "sdpa_bwd_prep" / "gfx950.dvc"
-    test_desc = (
-        ingestor
-        / "test_descriptors"
-        / "integration"
-        / "rocKE"
-        / "gfx950_conv_fwd_aot_seed"
-        / "artifacts.dvc"
-    )
-    for pointer in (prod, test_desc):
-        pointer.parent.mkdir(parents=True, exist_ok=True)
-        pointer.write_text("outs:\n- path: dummy\n", encoding="utf-8")
-
-    monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", rl)
-    monkeypatch.setattr(setup_env, "PROVIDER_DESCRIPTOR_ROOT", ingestor / "descriptors")
-    setup = _setup(setup_env, tmp_path)
-    captured = {}
-    monkeypatch.setattr(
-        setup_env, "run", lambda cmd, **kw: captured.update(cmd=cmd, **kw)
-    )
-
-    setup.pull_provider_artifacts()
-
-    assert captured["cwd"] == rl
-    assert captured["cmd"][:4] == [setup.py, "-m", "dvc", "pull"]
-    assert set(captured["cmd"][4:]) == {
-        prod.relative_to(rl).as_posix(),
-        test_desc.relative_to(rl).as_posix(),
+@pytest.mark.parametrize(
+    ("argv", "selected"),
+    [
+        (["--gpu-arch", "gfx950"], {"gfx950", "test", "shared"}),
+        (["--gpu-arch", "gfx942"], {"gfx942", "shared"}),
+        (["--gpu-arch", "gfx90a"], {"gfx90a", "shared"}),
+        (["--gpu-arch", "gfx1150"], {"gfx11-generic", "shared"}),
+        (
+            ["--cmake-arg", "GPU_TARGETS:STRING=gfx942:xnack-;gfx1201"],
+            {"gfx942", "gfx12-generic", "shared"},
+        ),
+        (["--gpu-arch", "gfx999"], None),
+        (["--gpu-arch", "native"], None),
+        (["--gpu-arch", ""], None),
+        (["--all-descriptors"], None),
+    ],
+)
+def test_pull_provider_artifacts_selects_targets_and_cleans_stale_outputs(
+    setup_env, tmp_path, monkeypatch, argv, selected
+):
+    checkout = tmp_path / "rocm-libraries"
+    provider = checkout / "dnn-providers/hip-kernel-provider"
+    ingestor = provider / "src/engines/kernel_ingestor_engine"
+    prod = ingestor / "descriptors"
+    test = ingestor / "test_descriptors/integration"
+    outputs = {
+        "gfx950": prod / "rocKE/gfx950_attention_dense/artifacts",
+        "gfx942": prod / "FlyDSL/sdpa_cdna/gfx942",
+        "gfx90a": prod
+        / "FlyDSL/heuristics/model/predict_engine/gfx90a/tflops/model.bin",
+        "gfx11-generic": prod / "FlyDSL/rmsnorm/gfx11-generic",
+        "gfx12-generic": prod / "FlyDSL/rmsnorm/gfx12-generic",
+        "test": test / "rocKE/gfx950_conv_fwd_aot_seed/artifacts",
+        "shared": test / "shared.bin",
     }
+    selected = selected if selected is not None else outputs.keys()
+    payloads = {}
+    pointers = {}
+    for label, output in outputs.items():
+        pointer = output.with_name(output.name + ".dvc")
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(f"outs:\n- path: {output.name}\n", encoding="utf-8")
+        pointers[label] = pointer
+        if not output.suffix:
+            output.mkdir()
+            output = output / "descriptor.json"
+        output.write_text(label)
+        payloads[label] = output
+    families = provider / "flydsl/generators/arch_families.json"
+    families.parent.mkdir(parents=True)
+    families.write_text(
+        json.dumps(
+            {
+                "gfx11-generic": {"members": ["gfx1150", "gfx1151"]},
+                "gfx12-generic": {"members": ["gfx1201"]},
+            }
+        )
+    )
+    ignore = prod / ".gitignore"
+    ignore.write_text("retired/\n")
+    retired_pointer = prod / "retired.dvc"
+    retired_pointer.write_text("outs:\n- path: retired\n")
+    retired = prod / "retired" / "kernel.kdp"
+    retired.parent.mkdir()
+    retired.write_text("stale")
+    tracked = test / "fixture.json"
+    tracked.write_text("Git fixture")
+    outside = provider / "keep.txt"
+    outside.write_text("outside descriptor roots")
+    _git("init", "-q", cwd=checkout)
+    _git(
+        "add",
+        "-f",
+        "--",
+        *(str(p) for p in [*pointers.values(), tracked, ignore, retired_pointer]),
+        cwd=checkout,
+    )
+    _git("rm", "-f", "--", str(retired_pointer), cwd=checkout)
+
+    monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", checkout)
+    monkeypatch.setattr(setup_env, "PROVIDER_DESCRIPTOR_ROOT", prod)
+    monkeypatch.setattr(setup_env, "IS_WINDOWS", False)
+    monkeypatch.setattr(setup_env.Setup, "_detect_gpu_arch", staticmethod(lambda: ""))
+    real_run = setup_env.run
+    pulled = set()
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "git":
+            return real_run(cmd, **kwargs)
+        assert kwargs["cwd"] == checkout
+        assert not retired.parent.exists()
+        for label, payload in payloads.items():
+            assert payload.exists() == (label in selected)
+        pulled.update(cmd[5:])
+
+    monkeypatch.setattr(setup_env, "run", run)
+    _setup(setup_env, tmp_path, *argv).pull_provider_artifacts()
+
+    assert pulled == {
+        pointers[label].relative_to(checkout).as_posix() for label in selected
+    }
+    assert all(
+        path.is_file() for path in [tracked, ignore, outside, *pointers.values()]
+    )
+
+
+def test_sdk_only_installs_wheels_and_dependencies_without_sources(
+    setup_env, tmp_path, monkeypatch
+):
+    setup = _setup(setup_env, tmp_path, "--sdk-only", "--no-editable")
+    install_calls = []
+    monkeypatch.setattr(setup, "pip", lambda *a, **kw: install_calls.append(a))
+    monkeypatch.setattr(setup, "get_torch_mode", lambda: "rocm")
+    monkeypatch.setattr(setup, "find_rocm_wheel_prefix", lambda kind: ("/sdk", 0))
+    monkeypatch.setattr(setup, "_rocm_sdk_devel_root", lambda: "/compiler")
+    monkeypatch.setattr(setup, "verify", lambda: None)
+
+    def run(cmd, **kwargs):
+        assert cmd[:3] == [sys.executable, "-m", "venv"]
+        _fake_venv(setup_env, setup.venv_dir)
+
+    monkeypatch.setattr(setup_env, "run", run)
+    for name in (
+        "ensure_rocm_libraries_checkout",
+        "pull_provider_artifacts",
+        "build_hipdnn",
+    ):
+        monkeypatch.setattr(
+            setup, name, lambda: pytest.fail("SDK stage accessed sources")
+        )
+    monkeypatch.setattr(
+        setup_env, "require_working_cmake", lambda: pytest.fail("CMake was called")
+    )
+
+    assert setup.run() == 0
+    assert setup_env.venv_python(setup.venv_dir).is_file()
+    assert (setup.venv_dir / setup_env.ROCM_BUILD_RECORD).is_file()
+    assert any("torch[device-gfx90a]" in call for call in install_calls)
+    assert any(
+        arg.startswith("rocm[libraries,devel,device-gfx90a]==")
+        for call in install_calls
+        for arg in call
+    )
+    assert ("install", str(setup_env.SCRIPT_DIR)) in install_calls
+    assert any({"build", "dvc[s3]>=3,<4"}.issubset(call) for call in install_calls)
+
+
+@pytest.mark.parametrize("installed", [False, True], ids=["no-venv", "no-devel-sdk"])
+def test_plugins_only_rejects_unprepared_workspace(
+    setup_env, tmp_path, monkeypatch, installed
+):
+    setup = _setup(setup_env, tmp_path, "--plugins-only", "-y")
+    if installed:
+        _fake_venv(setup_env, setup.venv_dir)
+    monkeypatch.setattr(setup, "get_torch_mode", lambda: "rocm")
+    monkeypatch.setattr(setup, "find_rocm_wheel_prefix", lambda kind: ("/sdk", 0))
+    monkeypatch.setattr(setup, "_rocm_sdk_devel_root", lambda: None)
+    monkeypatch.setattr(setup, "pip", lambda *a: pytest.fail("Unexpected pip"))
+    monkeypatch.setattr(
+        setup, "ensure_rocm_libraries_checkout", lambda: pytest.fail("Accessed sources")
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        setup.run()
+    assert exc.value.code == 1
+    assert setup.workspace.exists() == installed
+
+
+def test_plugins_only_replaces_staged_artifacts_without_touching_sdk(
+    setup_env, tmp_path, monkeypatch
+):
+    sdk = tmp_path / "_rocm_sdk_libraries"
+    checkout = tmp_path / "rocm-libraries"
+    bindings = checkout / "bindings/python/hipdnn-frontend"
+    bindings.mkdir(parents=True)
+    (bindings / "CMakeLists.txt").touch()
+    sdk.mkdir()
+    sdk_file = sdk / "keep.txt"
+    sdk_file.write_text("SDK wheel")
+    export = tmp_path / "export"
+    export.mkdir()
+    monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", checkout)
+    monkeypatch.setattr(setup_env, "require_working_cmake", lambda: "cmake")
+    monkeypatch.setattr(setup_env.shutil, "which", lambda name: name)
+    monkeypatch.setattr(setup_env.Setup, "_build_env", lambda self: {})
+    monkeypatch.setattr(setup_env.Setup, "_comgr_lib", lambda self, prefix: None)
+    plugin_dir = Path("lib/hipdnn_plugins/engines")
+    backend = Path("lib/libhipdnn_backend.so")
+    active_version = 0
+
+    def run(cmd, **kwargs):
+        if cmd[0] == "cmake" and "--install" in cmd:
+            stage = Path(cmd[-1])
+            assert not list(stage.iterdir())
+            (stage / plugin_dir).mkdir(parents=True)
+            (stage / plugin_dir / f"engine{active_version}.so").touch()
+            (stage / backend).write_text(str(active_version))
+        elif "--wheel-dir" in cmd:
+            wheel_dir = Path(cmd[-1])
+            wheel_dir.mkdir()
+            (wheel_dir / f"hipdnn_frontend-{active_version}-py3-none-any.whl").touch()
+        else:
+            assert cmd[0] == "cmake"
+
+    monkeypatch.setattr(setup_env, "run", run)
+    for active_version in (1, 2):
+        setup = _setup(
+            setup_env,
+            tmp_path,
+            "--plugins-only",
+            "--plugin-staging-dir",
+            str(export),
+            "-y",
+        )
+        if active_version == 1:
+            _fake_venv(setup_env, setup.venv_dir)
+        monkeypatch.setattr(setup, "get_torch_mode", lambda: "rocm")
+        monkeypatch.setattr(setup, "find_rocm_wheel_prefix", lambda kind: (str(sdk), 0))
+        monkeypatch.setattr(setup, "_rocm_sdk_devel_root", lambda: str(sdk))
+        monkeypatch.setattr(setup, "ensure_rocm_libraries_checkout", lambda: None)
+        monkeypatch.setattr(setup, "pull_provider_artifacts", lambda: None)
+        monkeypatch.setattr(setup, "verify", lambda: None)
+        monkeypatch.setattr(
+            setup, "pip", lambda *a, **kw: pytest.fail(f"Unexpected pip: {a}")
+        )
+        assert setup.run() == 0
+
+    assert (export / backend).read_text() == "2"
+    assert {p.name for p in (export / plugin_dir).iterdir()} == {"engine2.so"}
+    assert {p.name for p in (export / "wheels").iterdir()} == {
+        "hipdnn_frontend-2-py3-none-any.whl"
+    }
+    assert list(sdk.iterdir()) == [sdk_file]
+
+
+def test_plugin_staging_rejects_unrelated_directory(setup_env, tmp_path):
+    target = tmp_path / "existing"
+    target.mkdir()
+    keep = target / "keep.txt"
+    keep.write_text("unrelated")
+
+    with pytest.raises(SystemExit) as exc:
+        setup_env.main(["--plugin-staging-dir", str(target), "-y"])
+    assert exc.value.code == 1
+    assert keep.read_text() == "unrelated"
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_superbuild_replaces_plugin_tree_only_after_install(
+    setup_env, tmp_path, monkeypatch, fails
+):
+    checkout = tmp_path / "rocm-libraries"
+    sdk = tmp_path / "_rocm_sdk_libraries"
+    plugin_dir = Path("lib/hipdnn_plugins/engines")
+    old = sdk / plugin_dir / "removed.so"
+    old.parent.mkdir(parents=True)
+    old.touch()
+    other_platform = sdk / "bin/hipdnn_plugins/engines/old.dll"
+    other_platform.parent.mkdir(parents=True)
+    other_platform.touch()
+    sdk_lib = sdk / "lib/libMIOpen.so"
+    sdk_lib.write_text("SDK library")
+    monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", checkout)
+    monkeypatch.setattr(setup_env, "require_working_cmake", lambda: "cmake")
+    monkeypatch.setattr(setup_env.shutil, "which", lambda name: name)
+    setup = _setup(setup_env, tmp_path)
+    monkeypatch.setattr(setup, "_build_env", lambda: {})
+    monkeypatch.setattr(setup, "_comgr_lib", lambda prefix: None)
+
+    def run(cmd, **kwargs):
+        if "--install" not in cmd:
+            return
+        stage = Path(cmd[-1])
+        assert not list(stage.iterdir())
+        (stage / plugin_dir).mkdir(parents=True)
+        (stage / plugin_dir / "renamed.so").touch()
+        if fails:
+            raise subprocess.CalledProcessError(1, cmd)
+
+    monkeypatch.setattr(setup_env, "run", run)
+    if fails:
+        with pytest.raises(subprocess.CalledProcessError):
+            setup.build_superbuild(str(sdk), str(sdk))
+        assert old.is_file()
+        assert other_platform.is_file()
+    else:
+        setup.build_superbuild(str(sdk), str(sdk))
+        assert {p.name for p in (sdk / plugin_dir).iterdir()} == {"renamed.so"}
+        assert not other_platform.exists()
+    assert sdk_lib.read_text() == "SDK library"
 
 
 def test_resolve_hipdnn_bindings_layout_prefers_relocated(setup_env, tmp_path) -> None:

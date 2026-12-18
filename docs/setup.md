@@ -33,10 +33,11 @@ stages are:
 5. `Build dependencies`: pip packages the source build needs. Skipped with
    `--reuse-artifacts`.
 6. `Provider descriptor artifacts`: `dvc pull` the DVC-tracked
-   kernel-ingestor descriptors. Skipped with `--reuse-artifacts`.
+   kernel-ingestor descriptors for the build targets. Skipped with
+   `--reuse-artifacts`.
 7. `hipDNN and provider plugins`: build hipDNN and the MIOpen, hipBLASLt and
-   hip-kernel providers, and install them into the ROCm SDK prefix. With
-   `--reuse-artifacts`, only check that hipDNN is in the prefix.
+   hip-kernel providers. Replace the SDK's plugin tree with the newly installed
+   tree. With `--reuse-artifacts`, only check that hipDNN is in the prefix.
 8. `hipDNN Python bindings`: build `hipdnn_frontend` against that prefix.
    With `--reuse-artifacts`, build nothing and instead check that the venv
    has the `hipdnn_frontend` package, without importing it (its native
@@ -74,6 +75,10 @@ The setup prints the prefix as `Using hipDNN/ROCm prefix: ...`.
 | `--gpu-arch GPU_ARCH` | GPU architecture for the ROCm PyTorch nightly and the build. See [GPU architecture](#gpu-architecture). |
 | `--rocm-prefix ROCM_PREFIX` | ROCm and hipDNN prefix for the binding and provider builds. This prefix has priority over the venv ROCm SDK. |
 | `--reuse-artifacts` | Reuse installed hipDNN artifacts without building them. ROCm and CPU modes require a prepared venv with matching PyTorch and reject `--clean`. CUDA needs no hipDNN bindings. |
+| `--sdk-only` | Prepare a ROCm venv with PyTorch, SDK wheels, dnn-benchmarking and build dependencies. Do not fetch `rocm-libraries` or build plugins. |
+| `--plugins-only` | Build hipDNN, providers and Python bindings in a prepared ROCm venv without reinstalling SDK wheels or build dependencies. Incompatible with `--clean`. |
+| `--plugin-staging-dir DIR` | Export hipDNN, the providers and the bindings wheel instead of installing them into the SDK and venv. `DIR` must be absent, empty or a previous setup export. |
+| `--all-descriptors` | Pull descriptors for all architectures, not only the build targets. |
 | `--no-aiter` | Skip the `AITER` stage. Only `--runtime aiter` needs it. |
 | `--clean` | Delete and recreate the venv and delete the hipDNN, provider and binding build directories. |
 | `--rocm-libraries-ref SHA` | Full 40-character `rocm-libraries` commit to fetch when `rocm-libraries/` is absent. Default: matched to `--rocm-version` (`latest` or explicit), else `rocm_libraries_commit` from `rocm-pin.json`. Abbreviated SHAs and branch names are rejected. |
@@ -82,6 +87,33 @@ The setup prints the prefix as `Using hipDNN/ROCm prefix: ...`.
 
 Setup asks for confirmation before a source build, before `--clean` deletes
 a venv, and before it replaces a non-git `rocm-libraries/` directory.
+
+## Staged ROCm setup
+
+1. Create an SDK base without a `rocm-libraries` checkout or a CMake build:
+
+   ```bash
+   python3 setup_env.py --workspace .workspace --gpu-arch gfx950 --sdk-only --no-editable
+   ```
+
+2. Reuse that workspace to build the hipDNN artifacts. Omit
+   `--plugin-staging-dir` to install them directly.
+
+   ```bash
+   python3 setup_env.py --workspace .workspace --plugins-only --plugin-staging-dir ./plugin-export -y
+   ```
+
+3. To deploy the export, use a matching SDK image with the same venv and
+   SDK paths. Remove the existing `lib/hipdnn_plugins` (Linux) or
+   `bin/hipdnn_plugins` (Windows) tree from the SDK prefix. Overlay the
+   exported install tree onto the SDK prefix, excluding `wheels/` and
+   `.dnn-bench-plugin-staging`. Install `wheels/hipdnn_frontend-*.whl`
+   with the target venv's `python -m pip install --force-reinstall`.
+
+The export does not change the SDK install or venv activation script.
+The staged modes do not install the rocKE Python packages, AITER or
+optional profiling dependencies. A full setup without staging installs
+those extras as before.
 
 ## Workspace
 
@@ -382,12 +414,21 @@ python3 setup_env.py --cmake-arg HIPDNN_ENABLE_SDPA=OFF --cmake-arg=-DCMAKE_BUIL
 
 On Linux, rocKE, FlyDSL and their descriptor-backed engines are on by default
 (`HIPKERNELPROVIDER_ENABLE_ROCKE`, `HIPKERNELPROVIDER_ENABLE_FLYDSL` and
-`HIPDNN_ENABLE_KERNEL_INGESTOR`). On Windows they are off. Setup also sets
-`HIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON`: when stage 6 did not pull a
-descriptor directory, the configure fails. Without it, the engine of that
-directory ships no kernels and you get no message at run time. When you turn
-an engine option off, setup still installs the plugin `.so`. Graphs that only
-that engine supports then report `no engines applicable`.
+`HIPDNN_ENABLE_KERNEL_INGESTOR`). On Windows they are off.
+
+Setup pulls descriptors for the CMake GPU targets and includes shared
+descriptors and compatible generic targets. Use `--all-descriptors` to
+restore the full pull. Setup also pulls all descriptors if it cannot identify
+the targets. Before the pull, setup removes untracked files in the production
+and test descriptor trees that are not outputs of selected pointers.
+Git-tracked files are kept. Add locally authored descriptors to Git before
+running setup.
+
+DVC checks the selected outputs. When setup omits pointers, it disables
+CMake's `HIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS` check because that check
+requires every pointer, including those for other architectures.
+When you turn an engine option off, setup still installs the plugin `.so`.
+Graphs that only that engine supports then report `no engines applicable`.
 
 These hipDNN engines serve SDPA backward (`SdpaBackwardAttributes`) at the
 pinned `rocm-libraries`:
