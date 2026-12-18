@@ -1,0 +1,23 @@
+# Python regexes; a token that fully matches one is not a hit.
+# leak_sweep.py reads this list only with --output: for review output and PR-body drafts this skill
+# writes. A sweep of a PR's diff and text, and of the skill's own prose, uses no list: its hits are
+# classified by hand, as in lanes/leaks.md.
+# Public URLs; only a port may follow the host. A path that climbs out with `..` or `%2e`, userinfo and a nested URL are not allowed.
+https?://(?!.*(/\.\.|%2[eE]|@|://))(github\.com/ROCm/(dnn-benchmarking|rocm-libraries|TheRock|aiter)(?=[/?#:]|$)|raw\.githubusercontent\.com/ROCm/(dnn-benchmarking|rocm-libraries|TheRock|aiter)(?=[/?#:]|$)|rocm\.docs\.amd\.com|docs\.amd\.com|www\.amd\.com|example\.com|download\.pytorch\.org|pytorch\.org)(:[0-9]+)?([/?#].*)?
+# Public bare host names, and the public ROCm install prefix.
+(?i)(www|docs|rocm\.docs)\.amd\.com
+/opt/rocm(-[0-9.]+)?(?!.*\.\.)(/[^\s"'`)>]*)?
+# SDPA semantics register IDs (three digits).
+SEM-[0-9]{3}
+# Check IDs.
+DB-[0-9]{1,2}
+# Provisional finding IDs and follow-ups.
+(CONTRACT|SEM|INPUTS|VERDICT|TESTQ|AUTH|PIN|DRIFT|LEAK|RUN|TIMING|METRICS|REPRO|PROC|DESIGN)-(p[0-9]+|f1)
+# Ledger IDs.
+F[0-9]+
+# The repo's own agent guide, cited with or without a line number or range.
+AGENTS\.md(:[0-9]+(-[0-9]+)?)?
+# The exact words only.
+(?i:handoffs?|worktrees?)
+# The venv activation hook that dnn-benchmarking's setup_env.py writes (public repo source).
+activate\.local

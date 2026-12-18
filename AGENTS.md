@@ -227,6 +227,38 @@ Test rules:
   defaults, `hasattr` checks or mock wiring.
 - Keep unit tests free of GPU and network access.
 
+## Agent skills
+
+`tools/ai/skills/` holds agent skills for this repository. Each skill is a
+directory with a `SKILL.md`.
+
+- `dnn-benchmarking-review`: review a dnn-benchmarking pull request or
+  branch. `SKILL.md` lists the inputs it asks for.
+
+To install a skill, copy its directory into the skills directory of your
+agent:
+
+1. Remove the old copy, if there is one.
+2. Copy the skill directory.
+
+```bash
+# Claude Code
+rm -rf ~/.claude/skills/dnn-benchmarking-review
+mkdir -p ~/.claude/skills
+cp -r tools/ai/skills/dnn-benchmarking-review ~/.claude/skills/
+
+# Codex
+rm -rf ~/.codex/skills/dnn-benchmarking-review
+mkdir -p ~/.codex/skills
+cp -r tools/ai/skills/dnn-benchmarking-review ~/.codex/skills/
+```
+
+The copy is a snapshot. Copy the skill again after it changes. Do not copy a
+`__pycache__` directory into the skills directory.
+
+Install from a checkout of `main` (for example `origin/main`), not from a pull-request branch: a
+pull request can change the skill itself.
+
 ## Workflow
 
 1. Plan first for non-trivial tasks.
