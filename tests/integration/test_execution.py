@@ -224,11 +224,16 @@ def test_sdpa_validation_grades_with_repeatable_math_on_gpu(hipdnn, torch_gpu) -
         assert ctx.reference_outputs is not None
         output = ctx.reference_outputs[4].device_data
         assert output is not None and output.is_cuda
+        inputs = {
+            info.uid: ctx.input_data.logical(info)
+            for info in ctx.tensor_infos
+            if info.uid in (1, 2, 3)
+        }
         if first_inputs is None:
-            first_inputs = ctx.input_data
+            first_inputs = inputs
         else:
             for uid in (1, 2, 3):
-                np.testing.assert_array_equal(ctx.input_data[uid], first_inputs[uid])
+                np.testing.assert_array_equal(inputs[uid], first_inputs[uid])
         reference_outputs.append(output)
     assert torch_gpu.equal(reference_outputs[0], reference_outputs[1])
     assert torch_gpu.equal(reference_outputs[1], reference_outputs[2])
