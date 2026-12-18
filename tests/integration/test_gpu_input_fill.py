@@ -4,10 +4,31 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from dnn_benchmarking.execution.buffer_manager import make_input_spec
+from dnn_benchmarking.execution.buffer_manager import (
+    BufferManager,
+    initialize_buffer_ring,
+    make_input_spec,
+)
 from dnn_benchmarking.execution.gpu_input_fill import GpuInputFill
 from dnn_benchmarking.execution.philox import philox_word
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
+
+
+@pytest.mark.gpu
+def test_hip_device_buffer_ring_copies_strided_inputs():
+    hipdnn = pytest.importorskip("hipdnn_frontend")
+    if hipdnn.hip_get_device_count() <= 0:
+        pytest.skip("No HIP device")
+    x = TensorInfo(1, "x", [2, 3], [5, 1], "bfloat16", False)
+    y = TensorInfo(2, "y", [2, 3], [4, 1], "float", False, is_output=True)
+    expected = np.arange(6, dtype=np.float32).reshape(2, 3)
+    with ExitStack() as stack:
+        ring = [stack.enter_context(BufferManager([x, y])) for _ in range(3)]
+        initialize_buffer_ring(ring, {x.uid: expected})
+        assert len({bm.create_variant_pack()[x.uid] for bm in ring}) == len(ring)
+        for bm in ring:
+            np.testing.assert_array_equal(bm.get_output_data(x.uid), expected)
+            np.testing.assert_array_equal(bm.get_output_data(y.uid), np.zeros(y.dims))
 
 
 @pytest.mark.gpu

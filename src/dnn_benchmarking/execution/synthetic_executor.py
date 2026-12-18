@@ -166,17 +166,20 @@ class SyntheticExecutor:
             (offsets[2] // 4, offsets[3] // 4) if spec.op == "batchnorm" else (0, 0)
         )
         fill_args = (ct.c_int(input_words), seed, ct.c_int(lo), ct.c_int(hi))
-        for _ in range(count):
-            address = driver.alloc(offsets[-1], resources)
+        first = driver.alloc(offsets[-1], resources)
+        driver.command(
+            self._fill,
+            (min(1024, (input_words + 255) // 256), 1, 1),
+            (256, 1, 1),
+            (driver.pointer(first), *fill_args),
+        )()
+        for index in range(count):
+            address = driver.alloc(offsets[-1], resources) if index else first
+            if index:
+                driver.copy_device(address, first, offsets[-2])
             pointers = tuple(
                 driver.pointer(address + offset) for offset in offsets[:-1]
             )
-            driver.command(
-                self._fill,
-                (min(1024, (input_words + 255) // 256), 1, 1),
-                (256, 1, 1),
-                (pointers[0], *fill_args),
-            )()
             jobs.append(driver.command(kernel, spec.grid, spec.block, pointers))
         driver.synchronize()
         if count == 1:

@@ -936,6 +936,9 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
         def load_input_data(self, data):
             pass
 
+        def copy_inputs_from(self, source):
+            pass
+
         def zero_outputs(self):
             pass
 
@@ -1047,6 +1050,9 @@ def test_profiling_orchestrator_forwards_recipe_rotate_and_typed_knobs(
             pass
 
         def load_input_data(self, data):
+            pass
+
+        def copy_inputs_from(self, source):
             pass
 
         def zero_outputs(self):
