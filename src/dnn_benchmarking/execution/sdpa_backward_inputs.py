@@ -28,6 +28,7 @@ scaling does (:func:`_d_out_scale`).
 """
 
 import math
+from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -162,8 +163,9 @@ def _torch_forward(
                 if right is not None:
                     scores.masked_fill_(keys > diagonal + right, float("-inf"))
                 lse = torch.logsumexp(scores, dim=-1, keepdim=True)
-                lse = torch.where(torch.isfinite(lse), lse, torch.zeros_like(lse))
-                probs = scores.sub_(lse).exp_()
+                visible = torch.isfinite(lse)
+                lse = torch.where(visible, lse, 0.0)
+                probs = scores.masked_fill_(~visible, -torch.inf).sub_(lse).exp_()
                 out[b, :, start:end] = torch.matmul(probs, v_b).cpu().numpy()
                 stats[b, :, start:end] = lse.cpu().numpy()
                 dv_b += torch.matmul(probs.transpose(-2, -1), d_out_b[:, start:end])
@@ -196,6 +198,8 @@ def _numpy_forward(
     left, right, bottom_right = band
     offset = kv_len - q_len if bottom_right else 0
     keys = np.arange(kv_len)
+    if kv_len == 0:
+        return np.zeros_like(out), np.zeros_like(stats), 0.0
     rows_per_block = max(1, _SCORE_BLOCK_ELEMENTS // max(kv_len, 1))
     full_mask = (
         None if mask is None else np.broadcast_to(mask, (batch, heads, q_len, kv_len))
@@ -224,6 +228,7 @@ def _numpy_forward(
                     scores[keys[None, :] > diagonal + right] = -np.inf
                 peak = scores.max(axis=-1, keepdims=True)
                 visible = np.isfinite(peak)
+                scores[~visible[:, 0]] = -np.inf
                 peak = np.where(visible, peak, np.float32(0))
                 np.subtract(scores, peak, out=scores)
                 np.exp(scores, out=scores)
@@ -344,9 +349,13 @@ def set_sdpa_backward_inputs(
             # slices them. Bottom-right bands follow the live lengths.
             dv_max = 0.0
             for b, (lq, lkv) in enumerate(zip(*lengths)):
-                if lq <= 0 or lkv <= 0:
+                if lq <= 0:
                     continue
                 one = slice(b, b + 1)
+                if lkv <= 0:
+                    out[one, :, :lq] = 0
+                    stats[one, :, :lq] = 0
+                    continue
                 out_b, stats_b, dv_b = forward(
                     q[one, :, :lq],
                     k[one, :, :lkv],
@@ -413,94 +422,191 @@ def set_sdpa_backward_device_inputs(graph, infos, spec, view):
                 raise ValueError(
                     f"SDPA backward {name} tensor {info.uid} has dims {info.dims}; the forward gives {expected}"
                 )
+        if not batch or not heads or not q_len:
+            continue
+        operands = {
+            name: _DeviceOperand(torch, view(uid), by_uid[uid])
+            for name, uid in t.items()
+        }
+        device = operands["q"].tensor.device
         lengths = _lengths(node, graph, spec.controls)
-        pairs = (
-            list(zip(*lengths)) if lengths is not None else [(q_len, kv_len)] * batch
-        )
+        if lengths is None:
+            buckets = [(q_len, kv_len, torch.arange(batch, device=device))]
+        else:
+            grouped = defaultdict(list)
+            for b, (lq, lkv) in enumerate(zip(*lengths)):
+                if lq > 0:
+                    grouped[lq, lkv].append(b)
+            buckets = [
+                (lq, lkv, torch.tensor(ids).to(device, non_blocking=True))
+                for (lq, lkv), ids in grouped.items()
+            ]
         scale = _scale(node, spec.controls)
-        slopes = alibi_slopes(heads) if node_param(node, "alibi_mask") else None
+        slopes = (
+            torch.tensor(alibi_slopes(heads), dtype=torch.float32).to(
+                device, non_blocking=True
+            )
+            if node_param(node, "alibi_mask")
+            else None
+        )
         mask_uid = _uid(node, "attn_mask_tensor_uid")
-        mask = view(mask_uid) if mask_uid in uids else None
-        dv_max = 0.0
+        mask = (
+            view(mask_uid).broadcast_to((batch, heads, q_len, kv_len))
+            if mask_uid in uids
+            else None
+        )
         with torch.no_grad():
-            for b, (lq, lkv) in enumerate(pairs):
-                if lq <= 0:
-                    continue
-                out = view(t["o"], b, lq)
-                stats = view(t["stats"], b, lq)
-                if lkv <= 0:
-                    out.zero_()
-                    stats.zero_()
-                    continue
-                q = view(t["q"], b, lq)
-                k = view(t["k"], b, lkv)
-                v = view(t["v"], b, lkv)
-                d_out = view(t["do"], b, lq)
-                bias = _batch_mask(mask, b, lq, lkv)
-                if bias is not None:
-                    bias = bias.broadcast_to((1, heads, lq, lkv))[0]
-                dv_max = max(
-                    dv_max,
-                    _device_batch(
-                        q, k, v, d_out, out, stats, scale, bias, band, slopes
-                    ),
+            peak = torch.zeros((), dtype=torch.float32, device=device)
+            for lq, lkv, batches in buckets:
+                _device_bucket(
+                    torch, operands, (lq, lkv), batches, scale, mask, band, slopes, peak
                 )
-            loss_scale = _d_out_scale(dv_max)
+            loss_scale = _d_out_scale(peak.item())
             if loss_scale > 1:
-                for b, (lq, _) in enumerate(pairs):
-                    if lq <= 0:
-                        continue
-                    d_out = view(t["do"], b, lq)
-                    if d_out.element_size() > 1:
-                        d_out.mul_(loss_scale)
-                    else:
-                        for head in d_out:
-                            for rows in head.split(max(1, (1 << 20) // v_dim)):
-                                rows.copy_(rows.float().mul_(loss_scale))
-        if q_dims[0]:
-            target = view(t["q"], 0, 0)
-            if target.is_cuda:
-                torch.cuda.current_stream(target.device).synchronize()
+                operands["do"].scale(torch, loss_scale, lengths is None, buckets)
 
 
-def _device_batch(q, k, v, d_out, out, stats, scale, bias, band, slopes):
-    import torch
+class _DeviceOperand:
+    def __init__(self, torch, tensor, info):
+        self.tensor = tensor
+        self.shape = info.dims
+        self.bytewise = tensor.element_size() == 1 and tensor.is_floating_point()
+        self.storage = tensor.view(torch.uint8) if self.bytewise else tensor
+        self.starts = (
+            torch.tensor(info.varlen.starts, dtype=torch.long).to(
+                tensor.device, non_blocking=True
+            )
+            if tensor.ndim == 1
+            else None
+        )
+        if self.starts is not None:
+            self.strides = info.strides[1:]
+            self.features = torch.arange(info.dims[-1], device=tensor.device)
 
-    heads, lq, _ = q.shape
-    lkv, v_dim = v.shape[1:]
-    q_per_k, q_per_v = heads // k.shape[0], heads // v.shape[0]
-    rows = max(1, _SCORE_BLOCK_ELEMENTS // lkv)
+    def _index(self, torch, batches, heads, start, end):
+        if self.starts is None:
+            return batches[:, None], heads, slice(start, end)
+        hs, rs, ds = self.strides
+        rows = torch.arange(start, end, device=self.tensor.device)
+        base = self.starts[batches, None] + heads * hs
+        offsets = base[..., None, None] + rows[:, None] * rs + self.features * ds
+        return (offsets,)
+
+    def read(self, torch, batches, heads, start, end):
+        values = self.storage[self._index(torch, batches, heads, start, end)]
+        return values.view(self.tensor.dtype) if self.bytewise else values
+
+    def write(self, torch, batches, heads, start, end, values):
+        if not isinstance(values, int):
+            if self.bytewise:
+                limit = torch.finfo(self.tensor.dtype).max
+                values.clamp_(-limit, limit)
+            values = values.to(self.tensor.dtype)
+            if self.bytewise:
+                values = values.view(torch.uint8)
+        self.storage[self._index(torch, batches, heads, start, end)] = values
+
+    def scale(self, torch, factor, dense, buckets):
+        if dense and self.starts is None and not self.bytewise:
+            self.tensor.mul_(factor)
+            return
+        device = self.tensor.device
+        _, heads, _, dim = self.shape
+        budget = 1 << 20
+        for lq, _, ids in buckets:
+            step = max(1, budget // max(1, lq * dim))
+            for start in range(0, len(ids) * heads, step):
+                end = min(start + step, len(ids) * heads)
+                lanes = torch.arange(start, end, device=device)
+                b, h = ids[lanes // heads], (lanes % heads)[:, None]
+                rows = max(1, budget // max(1, len(lanes) * dim))
+                for row in range(0, lq, rows):
+                    stop = min(row + rows, lq)
+                    values = self.read(torch, b, h, row, stop).float().mul_(factor)
+                    self.write(torch, b, h, row, stop, values)
+
+
+def _device_bucket(
+    torch,
+    operands,
+    lengths,
+    batches,
+    scale,
+    mask,
+    band,
+    slopes,
+    peak,
+):
+    q, k, v, out, d_out, stats = (operands[name] for name in _FORWARD_INPUTS)
+    lq, lkv = lengths
+    _, heads, _, q_dim = q.shape
+    _, k_heads, _, _ = k.shape
+    _, v_heads, _, v_dim = v.shape
+    device = q.tensor.device
+    q_per_k, q_per_v = heads // k_heads, heads // v_heads
+    # A group shares V and accumulates one dV. It may also share a single K.
+    shared_k = q_per_k % q_per_v == 0
     left, right, bottom_right = band
     offset = lkv - lq if bottom_right else 0
-    keys = torch.arange(lkv, device=q.device)
-    dv = torch.empty((lkv, v_dim), dtype=torch.float32, device=q.device)
-    peak = 0.0
-    for h in range(heads):
-        if h % q_per_k == 0:
-            k_t = k[h // q_per_k].float().T
-        if h % q_per_v == 0:
-            v_h = v[h // q_per_v].float()
-            dv.zero_()
-        for start in range(0, lq, rows):
-            end = min(start + rows, lq)
-            scores = (q[h, start:end].float() @ k_t).mul_(scale)
-            if bias is not None:
-                scores.add_(bias[h, start:end].float())
-            if left is not None or right is not None or slopes is not None:
-                query = torch.arange(start, end, device=q.device)[:, None]
-                if slopes is not None:
-                    scores.add_((keys - query).to(torch.float32).mul_(float(slopes[h])))
-                if left is not None:
-                    scores.masked_fill_(keys <= query + offset - left, float("-inf"))
-                if right is not None:
-                    scores.masked_fill_(keys > query + offset + right, float("-inf"))
-            lse = scores.logsumexp(dim=-1, keepdim=True)
-            lse = torch.where(lse.isfinite(), lse, 0.0)
-            scores.sub_(lse).exp_()
-            out[h, start:end].copy_(scores @ v_h)
-            stats[h, start:end].copy_(lse)
-            dv.addmm_(scores.T, d_out[h, start:end].float())
-            del scores
-        if (h + 1) % q_per_v == 0:
-            peak = max(peak, float(dv.abs().amax()))
-    return peak
+    keys = torch.arange(lkv, device=device)
+    budget = _SCORE_BLOCK_ELEMENTS
+    row_width = max(lkv, q_dim, v_dim, 1)
+    head_step = min(q_per_v, max(1, budget // max(lq * row_width, 1)))
+    per_group = max(
+        head_step * lq * row_width,
+        lkv * max(v_dim, q_dim * (1 if shared_k else head_step)),
+    )
+    group_step = max(1, budget // max(per_group, 1))
+    for start in range(0, len(batches) * v_heads, group_step):
+        end = min(start + group_step, len(batches) * v_heads)
+        groups = torch.arange(start, end, device=device)
+        b, vh = batches[groups // v_heads], (groups % v_heads)[:, None]
+        if lkv:
+            v_block = v.read(torch, b, vh, 0, lkv).float().squeeze(1)
+            dv = torch.zeros_like(v_block)
+        for h_start in range(0, q_per_v, head_step):
+            h_stop = min(h_start + head_step, q_per_v)
+            h = vh * q_per_v + torch.arange(h_start, h_stop, device=device)
+            rows = max(1, budget // (h.numel() * row_width))
+            if lkv:
+                kh = h[:, :1] // q_per_k if shared_k else h // q_per_k
+                kt = k.read(torch, b, kh, 0, lkv).float().transpose(-2, -1)
+                kt = kt.squeeze(1) if shared_k else kt.flatten(0, 1)
+            for row in range(0, lq, rows):
+                stop = min(row + rows, lq)
+                if not lkv:
+                    out.write(torch, b, h, row, stop, 0)
+                    stats.write(torch, b, h, row, stop, 0)
+                    continue
+                qb = q.read(torch, b, h, row, stop).float()
+                lhs = qb.flatten(1, 2) if shared_k else qb.flatten(0, 1)
+                scores = torch.bmm(lhs, kt).view(*h.shape, stop - row, lkv).mul_(scale)
+                if mask is not None:
+                    index = (b[:, None], h, slice(row, stop), slice(lkv))
+                    bias = (
+                        mask.view(torch.uint8)[index].view(mask.dtype)
+                        if mask.element_size() == 1 and mask.is_floating_point()
+                        else mask[index]
+                    )
+                    scores.add_(bias.float())
+                if left is not None or right is not None or slopes is not None:
+                    query = torch.arange(row, stop, device=device)[:, None]
+                    if slopes is not None:
+                        scores.add_(slopes[h, None, None] * (keys - query).float())
+                    if left is not None:
+                        scores.masked_fill_(keys <= query + offset - left, -torch.inf)
+                    if right is not None:
+                        scores.masked_fill_(keys > query + offset + right, -torch.inf)
+                lse = scores.logsumexp(dim=-1, keepdim=True)
+                visible = lse.isfinite()
+                lse = torch.where(visible, lse, 0.0)
+                probs = scores.masked_fill_(~visible, -torch.inf).sub_(lse).exp_()
+                probs = probs.flatten(1, 2)
+                ob = torch.bmm(probs, v_block).view(*h.shape, stop - row, v_dim)
+                out.write(torch, b, h, row, stop, ob)
+                stats.write(torch, b, h, row, stop, lse)
+                grad = d_out.read(torch, b, h, row, stop).float().flatten(1, 2)
+                dv.baddbmm_(probs.transpose(-2, -1), grad)
+                del scores, probs
+        if lkv and dv.numel():
+            torch.maximum(peak, dv.abs().amax(), out=peak)
