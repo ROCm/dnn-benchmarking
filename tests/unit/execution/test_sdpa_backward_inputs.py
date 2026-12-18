@@ -9,11 +9,15 @@ import pytest
 
 from dnn_benchmarking.execution import sdpa_backward_inputs
 from dnn_benchmarking.execution.buffer_manager import (
+    BufferManager,
+    InputSpec,
+    _rounded,
     generate_input_data,
     make_input_spec,
 )
 from dnn_benchmarking.execution.correctness import OP_TOLERANCES, TOLERANCES
 from dnn_benchmarking.graph.tensor_info import TensorInfo
+from dnn_benchmarking.graph.varlen import resolve_varlen_layouts
 from dnn_benchmarking.validation import compare
 
 
@@ -376,3 +380,103 @@ def test_unwritten_decode_gradients_fail_validation(data_type) -> None:
     for gradient in (d_k, d_v):
         result = compare(np.zeros_like(gradient), gradient, rtol=rtol, atol=atol)
         assert not result.passed
+
+
+@pytest.mark.parametrize(
+    "batch, heads, kh, vh, q_len, kv_len, layout, dtype, parameters",
+    [
+        (
+            3,
+            128,
+            16,
+            2,
+            3,
+            7,
+            "dense",
+            "half",
+            {"causal_mask": True, "alibi_mask": True},
+        ),
+        (3, 256, 1, 1, 5, 3, "dense", "float", {"causal_mask_bottom_right": True}),
+        (512, 2, 2, 2, 2, 3, "padded", "bfloat16", {"left_bound": 2, "right_bound": 1}),
+        (513, 4, 1, 2, 2, 3, "ragged", "fp8_e4m3", {"alibi_mask": True}),
+    ],
+)
+def test_device_backward_heads_lengths_and_low_precision(
+    batch, heads, kh, vh, q_len, kv_len, layout, dtype, parameters, monkeypatch
+):
+    pytest.importorskip("torch")
+    graph = _graph({"attn_scale_value": 0.125, **parameters}, mask=True)
+    node = graph["nodes"][0]
+    shapes = [
+        (heads, q_len, 4),
+        (kh, kv_len, 4),
+        (vh, kv_len, 4),
+        (heads, q_len, 4),
+        (heads, q_len, 4),
+        (heads, q_len, 1),
+    ]
+    infos = [
+        _info(uid, [batch, *shape], dtype if uid != 6 else "float")
+        for uid, shape in enumerate(shapes, 1)
+    ]
+    infos.append(_info(10, [batch, 1, q_len, kv_len], "float"))
+    lengths = np.full(batch, q_len), np.full(batch, kv_len)
+    controls = {}
+    if layout != "dense":
+        lengths = np.arange(batch) % (q_len + 1), (np.arange(batch) // 3) % (kv_len + 1)
+        if layout == "padded":
+            node["parameters"]["padding_mask"] = True
+            node["inputs"].update(seq_len_q_tensor_uid=11, seq_len_kv_tensor_uid=12)
+        for uid, seq in zip((11, 12), lengths):
+            values = np.r_[0, seq.cumsum()] if layout == "ragged" else seq
+            controls[uid] = values.astype(np.int32)
+            infos.append(_info(uid, [values.size], "int32"))
+    if layout == "ragged":
+        for info in infos[:6]:
+            _, nh, _, width = info.dims
+            info.strides = [0, 1, nh * width, nh]
+            info.ragged_offset_tensor_uid = 12 if info.uid in (2, 3) else 11
+            info.ragged_offset_multiplier = nh * width
+    graph["tensors"] = [
+        {
+            "uid": info.uid,
+            "data_type": info.data_type,
+            "dims": info.dims,
+            "strides": info.strides,
+            "ragged_offset_tensor_uid": info.ragged_offset_tensor_uid,
+            "ragged_offset_multiplier": info.ragged_offset_multiplier,
+        }
+        for info in infos
+    ]
+    infos = resolve_varlen_layouts(infos, graph, controls)
+    rng = np.random.default_rng(19)
+    data = controls | {
+        info.uid: _rounded(rng.random(info.dims, dtype=np.float32) / 2, info)
+        for info in infos[:7]
+    }
+    data[10][0, :, 0, :] = -np.inf
+    data[10][1, :, 0, :] = np.inf
+    divisor = 64 if dtype == "fp8_e4m3" else 4096
+    data[5] = _rounded(data[5].astype(np.float32) / divisor, infos[4])
+    spec = InputSpec(0, "centered", data, {}, graph)
+    expected = data.copy()
+    sdpa_backward_inputs.set_sdpa_backward_inputs(graph, infos, expected, _rounded)
+    if layout == "dense":
+        monkeypatch.setattr(sdpa_backward_inputs, "_SCORE_BLOCK_ELEMENTS", 4096)
+    assert np.max(np.abs(expected[5])) > 2 * np.max(np.abs(data[5]))
+    live = np.arange(q_len)[None, None, :, None] < lengths[0][:, None, None, None]
+    with BufferManager(infos, device="cpu") as bm:
+        bm.allocate_all()
+        bm.load_input_data(data)
+        sdpa_backward_inputs.set_sdpa_backward_device_inputs(
+            graph, infos, spec, bm._input_view
+        )
+        for uid in (4, 5, 6):
+            actual = bm.get_output_data(uid)
+            selected = np.broadcast_to(live, actual.shape)
+            if uid == 5 or (uid == 4 and dtype != "float"):
+                np.testing.assert_array_equal(actual[selected], expected[uid][selected])
+            else:
+                np.testing.assert_allclose(
+                    actual[selected], expected[uid][selected], rtol=8e-7, atol=4e-7
+                )

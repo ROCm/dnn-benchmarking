@@ -231,6 +231,11 @@ class NativeDriver:
             _Z,
             *([_I] if self.is_hip else []),
         )
+        self._copy = (
+            self._bind("MemcpyAsync", p, p, _Z, _I, _P)
+            if self.is_hip
+            else self._bind("MemcpyDtoDAsync_v2", p, p, _Z, _P)
+        )
         self._zero_bytes = (
             self._memset
             if self.is_hip
@@ -340,6 +345,9 @@ class NativeDriver:
             *((1,) if self.is_hip else ()),
         )
         return address
+
+    def copy_device(self, dst, src, size):
+        _call(self._copy, dst, src, size, *((3,) if self.is_hip else ()), self.stream)
 
     def memset_zero(self, address, size):
         _call(self._memset, address, 0, size if self.is_hip else size // 4, self.stream)
