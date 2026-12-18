@@ -413,9 +413,24 @@ seeded, versioned recipe (`run.config.input_recipe` and
   checkpoints (Student-t weights `std ~ 0.03`, heavy-tailed activations and
   Q/K, Laplace V, positive norm gains centered near `1.0`).
 - `heavy_tail`: 99% `N(0, 0.8^2)` + 1% `N(0, 6^2)` clipped to `±16`.
-- `legacy`: historical `U[0, 1)` generator (with `U[-1, 1)` for fp16 conv).
-- `zeros`: diagnostic all-zero float fill (positive norm variances/scales kept
-  at `1.0`).
+- `legacy`: uniform `U[0, 1)` distribution (`U[-1, 1)` for fp16 convolution).
+- `zeros`: zero fill where the data type can represent zero. Positive
+  normalization values and E8M0 scales remain `1.0`.
+
+Version 2 draws 65,536 samples per recipe, data type, and operand role or
+distribution parameter. It encodes these samples once on the host.
+The `zeros` recipe needs one entry per table. Explicit dropout masks use
+their keep rate and use one entry when all mask values are the same.
+Philox-4x32-10 selects a table entry from the seed, tensor ID, and element
+index. The GPU and CPU paths produce the same table bytes for each index.
+Version 1 and version 2 do not generate the same values for a given seed.
+
+The tool keeps control values on the host. These include sequence lengths,
+offset tables, page tables, and scalar parameters. The tool allocates data
+buffers after an engine accepts the graph. If the GPU runtime compiler is
+available, the tool fills those buffers on the GPU. Otherwise, the CPU
+generates the same values for upload. Child processes regenerate data
+buffers from the recipe version, seed, and control values.
 
 ## Stop rule
 
@@ -915,14 +930,15 @@ wraps the ids around its block count. The sequence lengths follow
 ## SDPA backward inputs
 
 An SDPA backward node reads Q, K, V, the forward output O, the incoming
-gradient dO and the forward log-sum-exp `stats`. The tool draws Q, K, V and
-dO from U[0, 1) like other inputs, and then scales dO (see below). It
-computes O and `stats` as the
-exact float32 forward of Q, K and V with the graph's scale, mask, bounds,
-additive bias, ALiBi and GQA layout. The forward runs in PyTorch, on the GPU
-when one is visible;
-without PyTorch a NumPy fallback gives the same values. O is rounded to its
-graph type. Both runtimes and the reference read these values.
+gradient dO, and the forward log-sum-exp `stats`. The input recipe generates
+Q, K, V, and dO. The tool computes O and `stats` from the generated operands
+in float32. The forward uses the graph's scale, mask, bounds, additive
+bias, ALiBi, and grouped-query attention layout.
+
+With PyTorch GPU support, the tool uses device buffers directly.
+Without PyTorch GPU support, the tool uses a CPU fallback.
+Both paths round O to its graph data type. Forward arithmetic can differ
+between devices even when the generated operand bytes match.
 
 Independent random O and `stats` do not describe a forward pass. On gfx942
 (ALMIOPEN-2976), random values gave gradients of 1e4 to 1e5 and fp16
@@ -973,13 +989,13 @@ tensors) gets the forward of each batch on its first `lq` query rows over
 its first `lkv` keys, with the generated lengths (see
 [Input data for variable-length SDPA](#input-data-for-variable-length-sdpa)).
 The engines and the reference read these rows. A bottom-right band follows
-the live lengths. The rows past `lq` keep the forward of the full shape. The
-dO scale uses the largest dV element of the per-batch forwards.
+the live lengths. The GPU path computes O and `stats` for live rows only.
+The dO scale uses the largest dV element of the per-batch forwards.
 
 The forward has no dropout, so O of a dropout graph is the forward without
-dropout. The forward adds host time to input generation
-before the timed loop. It is proportional to the attention FLOPs of the
-graph. Forward-consistent SDPA backward inputs and the scaled dO start at
+dropout. The forward runs before the timed loop. Its work is proportional
+to the attention floating-point operation count.
+Forward-consistent SDPA backward inputs and the scaled dO start at
 tool version 0.4.0. Do not compare SDPA backward results with results from
 earlier versions.
 

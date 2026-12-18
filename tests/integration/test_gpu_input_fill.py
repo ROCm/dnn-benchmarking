@@ -1,0 +1,98 @@
+from contextlib import ExitStack
+
+import numpy as np
+import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
+
+from dnn_benchmarking.execution.buffer_manager import make_input_spec
+from dnn_benchmarking.execution.gpu_input_fill import GpuInputFill
+from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
+
+
+@pytest.mark.gpu
+@settings(
+    derandomize=True,
+    deadline=None,
+    max_examples=12,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    st.integers(0, 2**64 - 1),
+    st.integers(3, 31),
+    st.sampled_from(["fp8_e4m3", "half", "bfloat16", "float", "double", "int32"]),
+)
+def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype):
+    torch = torch_gpu
+    q = TensorInfo(
+        1,
+        "Q",
+        [2, 2, length, 4],
+        [0, 4, 8, 1],
+        dtype,
+        False,
+        ragged_offset_tensor_uid=9,
+    )
+    q.varlen = VarlenLayout((length - 2, 1), (0, length * 8), (length + 2) * 8)
+    k = TensorInfo(2, "K", [7, length], [1, 11], dtype, False)
+    v = TensorInfo(3, "V", [4, length], [], dtype, False)
+    mask = TensorInfo(4, "mask", [2, 4, length], [0, length, 1], "boolean", False)
+    infos = [q, k, v, mask]
+    graph = {
+        "nodes": [{"type": "SdpaAttributes", "inputs": {"dropout_mask_tensor_uid": 4}}]
+    }
+    spec = make_input_spec(infos, seed, graph)
+    buffers = [
+        torch.empty(t.size_bytes, device="cuda", dtype=torch.uint8) for t in infos
+    ]
+    stream = torch.cuda.current_stream().cuda_stream
+    with ExitStack() as stack:
+        native = GpuInputFill.open(
+            stack, "hiprtc" if torch.version.hip else "nvrtc", stream=stream
+        )
+        if native is None:
+            pytest.skip("This GPU does not have a runtime compiler")
+        for info, buffer in zip(infos, buffers):
+            native.fill(info, buffer.data_ptr(), seed, spec.table(info))
+        native.synchronize()
+        for info, buffer in zip(infos, buffers):
+            assert buffer.cpu().numpy().tobytes() == spec.words(info).tobytes()
+
+
+@pytest.mark.gpu
+def test_sdpa_backward_inputs_come_from_device_operands(torch_gpu):
+    from dnn_benchmarking.execution.pytorch_buffer_manager import (
+        PyTorchCudaBufferManager,
+    )
+
+    torch = torch_gpu
+    mapping = {
+        f"{name}_tensor_uid": uid
+        for uid, name in enumerate(("q", "k", "v", "o", "do", "stats"), 1)
+    }
+    graph = {"nodes": [{"type": "SdpaBackwardAttributes", "inputs": mapping}]}
+    shapes = [
+        [1, 2, 3, 8],
+        [1, 1, 11, 8],
+        [1, 1, 11, 8],
+        [1, 2, 3, 8],
+        [1, 2, 3, 8],
+        [1, 2, 3, 1],
+    ]
+    infos = [
+        TensorInfo(uid, str(uid), dims, [], "bfloat16" if uid != 6 else "float", False)
+        for uid, dims in enumerate(shapes, 1)
+    ]
+    spec = make_input_spec(infos, 31, graph)
+    with PyTorchCudaBufferManager(infos) as buffers:
+        buffers.allocate_all()
+        buffers.load_input_data(spec)
+        q, k, v, o, do, stats = (
+            buffers.get_tensors()[uid].float() for uid in range(1, 7)
+        )
+        scores = q @ k.transpose(-2, -1)
+        torch.testing.assert_close(o, (scores.softmax(-1) @ v).bfloat16().float())
+        torch.testing.assert_close(stats, scores.logsumexp(-1, keepdim=True))
+        original = spec.logical(infos[4])
+        ratios = do.cpu().numpy()[original != 0] / original[original != 0]
+        assert np.unique(ratios).size == 1
+        assert ratios[0] >= 1

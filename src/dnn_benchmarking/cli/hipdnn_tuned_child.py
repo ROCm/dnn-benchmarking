@@ -39,7 +39,8 @@ from ..config.benchmark_config import TimingPolicy
 from ..execution.buffer_manager import (
     BufferManager,
     buffer_set_bytes,
-    generate_input_data,
+    hipdnn_input_device,
+    load_input_spec,
 )
 from ..execution.executor import Executor
 from ..execution.oracle import (
@@ -74,7 +75,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--plugin-path", type=Path)
     parser.add_argument("--save-outputs", action="store_true")
     parser.add_argument("--rotate-count", type=int, default=1)
-    parser.add_argument("--inputs", type=Path)
+    parser.add_argument("--input-spec", type=Path)
     parser.add_argument(
         "--knobs",
         type=lambda text: json.loads(text),
@@ -144,19 +145,17 @@ def _measure(args: argparse.Namespace, handle) -> dict:
     # hipDNN ignores a knob the engine does not expose; such a tuned run
     # re-measures the OOTB configuration.
     tuning_available = BENCHMARKING_KNOB in executor.engine_knob_ids(args.engine)
-    if args.inputs is not None:
-        with np.load(args.inputs, allow_pickle=False) as arrays:
-            input_data = {int(uid): arrays[uid] for uid in arrays}
-    elif args.input_recipe == "centered":
-        input_data = generate_input_data(tensor_infos, args.seed, graph_json)
-    else:
-        input_data = generate_input_data(
-            tensor_infos, args.seed, graph_json, recipe=args.input_recipe
-        )
-    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+    input_data = load_input_spec(
+        tensor_infos, args.seed, graph_json, args.input_recipe, args.input_spec
+    )
+    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data.controls)
+    device = hipdnn_input_device(input_data)
     n_rot = max(1, int(args.rotate_count))
     with ExitStack() as stack:
-        bms = [stack.enter_context(BufferManager(tensor_infos)) for _ in range(n_rot)]
+        bms = [
+            stack.enter_context(BufferManager(tensor_infos, device=device))
+            for _ in range(n_rot)
+        ]
         for bm in bms:
             bm.allocate_all()
             bm.load_input_data(input_data)

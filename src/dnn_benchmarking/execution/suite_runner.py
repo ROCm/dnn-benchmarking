@@ -34,6 +34,7 @@ from typing import (
 from ..common import torch_support
 from ..common.exceptions import (
     ExecutionError,
+    InputGenerationError,
     InvalidKnobError,
     KnobConstraintError,
     UnsupportedGraphError,
@@ -49,9 +50,11 @@ from ..config.benchmark_config import (
 )
 from ..execution.buffer_manager import (
     BufferManager,
+    InputSpec,
     buffer_set_bytes,
-    generate_input_data,
+    hipdnn_input_device,
     input_fingerprint,
+    make_input_spec,
 )
 from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
@@ -114,7 +117,7 @@ class _GraphContext:
     tensor_infos: List[TensorInfo]
     config: SuiteConfig
     reporter: Reporter
-    input_data: Dict[int, Any]
+    input_data: Dict[int, Any] | InputSpec
     input_fingerprint: Optional[str] = None
     flops: Optional[int] = None
     io_bytes: Optional[int] = None
@@ -128,7 +131,31 @@ class _GraphContext:
     graph_json_str: str = ""  # hipDNN runs only
     resources: ExitStack = field(default_factory=ExitStack)
     pytorch_worker: Optional[PyTorchWorker] = None
-    inputs_path: Optional[Path] = None
+    input_spec_path: Optional[Path] = None
+    reference_row: Optional[ProviderEngineResult] = None
+    reference_pending: bool = False
+
+    def prepare_references(self) -> None:
+        if self.reference_pending:
+            self.reference_pending = False
+            self.reference_row = (
+                _prepare_worker_references(self)
+                if self.pytorch_worker is not None
+                else _prepare_references(self)
+            )
+
+    def child_input_spec(self) -> Optional[Path]:
+        if self.input_spec_path is None and isinstance(self.input_data, InputSpec):
+            root = Path(
+                self.resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix="dnn-bench-inputs-")
+                )
+            )
+            self.input_spec_path = root / "inputs.json"
+            self.input_spec_path.write_text(
+                json.dumps(self.input_data.payload()), encoding="utf-8"
+            )
+        return self.input_spec_path
 
 
 #: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
@@ -426,21 +453,18 @@ def _graph_context(
     config: SuiteConfig,
     reporter: Reporter,
     *,
-    input_data: Optional[Dict[int, Any]] = None,
+    input_payload: Optional[Dict[str, Any]] = None,
 ) -> _GraphContext:
-    """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
     graph_name = graph_json.get("name", graph_path.stem)
-    if input_data is None:
-        input_data = generate_input_data(
-            tensor_infos,
-            config.seed,
-            graph_json,
-            recipe=config.input_recipe,
-            use_torch=not config.fast,
-        )
-    fp = input_fingerprint(input_data, config.input_recipe, config.seed)
-    # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
-    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+    input_data = make_input_spec(
+        tensor_infos,
+        config.seed,
+        graph_json,
+        recipe=config.input_recipe,
+        payload=input_payload,
+    )
+    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data.controls)
+    fp = input_fingerprint(input_data, tensor_infos)
     ctx = _GraphContext(
         graph_path=graph_path,
         graph_json=graph_json,
@@ -454,7 +478,7 @@ def _graph_context(
     )
     if config.metrics.basic:
         try:
-            ctx.flops = compute_flops(graph_json, ctx.input_data)
+            ctx.flops = compute_flops(graph_json, input_data.controls)
         except Exception as e:
             warn_once("analytical", f"compute_flops failed for {graph_name}: {e}")
         try:
@@ -488,6 +512,8 @@ def _run_pytorch_row(
     if ctx.pytorch_worker is not None:
         try:
             row = _pytorch_request(ctx, "engine")["row"]
+            if row.status == "success":
+                ctx.prepare_references()
         except WorkerError as e:
             return (
                 ProviderEngineResult.error_row(
@@ -635,6 +661,8 @@ def _time_pytorch_row(
             pytorch_rocm_fa_library=config.pytorch_rocm_fa_library,
         )
         executor.prepare()
+        if role == "engine":
+            ctx.prepare_references()
         # The executor's device, not the buffer manager's cuda:0 default.
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
@@ -686,6 +714,8 @@ def _time_pytorch_row(
         _add_pytorch_oracle(ctx, row)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
+    except InputGenerationError:
+        raise
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
@@ -701,8 +731,8 @@ def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
     extra: Dict[str, Any] = {}
     if row.ootb.timing.rotated_buffers > 1:
         extra["rotate_count"] = row.ootb.timing.rotated_buffers
-    if ctx.inputs_path is not None:
-        extra["inputs_path"] = ctx.inputs_path
+    if (path := ctx.child_input_spec()) is not None:
+        extra["input_spec_path"] = path
     run_pytorch_tuned(
         row=row,
         graph_path=ctx.graph_path,
@@ -719,7 +749,7 @@ def _pytorch_request(ctx: _GraphContext, op: str, **kwargs: Any) -> Dict[str, An
         ctx.graph_path,
         ctx.config,
         expected_fingerprint=ctx.input_fingerprint,
-        inputs_path=ctx.inputs_path,
+        input_spec_path=ctx.child_input_spec(),
         **kwargs,
     )
 
@@ -841,7 +871,10 @@ def run_single_provider_engine(
         if config.metrics.basic:
             row.ootb.workspace_bytes = executor.workspace_size
 
-        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs)
+        ctx.prepare_references()
+        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs) or hipdnn_input_device(
+            ctx.input_data
+        )
         rot_warnings: List[str] = []
         n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
         if rot_warnings:
@@ -884,6 +917,8 @@ def run_single_provider_engine(
             _validate_row(row, ctx, bm, execute)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
+    except InputGenerationError:
+        raise
     except KnobConstraintError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
     except InvalidKnobError as e:
@@ -912,8 +947,8 @@ def _add_hipdnn_oracle(
         oracle_kwargs: Dict[str, Any] = {}
         if row.ootb.timing is not None and row.ootb.timing.rotated_buffers > 1:
             oracle_kwargs["rotate_count"] = row.ootb.timing.rotated_buffers
-        if ctx.inputs_path is not None:
-            oracle_kwargs["inputs_path"] = ctx.inputs_path
+        if (path := ctx.child_input_spec()) is not None:
+            oracle_kwargs["input_spec_path"] = path
         run_hipdnn_tuned(
             row=row,
             graph_path=ctx.graph_path,
@@ -1160,8 +1195,8 @@ def _run_profiling(
                 and row.ootb.timing.rotated_buffers > 1
             ):
                 prof_extra["rotate_buffers"] = row.ootb.timing.rotated_buffers
-            if ctx.inputs_path is not None:
-                prof_extra["inputs_path"] = ctx.inputs_path
+            if (path := ctx.child_input_spec()) is not None:
+                prof_extra["input_spec_path"] = path
             if row.knobs:
                 prof_extra["knobs"] = row.knobs
             extra = run_profiling_passes(
@@ -1467,13 +1502,6 @@ GraphPlanner = Callable[
 ]
 
 
-def _read_inputs(path: Path) -> Dict[int, Any]:
-    import numpy as np
-
-    with np.load(path, allow_pickle=False) as arrays:
-        return {int(uid): arrays[uid] for uid in arrays}
-
-
 def run_graph(
     graph_path: Path,
     graph_json: Dict[str, Any],
@@ -1556,29 +1584,19 @@ def _run_graph(
     ctx: Optional[_GraphContext] = None
     if any(p.needs_inputs for p in plans):
         try:
-            inputs_path = config.tuned_child_inputs
-            inputs = _read_inputs(inputs_path) if inputs_path is not None else None
-            if pytorch_worker is not None and any(
-                node.get("type") == "SdpaBackwardAttributes"
-                for node in graph_json.get("nodes") or []
-            ):
-                # Generate GPU-dependent inputs once without importing torch in hipDNN.
-                root = Path(
-                    resources.enter_context(
-                        tempfile.TemporaryDirectory(prefix="dnn-bench-inputs-")
-                    )
-                )
-                inputs_path = root / "inputs.npz"
-                inputs = pytorch_worker.run(
-                    "inputs", graph_path, config, inputs_path=inputs_path
-                )["input_data"]
+            path = config.tuned_child_input_spec
+            payload = (
+                json.loads(path.read_text(encoding="utf-8"))
+                if path is not None
+                else None
+            )
             ctx = _graph_context(
                 graph_path,
                 graph_json,
                 tensor_infos,
                 config,
                 reporter,
-                input_data=inputs,
+                input_payload=payload,
             )
         except UnsupportedGraphError as e:
             graph.engine_ids = []
@@ -1591,18 +1609,18 @@ def _run_graph(
         ctx.graph_json_str = json.dumps(graph_json)
         ctx.resources = resources
         ctx.pytorch_worker = pytorch_worker
-        ctx.inputs_path = inputs_path
+        ctx.input_spec_path = path
         graph.input_fingerprint = ctx.input_fingerprint
-        if config.validation.enabled:
-            reference_row = (
-                _prepare_worker_references(ctx)
-                if pytorch_worker is not None
-                else _prepare_references(ctx)
-            )
-            if reference_row is not None:
-                graph.results.append(reference_row)
-    for plan in plans:
-        graph.results.extend(plan.rows(ctx))
+        ctx.reference_pending = config.validation.enabled
+    try:
+        for plan in plans:
+            graph.results.extend(plan.rows(ctx))
+    except InputGenerationError as e:
+        errors.append(f"Input data generation failed: {e}")
+        graph.error = "; ".join(errors)
+        return graph
+    if ctx is not None and ctx.reference_row is not None:
+        graph.results.insert(0, ctx.reference_row)
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
         modes = {
             plan.timing.mode
@@ -1643,9 +1661,7 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
     """Plan every selected or discovered hipDNN engine.
 
     Explicit ``--engine`` IDs run in the caller's order; otherwise the graph's
-    ranked engines are discovered. A graph without engines still needs inputs:
-    with ``--validate pytorch`` the timed PyTorch reference row is emitted
-    when PyTorch can run the graph.
+    ranked engines are discovered.
 
     Args:
         handle: hipdnn.Handle, or None to create one per engine (per-engine
@@ -1697,7 +1713,7 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 for row in _run_engine_selection(ctx, handle, primer, selection)
             ],
             message=message,
-            needs_inputs=bool(engine_ids) or config.validation.enabled,
+            needs_inputs=bool(engine_ids),
         )
 
     return plan
@@ -1899,6 +1915,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                     validate=_tuned_validator(ctx),
                     rotate_count=row.ootb.timing.rotated_buffers,
                     reference_outputs=ctx.reference_outputs,
+                    input_spec_path=ctx.child_input_spec(),
                 )
             return row
 
@@ -2062,6 +2079,7 @@ def _run_executor_row(
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
+        ctx.prepare_references()
         with ExitStack() as stack:
             bms = [
                 stack.enter_context(
@@ -2093,6 +2111,8 @@ def _run_executor_row(
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
+    except InputGenerationError:
+        raise
     except UnsupportedGraphError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
     except Exception as e:

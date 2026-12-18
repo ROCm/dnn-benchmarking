@@ -66,7 +66,7 @@ the keys below.
 | `timing_block` | int | `--timing-block`. `1` = one launch per sample; `N > 1` = rocKE block timing. |
 | `seed` | int | Input data seed. |
 | `input_recipe` | string | `--input-recipe` (`centered`, `llm`, `heavy_tail`, `legacy`, or `zeros`); `synthetic` for the built-in generator. |
-| `input_recipe_version` | int | Version of the input-generation recipe implementation. |
+| `input_recipe_version` | int | Input generator version. Version 2 uses Philox and encoded recipe tables for graph files. `synthetic` keeps version 1. |
 | `knobs` | object or null | Explicit `--knob` settings applied to hipDNN engines, or `null`. |
 | `engine_knobs` | array of object or null entries, or null | TOML `[[engines]].knobs` maps in `engine_filter` order after glob expansion. `null` when no entry supplies knobs. CLI `knobs` override these maps by key. |
 | `sweep_knobs` | bool | `--sweep-knobs`. |
@@ -151,8 +151,8 @@ The writer recalculates the summary from `graphs`. The row counts include
 | `status` | string | `ok`, `no_engines` (no engine applies to the graph) or `error` (graph-level failure). |
 | `error` | string or null | Graph-level failure, as `ExceptionType: message`. A failure before any row runs has the prefix `Engine discovery failed: ` or `Input data generation failed: `. |
 | `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, the unsupported tensor data type, or why the tool cannot serve the layout of a variable-length or ragged SDPA graph (the message names the tensor). The console shows `no engines applicable: <message>`. |
-| `input_fingerprint` | string or null | First 12 hex characters of the SHA-256 over the input recipe, version, seed, and generated input tensors (hashes full tensors up to 64 KiB and samples head, strided, and tail slices for larger tensors). `null` when inputs are unavailable on the host. |
-| `results` | array | One [row](#row) per engine or reference. Empty when `status` is `error`. When `status` is `no_engines` it has no engine rows, but it holds the `reference` row when `--validate pytorch` ran and PyTorch supports the graph. An SDPA forward graph with Philox dropout has no `reference` row, so with `no_engines` its `results` is empty (see [SDPA dropout](usage.md#sdpa-dropout)). |
+| `input_fingerprint` | string or null | First 12 hexadecimal characters of SHA-256. Version 2 hashes the recipe, version, seed, tensor layout, control values, and generated input samples. It hashes up to 12 KiB of encoded values per data tensor: up to 4 KiB each from the beginning, at regular intervals, and from the end. It does not hash the computed SDPA backward O, `stats`, or dO scale. `null` if the run does not form an input specification. |
+| `results` | array | One [row](#row) per attempted engine or reference. A graph that no engine accepts does not run a PyTorch reference. A graph-level failure before row execution leaves the array empty. |
 
 ### graph_id
 

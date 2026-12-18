@@ -170,7 +170,7 @@ def _normalize_pytorch_sdpa_settings(
 CACHE_MODE_CHOICES = ("warm", "cold", "rotate")
 
 INPUT_RECIPE_CHOICES = ("centered", "llm", "heavy_tail", "legacy", "zeros")
-INPUT_RECIPE_VERSION = 1
+INPUT_RECIPE_VERSION = 2
 
 PMC_SET_CHOICES = ("basic", "memory", "flops", "all")
 
@@ -515,8 +515,7 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
-    #: Exact SDPA backward inputs from the parent suite, when supplied.
-    tuned_child_inputs: Optional[Path] = field(default=None, init=False, repr=False)
+    tuned_child_input_spec: Optional[Path] = field(default=None, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
     #: Every selected runtime, in run order (see :func:`parse_runtimes`).

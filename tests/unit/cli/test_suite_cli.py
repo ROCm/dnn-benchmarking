@@ -537,7 +537,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "timing_block": 1,
         "seed": 7,
         "input_recipe": "centered",
-        "input_recipe_version": 1,
+        "input_recipe_version": 2,
         "knobs": None,
         "engine_knobs": None,
         "sweep_knobs": False,

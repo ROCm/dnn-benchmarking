@@ -183,6 +183,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             first_call_ms=4.0,
         )
         if validation:
+            ctx.prepare_references()
             assert suite_runner._hipdnn_buffer_device(ctx.reference_outputs) is None
             row.ootb.correctness = suite_runner._tuned_validator(ctx)(
                 type("Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)})()
@@ -486,11 +487,6 @@ from dnn_benchmarking.reporting.statistics import BenchmarkStats
 from dnn_benchmarking.reporting.suite_results import CorrectnessResult, ProviderEngineResult
 from dnn_benchmarking.validation import ReferenceOutput
 
-def inputs(infos, seed, graph, recipe):
-    if graph['name'] == 'unsupported':
-        raise UnsupportedGraphError('Unsupported ragged layout')
-    return {7: np.arange(4, dtype=np.float32)}
-
 def philox(ctx, provider, dump):
     if dump.size == 0:
         return None, CorrectnessResult(False, 0.01, 0.001, error_message='Empty dump')
@@ -507,7 +503,6 @@ def row(ctx, role):
     result.clocks_after = {'sclk_mhz': 1700}
     return result, None
 
-child.generate_input_data = inputs
 child.is_amdsmi_available = lambda: False
 child.runner._philox_reference = philox
 child.runner._reference_provider = lambda config, graph: (object(), None)
@@ -527,36 +522,46 @@ main = child.main
         worker.close()
 
 
-def test_pytorch_worker_inputs_and_unsupported_graph(
-    tmp_path, monkeypatch, pytorch_rpc
-):
+def test_pytorch_worker_rebuilds_inputs_from_spec(tmp_path, monkeypatch, pytorch_rpc):
+    from dnn_benchmarking.execution.buffer_manager import (
+        input_fingerprint,
+        make_input_spec,
+    )
+    from dnn_benchmarking.graph.loader import GraphLoader
+
     worker, config = pytorch_rpc
-    path = tmp_path / "backward.json"
-    graph = {"name": "supported", "nodes": [{"type": "SdpaBackwardAttributes"}]}
+    path = tmp_path / "graph.json"
+    graph = {
+        "name": "supported",
+        "nodes": [],
+        "tensors": [
+            {"uid": 7, "dims": [1], "data_type": "float", "value": 2.5},
+            {"uid": 8, "dims": [1 << 35], "data_type": "bfloat16"},
+        ],
+    }
     path.write_text(json.dumps(graph), encoding="utf-8")
+    infos = GraphLoader().extract_tensor_info(graph)
+    spec = make_input_spec(infos, config.seed, graph)
+    spec_path = tmp_path / "inputs.json"
+    spec_path.write_text(json.dumps(spec.payload()), encoding="utf-8")
     monkeypatch.setitem(_flush_buffers, "hip", object())
 
-    reply = worker.run("inputs", path, config, inputs_path=tmp_path / "inputs.npz")
-
-    assert "hip" not in _flush_buffers
-    assert set(reply["input_data"]) == {7}
-    np.testing.assert_array_equal(reply["input_data"][7], [0, 1, 2, 3])
-
-    graph["name"] = "unsupported"
-    path.write_text(json.dumps(graph), encoding="utf-8")
-    with pytest.raises(UnsupportedGraphError):
-        worker.run("inputs", path, config, inputs_path=tmp_path / "inputs.npz")
-    result = suite_runner.run_graph(
+    result = worker.run(
+        "engine",
         path,
-        graph,
-        [],
         config,
-        Reporter(output=io.StringIO()),
-        [suite_runner.isolated_pytorch_plan],
-        pytorch_worker=worker,
+        input_spec_path=spec_path,
+        expected_fingerprint=input_fingerprint(spec, infos),
     )
-    assert result.status == "no_engines"
-    assert result.message == "Unsupported ragged layout"
+
+    assert result["row"].status == "success"
+    assert "hip" not in _flush_buffers
+    assert spec_path.stat().st_size < 1024
+    payload = spec.payload()
+    payload["version"] = 0
+    spec_path.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(worker_process.WorkerError):
+        worker.run("engine", path, config, input_spec_path=spec_path)
 
 
 def test_pytorch_worker_philox_transfers_dump_and_result(tmp_path, pytorch_rpc):

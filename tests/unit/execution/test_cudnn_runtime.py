@@ -273,7 +273,7 @@ def test_tuning_selects_median_not_rank_or_fastest_outlier(executor, monkeypatch
 
     monkeypatch.setattr(executor, "_enqueue", run)
     monkeypatch.setattr(executor, "_run_measure", measure)
-    executor.tune([{1: "a"}, {1: "b"}], rotated_bytes=8)
+    executor.tune(lambda: [{1: "a"}, {1: "b"}], rotated_bytes=8)
     assert executor.selection["plan_index"] == 2
     assert executor.selection["candidates_timed"] == 2
     assert executor.selection["candidates_declined"] == 2
@@ -294,7 +294,7 @@ def test_tuning_rejects_faster_candidate_that_fails_reference(executor, monkeypa
         return executor.graph._plan_index != 2
 
     monkeypatch.setattr(executor, "_run_measure", measure)
-    executor.tune([{1: object()}], validate=validate)
+    executor.tune(lambda: [{1: object()}], validate=validate)
     assert checked == [2, 1]
     assert executor.selection["plan_index"] == 1
     assert executor.selection["candidates_invalid"] == 1
@@ -309,7 +309,7 @@ def test_tuning_rejects_mixed_spans(executor, monkeypatch):
         lambda *a, **kw: SimpleNamespace(mode=next(modes), kernel_ms=[1]),
     )
     with pytest.raises(MixedModeFallbackError):
-        executor.tune([{1: object()}])
+        executor.tune(lambda: [{1: object()}])
     assert executor.selection is None
 
 
@@ -363,13 +363,14 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
     )
     monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
     executor.build()
-    ctx = SimpleNamespace(
-        config=SuiteConfig(metrics=MetricsConfig(basic=False)),
-        tensor_infos=[],
-        input_data={},
-        philox=None,
-        reference_outputs=None,
-        validation_skip_reason=None,
+    ctx = suite_runner._GraphContext(
+        Path("g.json"),
+        {},
+        "g",
+        [],
+        SuiteConfig(metrics=MetricsConfig(basic=False)),
+        None,
+        {},
     )
 
     row = suite_runner._run_executor_row(

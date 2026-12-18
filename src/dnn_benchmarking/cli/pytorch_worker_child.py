@@ -4,6 +4,7 @@
 """Execute PyTorch requests in a process with a fixed selection state."""
 
 import io
+import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TextIO
@@ -17,7 +18,6 @@ from ..config.benchmark_config import (
     ValidationConfig,
 )
 from ..execution import suite_runner as runner
-from ..execution.buffer_manager import generate_input_data
 from ..execution.timing import is_cuda_torch, release_flush_buffers
 from ..execution.worker_process import serve
 from ..graph.loader import GraphLoader
@@ -54,24 +54,17 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
     loader = GraphLoader()
     graph = loader.load_json(graph_path)
     infos = loader.extract_tensor_info(graph)
-    if op == "inputs":
-        inputs = generate_input_data(
-            infos, config.seed, graph, recipe=config.input_recipe
-        )
-        np.savez(job["inputs_path"], **{str(uid): data for uid, data in inputs.items()})
-        return {"inputs": True}
-    if job["inputs_path"] is None:
-        inputs = None
-    else:
-        with np.load(job["inputs_path"], allow_pickle=False) as arrays:
-            inputs = {int(uid): arrays[uid] for uid in arrays}
+    path = job["input_spec_path"]
+    payload = (
+        json.loads(Path(path).read_text(encoding="utf-8")) if path is not None else None
+    )
     ctx = runner._graph_context(
         graph_path,
         graph,
         infos,
         config,
         Reporter(output=io.StringIO(), quiet=True),
-        input_data=inputs,
+        input_payload=payload,
     )
     expected = job["expected_fingerprint"]
     if expected is not None and ctx.input_fingerprint != expected:

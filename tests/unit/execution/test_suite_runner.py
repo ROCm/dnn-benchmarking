@@ -865,16 +865,14 @@ def test_unsupported_graph_has_no_engines_and_keeps_the_reason(fake):
     assert graph.message == "nothing applies"
 
 
-def test_unsupported_graph_still_gets_the_pytorch_reference_row(fake_torch):
+def test_unsupported_graph_does_not_allocate_reference_inputs(fake_torch):
     fake_torch.discover_error = UnsupportedGraphError("nothing applies")
 
     graph, _ = _validate()
 
     assert graph.status == "no_engines"
-    assert [(r.runtime, r.role, r.engine_id, r.verdict) for r in graph.results] == [
-        ("pytorch", "reference", None, "reference")
-    ]
-    assert graph.results[0].ootb.gpu_kernel_stats is not None
+    assert graph.results == []
+    assert graph.input_fingerprint is None
 
 
 def _varlen_graph(sources=("q", "kv")):
@@ -1063,7 +1061,7 @@ def test_graph_level_failure_sets_error_without_rows(fake, monkeypatch, patch, e
         def fail(*args, **kwargs):
             raise ValueError("bad dims")
 
-        monkeypatch.setattr(suite_runner, "generate_input_data", fail)
+        monkeypatch.setattr(suite_runner, "make_input_spec", fail)
 
     graph, _ = _run()
 
@@ -1719,6 +1717,12 @@ def test_profiling_runs_after_teardown_with_the_rows_payload(fake, monkeypatch):
 
     def run_profiling_passes(**kw):
         fake.events.append("profile")
+        from dnn_benchmarking.execution.buffer_manager import load_input_spec
+
+        spec = load_input_spec(
+            [], kw["seed"], {}, "centered", kw.pop("input_spec_path")
+        )
+        assert spec.seed == 7
         calls.append(kw)
         return {"perf": {"cycles": kw["engine_name"]}}
 
@@ -2046,7 +2050,10 @@ class TestPytorchRuntime:
     ):
         rows = []
 
-        def run_pytorch_tuned(*, row, graph_path, graph_json, graph_name, config):
+        def run_pytorch_tuned(
+            *, row, graph_path, graph_json, graph_name, config, input_spec_path
+        ):
+            assert input_spec_path.is_file()
             fake_torch.events.append("pytorch_tuned")
             rows.append((row, graph_path))
 

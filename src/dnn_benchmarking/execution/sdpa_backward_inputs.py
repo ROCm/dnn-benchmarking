@@ -374,3 +374,133 @@ def set_sdpa_backward_inputs(
             input_data[info.uid] = round_to(
                 d_out.astype(np.float32) * np.float32(d_out_scale), info
             )
+
+
+_FORWARD_INPUTS = ("q", "k", "v", "o", "do", "stats")
+
+
+def backward_input_nodes(graph, uids):
+    for node in (graph or {}).get("nodes") or ():
+        if node.get("type") != "SdpaBackwardAttributes":
+            continue
+        operands = {name: _uid(node, f"{name}_tensor_uid") for name in _FORWARD_INPUTS}
+        if all(uid in uids for uid in operands.values()):
+            yield node, operands
+
+
+def set_sdpa_backward_device_inputs(graph, infos, spec, view):
+    import torch
+
+    by_uid = {t.uid: t for t in infos}
+    uids = spec.controls.keys() | spec.draws.keys()
+    for node, t in backward_input_nodes(graph, uids):
+        try:
+            band = sdpa_band(node)
+        except ValueError:
+            continue
+        q_dims = by_uid[t["q"]].dims
+        k_dims = by_uid[t["k"]].dims
+        v_dims = by_uid[t["v"]].dims
+        batch, heads, q_len, _ = q_dims
+        kv_len, v_dim = k_dims[2], v_dims[3]
+        for name, expected in (
+            ("o", [batch, heads, q_len, v_dim]),
+            ("do", [batch, heads, q_len, v_dim]),
+            ("stats", [batch, heads, q_len, 1]),
+        ):
+            info = by_uid[t[name]]
+            if info.dims != expected:
+                raise ValueError(
+                    f"SDPA backward {name} tensor {info.uid} has dims {info.dims}; the forward gives {expected}"
+                )
+        lengths = _lengths(node, graph, spec.controls)
+        pairs = (
+            list(zip(*lengths)) if lengths is not None else [(q_len, kv_len)] * batch
+        )
+        scale = _scale(node, spec.controls)
+        slopes = alibi_slopes(heads) if node_param(node, "alibi_mask") else None
+        mask_uid = _uid(node, "attn_mask_tensor_uid")
+        mask = view(mask_uid) if mask_uid in uids else None
+        dv_max = 0.0
+        with torch.no_grad():
+            for b, (lq, lkv) in enumerate(pairs):
+                if lq <= 0:
+                    continue
+                out = view(t["o"], b, lq)
+                stats = view(t["stats"], b, lq)
+                if lkv <= 0:
+                    out.zero_()
+                    stats.zero_()
+                    continue
+                q = view(t["q"], b, lq)
+                k = view(t["k"], b, lkv)
+                v = view(t["v"], b, lkv)
+                d_out = view(t["do"], b, lq)
+                bias = _batch_mask(mask, b, lq, lkv)
+                if bias is not None:
+                    bias = bias.broadcast_to((1, heads, lq, lkv))[0]
+                dv_max = max(
+                    dv_max,
+                    _device_batch(
+                        q, k, v, d_out, out, stats, scale, bias, band, slopes
+                    ),
+                )
+            loss_scale = _d_out_scale(dv_max)
+            if loss_scale > 1:
+                for b, (lq, _) in enumerate(pairs):
+                    if lq <= 0:
+                        continue
+                    d_out = view(t["do"], b, lq)
+                    if d_out.element_size() > 1:
+                        d_out.mul_(loss_scale)
+                    else:
+                        for head in d_out:
+                            for rows in head.split(max(1, (1 << 20) // v_dim)):
+                                rows.copy_(rows.float().mul_(loss_scale))
+        if q_dims[0]:
+            target = view(t["q"], 0, 0)
+            if target.is_cuda:
+                torch.cuda.current_stream(target.device).synchronize()
+
+
+def _device_batch(q, k, v, d_out, out, stats, scale, bias, band, slopes):
+    import torch
+
+    heads, lq, _ = q.shape
+    lkv, v_dim = v.shape[1:]
+    q_per_k, q_per_v = heads // k.shape[0], heads // v.shape[0]
+    rows = max(1, _SCORE_BLOCK_ELEMENTS // lkv)
+    left, right, bottom_right = band
+    offset = lkv - lq if bottom_right else 0
+    keys = torch.arange(lkv, device=q.device)
+    dv = torch.empty((lkv, v_dim), dtype=torch.float32, device=q.device)
+    peak = 0.0
+    for h in range(heads):
+        if h % q_per_k == 0:
+            k_t = k[h // q_per_k].float().T
+        if h % q_per_v == 0:
+            v_h = v[h // q_per_v].float()
+            dv.zero_()
+        for start in range(0, lq, rows):
+            end = min(start + rows, lq)
+            scores = (q[h, start:end].float() @ k_t).mul_(scale)
+            if bias is not None:
+                scores.add_(bias[h, start:end].float())
+            if left is not None or right is not None or slopes is not None:
+                query = torch.arange(start, end, device=q.device)[:, None]
+                if slopes is not None:
+                    scores.add_((keys - query).to(torch.float32).mul_(float(slopes[h])))
+                if left is not None:
+                    scores.masked_fill_(keys <= query + offset - left, float("-inf"))
+                if right is not None:
+                    scores.masked_fill_(keys > query + offset + right, float("-inf"))
+            lse = scores.logsumexp(dim=-1, keepdim=True)
+            lse = torch.where(lse.isfinite(), lse, 0.0)
+            scores.sub_(lse).exp_()
+            out[h, start:end].copy_(scores @ v_h)
+            stats[h, start:end].copy_(lse)
+            dv.addmm_(scores.T, d_out[h, start:end].float())
+            del scores
+        if (h + 1) % q_per_v == 0:
+            peak = max(peak, float(dv.abs().amax()))
+    return peak

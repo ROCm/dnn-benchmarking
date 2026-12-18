@@ -74,7 +74,7 @@ class PyTorchWorker:
         config: SuiteConfig,
         *,
         expected_fingerprint: str | None = None,
-        inputs_path: Path | None = None,
+        input_spec_path: Path | None = None,
         dump: Any = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
@@ -96,8 +96,8 @@ class PyTorchWorker:
                     "sdpa_backend": config.pytorch_sdpa_backend.value,
                     "fa_library": config.pytorch_rocm_fa_library,
                     "expected_fingerprint": expected_fingerprint,
-                    "inputs_path": (
-                        str(inputs_path) if inputs_path is not None else None
+                    "input_spec_path": (
+                        str(input_spec_path) if input_spec_path is not None else None
                     ),
                 },
                 self.timeout,
@@ -114,9 +114,6 @@ class PyTorchWorker:
                     )
                     for uid, precision in refs.items()
                 }
-            if response.pop("inputs", False):
-                with np.load(inputs_path, allow_pickle=False) as arrays:
-                    response["input_data"] = {int(uid): arrays[uid] for uid in arrays}
             if response.get("failure") is not None:
                 response["failure"] = CorrectnessResult(**response["failure"])
             return response
