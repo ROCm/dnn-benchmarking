@@ -103,6 +103,29 @@ def test_reference_transfer_only_stages_host_fallbacks(enabled, routes):
                     assert imported[uid].host_data().item() == uid
 
 
+def test_mapped_host_reference_releases_file_after_another_cleanup_fails(tmp_path):
+    path = tmp_path / "ref_7.npy"
+    np.save(path, np.array([42.0]))
+    failure = RuntimeError("another reference failed to close")
+
+    def fail_close():
+        raise failure
+
+    with pytest.raises(RuntimeError) as caught, ExitStack() as stack:
+        refs = reference_transfer.open_references(
+            stack, tmp_path, {"7": {"precision": "float64"}}, mmap_mode="r"
+        )
+        ref = refs[7]
+        data = ref.data
+        assert data.item() == 42.0
+        stack.callback(fail_close)
+
+    assert caught.value is failure
+    assert ref.data is None
+    assert data._mmap.closed
+    path.unlink()
+
+
 @settings(derandomize=True)
 @given(
     st.lists(
@@ -197,14 +220,14 @@ def test_tuned_child_retries_open_failure_with_host_references(tmp_path, monkeyp
                 (tmp_path / "failure.json").touch()
                 raise
             assert not (tmp_path / "failure.json").exists()
-            return validation.references[7]
+            ref = validation.references[7]
+            return ref.precision, ref.host_data().item()
 
     result = tuned_validation.run_with_references(
         run, tmp_path, ValidationConfig(provider="pytorch"), refs, (), "failure.json"
     )
     assert attempts == [False, True]
-    assert result.precision == "float64"
-    assert result.host_data().item() == 42.0
+    assert result == ("float64", 42.0)
 
 
 @settings(derandomize=True)

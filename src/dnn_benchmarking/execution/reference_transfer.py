@@ -69,10 +69,10 @@ def open_references(stack, root, specs, *, host=False, mmap_mode=None):
             ref = SharedReference(None, uid, tensor, precision, ipc)
             stack.callback(setattr, ref, "device_data", None)
         else:
-            ref = ReferenceOutput(
-                np.load(_path(root, uid), allow_pickle=False, mmap_mode=mmap_mode),
-                uid,
-                precision=precision,
-            )
+            data = np.load(_path(root, uid), allow_pickle=False, mmap_mode=mmap_mode)
+            ref = ReferenceOutput(data, uid, precision=precision)
+            if isinstance(data, np.memmap):
+                stack.callback(data._mmap.close)
+                stack.callback(setattr, ref, "data", None)
         outputs[uid] = ref
     return outputs
