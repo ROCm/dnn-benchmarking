@@ -14,6 +14,7 @@ import numpy as np
 from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionState, kept_state, work_dir
 from ..config.benchmark_config import RuntimeName, SuiteConfig
+from ..metrics._diagnostic import warn_once
 from ..reporting.statistics import BenchmarkStats, TimingInfo
 from ..reporting.suite_results import (
     CorrectnessResult,
@@ -23,7 +24,7 @@ from ..reporting.suite_results import (
 from .gpu_ipc import IpcUnavailable
 from .reference_transfer import open_references
 from .timing import release_flush_buffers
-from .worker_process import WorkerProcess
+from .worker_process import WorkerError, WorkerProcess
 
 
 def isolate_pytorch(runtimes: tuple[RuntimeName, ...], uses_pytorch: bool) -> bool:
@@ -139,7 +140,12 @@ class PyTorchWorker:
     def release_references(self) -> None:
         if self._exports_active:
             self._close_reference_views()
-            self.process.request({"op": "release_references"}, self.timeout)
+            try:
+                self.process.request_if_running(
+                    {"op": "release_references"}, self.timeout
+                )
+            except WorkerError as e:
+                warn_once("worker", f"PyTorch reference release failed: {e}")
 
     def close(self) -> None:
         self.process.close()

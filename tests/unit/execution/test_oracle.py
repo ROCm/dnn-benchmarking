@@ -8,14 +8,13 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from dnn_benchmarking.cli import hipdnn_tuned_child
+from dnn_benchmarking.cli import cudnn_tuned_child, hipdnn_tuned_child
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.config.benchmark_config import (
@@ -25,12 +24,13 @@ from dnn_benchmarking.config.benchmark_config import (
     ValidationConfig,
 )
 from dnn_benchmarking.execution import oracle as oracle_mod
-from dnn_benchmarking.execution import timing
+from dnn_benchmarking.execution import pytorch_buffer_manager, timing, tuned_validation
 from dnn_benchmarking.execution.timing import (
     STALL_RERUN_REASON,
     Measurement,
     StallFallbackError,
 )
+from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.graph.tensor_info import TensorInfo
 from dnn_benchmarking.reporting.statistics import BenchmarkStats, TimingInfo
 from dnn_benchmarking.reporting.suite_results import (
@@ -99,6 +99,7 @@ class _Fake:
         self.outputs = {}  # uid -> output; the others are ``output``
         self.graph = {"nodes": []}
         self.tensor_infos = [OUT]
+        self.controls = {}
         self.prepare_error = None
         self.benchmark_error = None
         self.calls = []  # (call, engine_id, knobs) in order
@@ -182,7 +183,7 @@ def fake(monkeypatch):
 
     def load_input_spec(tensor_infos, seed, graph_json, recipe, path):
         f.seeds.append(seed)
-        return SimpleNamespace(controls={})
+        return SimpleNamespace(controls=f.controls)
 
     def run_capped(argv, timeout_s, env=None):
         """The child script, in this process, with the env the parent built."""
@@ -395,6 +396,148 @@ def test_tuned_child_validates_zeroed_outputs_without_saving_them(fake, tmp_path
     assert row.oracle.correctness.tolerance_match
 
 
+@pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])
+def test_tuned_result_without_required_verdict_is_an_oracle_error(
+    runtime, tmp_path, monkeypatch
+):
+    def run_capped(argv, timeout_s, **kwargs):
+        root = Path(argv[argv.index("--out-dir") + 1])
+        result = {
+            "measurement": dataclasses.asdict(_m([0.5])),
+            "build_ms": 3.0,
+            "workspace_bytes": 4096,
+            "tuning_available": True,
+            "selection": {},
+            "correctness": None,
+        }
+        (root / oracle_mod.RESULT_FILE).write_text(json.dumps(result))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
+    if runtime == "hipdnn":
+        row = _run(tmp_path, refs=_zero_reference())
+    else:
+        row = ProviderEngineResult("cudnn", None, "success")
+        oracle_mod.run_cudnn_tuned(
+            row=row,
+            graph_path=tmp_path / "g.json",
+            config=_config(),
+            reference_outputs=_zero_reference(),
+            validate_philox=None,
+            rotate_count=1,
+        )
+
+    assert row.oracle is None
+    assert row.oracle_error.startswith("RuntimeError:")
+    assert row.status == "success"
+
+
+def _fail_reference_close(monkeypatch, reason):
+    open_references = tuned_validation.open_references
+
+    def fail_close():
+        raise RuntimeError(reason)
+
+    def open_with_failing_close(stack, *args, **kwargs):
+        stack.callback(fail_close)
+        return open_references(stack, *args, **kwargs)
+
+    monkeypatch.setattr(tuned_validation, "open_references", open_with_failing_close)
+
+
+def test_tuned_hipdnn_keeps_verdict_if_reference_close_fails(
+    fake, tmp_path, monkeypatch, capsys
+):
+    _fail_reference_close(monkeypatch, "hipDNN reference close failure")
+
+    row = _run(tmp_path, refs=_zero_reference())
+
+    assert row.oracle_error is None
+    assert row.oracle.correctness.passed
+    assert "hipDNN reference close failure" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "final_matches", [True, False], ids=["close-error", "mismatch"]
+)
+def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
+    fake, tmp_path, monkeypatch, capsys, final_matches
+):
+    frontend = SimpleNamespace(create_handle=object, destroy_handle=lambda handle: None)
+    buffer = None
+
+    class Buffers(hipdnn_tuned_child.BufferManager):
+        def __init__(self, infos, device):
+            nonlocal buffer
+            super().__init__(infos, device)
+            self.output = np.empty(2, np.float32)
+            buffer = self
+
+        def get_tensors(self):
+            return {OUT.uid: self.output}
+
+        def zero_outputs(self, nan_uids=()):
+            self.output.fill(0)
+
+        def get_output_data(self, uid):
+            return self.output
+
+    class Executor:
+        device = "cuda"
+        build_time_ms = 3.0
+        workspace_size = 4096
+        selection = {"search_timing_mode": "staged", "candidates_timed": 2}
+
+        def __init__(self, graph, policy, frontend, handle):
+            self.execution_value = 1
+
+        def tune(self, load_ring, *, rotated_bytes, validate):
+            load_ring()
+            assert validate()
+
+        def benchmark(self, *, tensors_ring, rotated_bytes):
+            buffer.output.fill(99)
+            self.execution_value = 1 if final_matches else 2
+            return _m([0.5])
+
+        def execute_once(self):
+            buffer.output += self.execution_value
+
+        def capture_dispatch(self):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned"]}
+
+    def run_capped(argv, timeout_s):
+        root = Path(argv[argv.index("--out-dir") + 1])
+        code = cudnn_tuned_child.main(argv[3:])
+        assert not list(root.glob("output_*.npy"))
+        return SimpleNamespace(returncode=code, stdout="", stderr="")
+
+    for name in ("GraphLoader", "load_input_spec"):
+        monkeypatch.setattr(cudnn_tuned_child, name, getattr(hipdnn_tuned_child, name))
+    monkeypatch.setattr(cudnn_tuned_child, "require_cuda_frontend", lambda: frontend)
+    monkeypatch.setattr(cudnn_tuned_child, "CudnnExecutor", Executor)
+    monkeypatch.setattr(pytorch_buffer_manager, "PyTorchCudaBufferManager", Buffers)
+    monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
+    if final_matches:
+        _fail_reference_close(monkeypatch, "cuDNN reference close failure")
+
+    row = ProviderEngineResult("cudnn", None, "success")
+    oracle_mod.run_cudnn_tuned(
+        row=row,
+        graph_path=tmp_path / "g.json",
+        config=_config(),
+        reference_outputs={OUT.uid: ReferenceOutput(np.ones(2, np.float32), OUT.uid)},
+        validate_philox=None,
+        rotate_count=1,
+    )
+
+    assert row.oracle_error is None
+    assert row.oracle.correctness.tolerance_match is final_matches
+    assert row.oracle.correctness.n_mismatch == (0 if final_matches else 2)
+    if final_matches:
+        assert "cuDNN reference close failure" in capsys.readouterr().err
+
+
 def test_no_references_means_no_tuned_validation(fake, tmp_path):
     row = _run(tmp_path)
 
@@ -404,9 +547,36 @@ def test_no_references_means_no_tuned_validation(fake, tmp_path):
 
 @pytest.mark.parametrize("sign", [-1, 1])
 def test_tuned_validation_matches_infinities_in_sdpa_stats(fake, tmp_path, sign):
-    fake.output = np.full(2, sign * np.inf, np.float32)
-    refs = {1: ReferenceOutput(data=np.full(2, -np.inf, np.float32), tensor_uid=1)}
-    fake.tensor_infos = [replace(OUT, matching_infinities=True)]
+    dims = [1, 1, 2, 1]
+    fake.graph = {
+        "nodes": [
+            {
+                "type": "SdpaAttributes",
+                "inputs": {
+                    "q_tensor_uid": 1,
+                    "k_tensor_uid": 2,
+                    "v_tensor_uid": 3,
+                    "seq_len_q_tensor_uid": 6,
+                    "seq_len_kv_tensor_uid": 7,
+                },
+                "outputs": {"o_tensor_uid": 4, "stats_tensor_uid": 5},
+            }
+        ],
+        "tensors": [
+            {"uid": uid, "dims": dims, "strides": [2, 2, 1, 1], "data_type": "float"}
+            for uid in range(1, 6)
+        ]
+        + [
+            {"uid": uid, "dims": [1], "strides": [1], "data_type": "int32"}
+            for uid in (6, 7)
+        ],
+    }
+    fake.tensor_infos = GraphLoader().extract_tensor_info(fake.graph)
+    fake.controls = {uid: np.array([1], np.int32) for uid in (6, 7)}
+    out = np.zeros(dims, np.float32)
+    stats = np.array([0, -np.inf], np.float32).reshape(dims)
+    fake.outputs = {4: out, 5: np.array([0, sign * np.inf], np.float32).reshape(dims)}
+    refs = {4: ReferenceOutput(out, 4), 5: ReferenceOutput(stats, 5)}
 
     row = _run(tmp_path, refs=refs)
 

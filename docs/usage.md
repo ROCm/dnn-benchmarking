@@ -558,7 +558,9 @@ combination. Each candidate gets warmups and five timed samples. When a
 reference is available, the child tries candidates in median-time order
 and selects the first whose outputs pass the reference check. Otherwise,
 the lowest median wins. The child measures the winner again with the full
-timing policy and saves its outputs for the parent to validate.
+timing policy. The child validates non-Philox outputs and returns the
+verdict to the parent. For Philox dropout, the parent validates the saved
+outputs.
 
 To benchmark both runtimes without correctness checks, use
 `--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
@@ -1047,6 +1049,10 @@ shared views and releases the references after each graph. If IPC is not
 available, the tool transfers references in NumPy files. If GPU comparison
 runs out of memory, the tool compares on the host. Set
 `DNN_BENCH_DISABLE_GPU_IPC=1` to use the file transfer path.
+If IPC is disabled, unavailable on the platform, or cannot export any
+reference, the PyTorch worker returns host references. The OOTB hipDNN
+run then uses `hipdnn.DeviceBuffer` instead of PyTorch `cuda` storage.
+Graphs that need GPU input generation can still use PyTorch storage.
 
 A tuned build prepares every candidate that the provider can sample, so it is
 usually slower than the OOTB build. Providers that support the knob (today the

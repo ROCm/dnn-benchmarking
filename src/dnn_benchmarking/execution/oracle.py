@@ -243,7 +243,9 @@ def run_hipdnn_tuned(
                 dispatch=result.get("dispatch"),
             )
             _set_throughputs(oracle, row)
-            _set_tuned_correctness(oracle, result, validate_philox, out_dir)
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
             if oracle.correctness is not None and oracle.correctness.explicitly_failed:
                 warn_once(
                     "oracle_correctness",
@@ -259,9 +261,11 @@ def run_hipdnn_tuned(
     _record_tuned_dispatch_warning(row, result)
 
 
-def _set_tuned_correctness(oracle, result, validate_philox, out_dir):
+def _set_tuned_correctness(oracle, result, reference_outputs, validate_philox, out_dir):
     if result.get("correctness") is not None:
         oracle.correctness = CorrectnessResult(**result["correctness"])
+    elif reference_outputs is not None:
+        raise RuntimeError("tuned child returned no verdict")
     elif validate_philox is not None:
         oracle.correctness = validate_philox(_SavedOutputs(out_dir))
 
@@ -393,7 +397,9 @@ def run_cudnn_tuned(
                 selection=result["selection"],
             )
             _set_throughputs(oracle, row)
-            _set_tuned_correctness(oracle, result, validate_philox, out_dir)
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
             row.oracle = oracle
             _record_tuned_dispatch_warning(row, result)
         except StallFallbackError:

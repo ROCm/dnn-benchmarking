@@ -143,6 +143,7 @@ def test_worker_never_releases_an_export_with_open_views(operations):
 
         patch.setattr(reference_transfer, "open_tensor", open_ipc)
         patch.setattr(worker.process, "request", request)
+        patch.setattr(worker.process, "request_if_running", request)
         for op in operations:
             if op == "exit":
                 break
@@ -225,5 +226,5 @@ def test_tuned_child_retries_open_failure_with_host_references(tmp_path, monkeyp
 def test_tuned_verdict_retains_every_field_over_json(verdict):
     result = json.loads(json.dumps({"correctness": asdict(verdict)}))
     oracle = OracleResult(tuning_available=True)
-    _set_tuned_correctness(oracle, result, None, None)
+    _set_tuned_correctness(oracle, result, {}, None, None)
     assert oracle.correctness == verdict

@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 
 from ..config.benchmark_config import SuiteConfig, ValidationConfig
+from ..metrics._diagnostic import warn_once
 from .correctness import check_correctness
 from .gpu_ipc import IpcUnavailable
 from .reference_transfer import open_references, save_host_references, stage_references
@@ -40,14 +41,23 @@ class TunedValidation:
         )
 
 
+def _close_reference_views(views):
+    try:
+        views.close()
+    except Exception as exc:
+        warn_once("oracle", f"tuned child could not close GPU reference views: {exc}")
+
+
 def load_validation(stack, root):
     manifest = root / _VALIDATION_FILE
     if not manifest.is_file():
         return None
     data = json.loads(manifest.read_text())
     config = SuiteConfig(validation=ValidationConfig(**data["validation"]))
+    views = ExitStack()
+    stack.callback(_close_reference_views, views)
     try:
-        refs = open_references(stack, root, data["outputs"], mmap_mode="r")
+        refs = open_references(views, root, data["outputs"], mmap_mode="r")
     except IpcUnavailable as exc:
         raise ReferenceIpcUnavailable(str(exc)) from exc
     return TunedValidation(config, refs)
