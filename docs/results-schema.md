@@ -66,7 +66,7 @@ the keys below.
 | `timing_block` | int | `--timing-block`. `1` = one launch per sample; `N > 1` = rocKE block timing. |
 | `seed` | int | Input data seed. |
 | `input_recipe` | string | `--input-recipe` (`centered`, `llm`, `heavy_tail`, `legacy`, or `zeros`); `synthetic` for the built-in generator. |
-| `input_recipe_version` | int | Version of the input-generation recipe implementation. |
+| `input_recipe_version` | int | Input generator version. Version 2 uses Philox and encoded recipe tables for graph files. `synthetic` keeps version 1. |
 | `knobs` | object or null | Explicit `--knob` settings applied to hipDNN engines, or `null`. |
 | `engine_knobs` | array of object or null entries, or null | TOML `[[engines]].knobs` maps in `engine_filter` order after glob expansion. `null` when no entry supplies knobs. CLI `knobs` override these maps by key. |
 | `sweep_knobs` | bool | `--sweep-knobs`. |
@@ -149,10 +149,10 @@ The writer recalculates the summary from `graphs`. The row counts include
 | `graph_path` | string or null | Path of the graph file; `null` for built-in synthetic graphs. |
 | `operation` | string or null | Built-in synthetic operation. `null` for graph files. |
 | `status` | string | `ok`, `no_engines` (no engine applies to the graph) or `error` (graph-level failure). |
-| `error` | string or null | Graph-level failure, as `ExceptionType: message`. A failure before any row runs has the prefix `Engine discovery failed: ` or `Input data generation failed: `. |
+| `error` | string or null | Graph-level failure, as `ExceptionType: message`. Discovery failures start with `Engine discovery failed: `. Input specification failures start with `Input data generation failed: `. A failure to fill a row's buffers is recorded on that row, not on the graph. |
 | `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, the unsupported tensor data type, or why the tool cannot serve the layout of a variable-length or ragged SDPA graph (the message names the tensor). The console shows `no engines applicable: <message>`. |
-| `input_fingerprint` | string or null | First 12 hex characters of the SHA-256 over the input recipe, version, seed, and generated input tensors (hashes full tensors up to 64 KiB and samples head, strided, and tail slices for larger tensors). `null` when inputs are unavailable on the host. |
-| `results` | array | One [row](#row) per engine or reference. Empty when `status` is `error`. When `status` is `no_engines` it has no engine rows, but it holds the `reference` row when `--validate pytorch` ran and PyTorch supports the graph. An SDPA forward graph with Philox dropout has no `reference` row, so with `no_engines` its `results` is empty (see [SDPA dropout](usage.md#sdpa-dropout)). |
+| `input_fingerprint` | string or null | First 12 hexadecimal characters of SHA-256. Version 2 hashes the recipe, version, seed, tensor layout, control values, and generated input samples. It hashes up to 12 KiB of encoded values per data tensor: up to 4 KiB each from the beginning, at regular intervals, and from the end. It does not hash the computed SDPA backward O, `stats`, or dO scale. `null` if the run does not form an input specification. |
+| `results` | array | One [row](#row) per attempted engine or reference. With `--validate pytorch`, the benchmark attempts a PyTorch reference even if no engine accepts the graph. Graphs that need a separate reference for each engine's `rng_dump` have no shared reference row. A graph-level failure before row execution can leave the array empty. |
 
 ### graph_id
 
@@ -540,12 +540,10 @@ A `.csv` path writes one line per row with these columns (`ROW_COLUMNS`):
 | `max_abs_diff` | `row.ootb.correctness.max_abs_diff` |
 | `message` | `row.message` |
 
-A graph with no rows (status `error`, or `no_engines` without `--validate`)
-gives one line. That line has the graph status in `status`, and the graph
-`error` or `message` in `message`. A `no_engines` graph with `--validate
-pytorch` gives only its `reference` row when PyTorch supports the graph; the
-graph status is then not in the CSV. When PyTorch does not support it, the
-graph has no rows and gives the one status line.
+A graph with no rows gives one line. That line has the graph status in
+`status` and the graph `error` or `message` in `message`.
+If no engine accepts a graph and the benchmark attempts a PyTorch reference,
+the CSV has only the `reference` row. It does not include the graph status.
 
 `dnn-benchmark compare` reads JSON only. It stops with exit code 2 on a CSV
 file.

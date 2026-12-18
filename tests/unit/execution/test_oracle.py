@@ -144,7 +144,7 @@ def fake(monkeypatch):
             f.calls.append(("execute_once", None, None))
 
     class BufferManager:
-        def __init__(self, tensor_infos):
+        def __init__(self, tensor_infos, device=None):
             self.written = False
 
         def __enter__(self):
@@ -181,9 +181,9 @@ def fake(monkeypatch):
         def extract_tensor_info(self, graph_json):
             return list(f.tensor_infos)
 
-    def generate_input_data(tensor_infos, seed, graph_json):
+    def load_input_spec(tensor_infos, seed, graph_json, recipe, path):
         f.seeds.append(seed)
-        return {}
+        return SimpleNamespace(controls={})
 
     def run_capped(argv, timeout_s, env=None):
         """The child script, in this process, with the env the parent built."""
@@ -201,7 +201,7 @@ def fake(monkeypatch):
     monkeypatch.setattr(child, "Executor", Executor)
     monkeypatch.setattr(child, "BufferManager", BufferManager)
     monkeypatch.setattr(child, "GraphLoader", Loader)
-    monkeypatch.setattr(child, "generate_input_data", generate_input_data)
+    monkeypatch.setattr(child, "load_input_spec", load_input_spec)
     monkeypatch.setattr(child, "initialize_pip_rocm_runtime", lambda: None)
     monkeypatch.setattr(
         child, "set_plugin_path", lambda hipdnn, path: f.plugin_paths.append(path)

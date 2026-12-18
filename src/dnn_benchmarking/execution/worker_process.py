@@ -14,7 +14,7 @@ from queue import Empty, Queue
 from threading import Thread
 from typing import Any, TextIO
 
-from ..common.exceptions import UnsupportedGraphError
+from ..common.exceptions import InputGenerationError, UnsupportedGraphError
 from ..metrics._subprocess import _kill_tree
 from .timing import StallFallbackError
 
@@ -112,6 +112,8 @@ class WorkerProcess:
             raise
         if response.get("stall"):
             raise StallFallbackError(response["stall"])
+        if "input_error" in response:
+            raise InputGenerationError(response["input_error"])
         if "unsupported" in response:
             raise UnsupportedGraphError(response["unsupported"])
         if response.get("error"):
@@ -156,6 +158,8 @@ def serve(dispatch: Callable[[dict[str, Any]], dict[str, Any]], reply: TextIO) -
             encoded = json.dumps(dispatch(json.loads(line)))
         except StallFallbackError as e:
             encoded = json.dumps({"stall": str(e)})
+        except InputGenerationError as e:
+            encoded = json.dumps({"input_error": str(e)})
         except UnsupportedGraphError as e:
             encoded = json.dumps({"unsupported": str(e)})
         except Exception as e:

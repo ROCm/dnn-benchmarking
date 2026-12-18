@@ -894,7 +894,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
         default=False,
         help=argparse.SUPPRESS,
     )
-    parser.add_argument("--internal-inputs", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--internal-input-spec", type=Path, help=argparse.SUPPRESS)
     # Hidden: typed knob dict passed as JSON to --internal-profiling-run so
     # string/bool/int/float types never mutate through K=V text re-parsing.
     parser.add_argument(

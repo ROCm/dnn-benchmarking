@@ -166,7 +166,7 @@ class RtcCompiler:
             b"--std=c++14", f"--gpu-architecture={arch}".encode()
         )
         program = _P()
-        _call(self.create, ct.byref(program), source, b"synthetic.cu", 0, None, None)
+        _call(self.create, ct.byref(program), source, b"kernel.cu", 0, None, None)
         try:
             status = self.compile_program(program, len(options), options)
             if status:
@@ -181,7 +181,7 @@ class RtcCompiler:
 
 
 class NativeDriver:
-    def __init__(self, lib, compiler, stack):
+    def __init__(self, lib, compiler, stack, stream=None):
         self.compiler = compiler
         self.is_hip = compiler.name == "hiprtc"
         self.timer = "hip" if self.is_hip else "cuda"
@@ -191,15 +191,17 @@ class NativeDriver:
         if self.is_hip:
             self._init_hip()
         else:
-            self._init_cuda(stack)
+            self._init_cuda(stack, use_current=stream is not None)
         p = self.pointer
         self._stream_sync = self._bind("StreamSynchronize", _P)
-        stream_destroy = self._bind(
-            "StreamDestroy" if self.is_hip else "StreamDestroy_v2", _P
-        )
-        stream_create = "StreamCreateWithFlags" if self.is_hip else "StreamCreate"
-        self.stream = _output(self._bind(stream_create, _PP, _U), _P, 1)
-        stack.callback(_call, stream_destroy, self.stream)
+        self.stream = stream
+        if stream is None:
+            stream_destroy = self._bind(
+                "StreamDestroy" if self.is_hip else "StreamDestroy_v2", _P
+            )
+            stream_create = "StreamCreateWithFlags" if self.is_hip else "StreamCreate"
+            self.stream = _output(self._bind(stream_create, _PP, _U), _P, 1)
+            stack.callback(_call, stream_destroy, self.stream)
         self._module_load = (
             self._bind("ModuleLoadData", _PP, _P)
             if self.is_hip
@@ -221,6 +223,18 @@ class NativeDriver:
         self._free = self._bind("Free" if self.is_hip else "MemFree_v2", p)
         self._memset = self._bind(
             "MemsetAsync" if self.is_hip else "MemsetD32Async", p, _U, _Z, _P
+        )
+        self._upload = self._bind(
+            "Memcpy" if self.is_hip else "MemcpyHtoD_v2",
+            p,
+            _P,
+            _Z,
+            *([_I] if self.is_hip else []),
+        )
+        self._zero_bytes = (
+            self._memset
+            if self.is_hip
+            else self._bind("MemsetD8Async", p, ct.c_ubyte, _Z, _P)
         )
         self._mem_info = self._bind(
             "MemGetInfo" if self.is_hip else "MemGetInfo_v2", _PZ, _PZ
@@ -268,9 +282,13 @@ class NativeDriver:
             self.gate_ticks = 0
         self.can_gate = self.gate_ticks > 0
 
-    def _init_cuda(self, stack):
+    def _init_cuda(self, stack, *, use_current):
         _call(self._bind("Init", _U), 0)
-        device = _output(self._bind("DeviceGet", _PI, _I), _I, 0)
+        current = _output(self._bind("CtxGetCurrent", _PP), _P) if use_current else None
+        if current:
+            device = _output(self._bind("CtxGetDevice", _PI), _I)
+        else:
+            device = _output(self._bind("DeviceGet", _PI, _I), _I, 0)
         name = ct.create_string_buffer(256)
         _call(self._bind("DeviceGetName", _P, _I, _I), name, len(name), device)
         self.model = name.value.decode(errors="replace")
@@ -280,6 +298,8 @@ class NativeDriver:
         )
         self.arch = f"compute_{major}{minor}"
         self.can_gate = major >= 7 and bool(mapped)
+        if current:
+            return
         ctx = _output(self._bind("DevicePrimaryCtxRetain", _PP, _I), _P, device)
         stack.callback(_call, self._bind("DevicePrimaryCtxRelease_v2", _I), device)
         _call(self._bind("CtxPushCurrent_v2", _P), ctx)
@@ -310,8 +330,22 @@ class NativeDriver:
         stack.callback(_call, self._free, address)
         return address
 
+    def upload(self, array, stack):
+        address = self.alloc(array.nbytes, stack)
+        _call(
+            self._upload,
+            address,
+            array.ctypes.data,
+            array.nbytes,
+            *((1,) if self.is_hip else ()),
+        )
+        return address
+
     def memset_zero(self, address, size):
         _call(self._memset, address, 0, size if self.is_hip else size // 4, self.stream)
+
+    def clear(self, address, size):
+        _call(self._zero_bytes, address, 0, size, self.stream)
 
     def free_bytes(self):
         free, total = _Z(), _Z()
@@ -405,26 +439,30 @@ class _NativeGate:
             self._pending = False
 
 
-def open_driver(resources):
+class DriverUnavailable(ExecutionError):
+    pass
+
+
+def open_driver(resources, *, backend=None, stream=None):
     from contextlib import ExitStack
 
     errors = []
-    for backend, driver, paths, rtc_paths in (
+    for rtc, driver, paths, rtc_paths in (
         ("hiprtc", "amdhip64", _rocm_paths("amdhip64"), _rocm_paths("hiprtc")),
         ("nvrtc", "cuda", ("libcuda.so.1",), _nvrtc_paths()),
     ):
+        if backend is not None and rtc != backend:
+            continue
         library_name = driver
         with ExitStack() as stack:
             try:
                 lib = _load(driver, *paths)
                 library_name = getattr(lib, "_name", driver)
-                compiler = RtcCompiler(backend, _load(backend, *rtc_paths))
-                session = NativeDriver(lib, compiler, stack)
+                compiler = RtcCompiler(rtc, _load(rtc, *rtc_paths))
+                session = NativeDriver(lib, compiler, stack, stream)
             except (OSError, AttributeError, ExecutionError) as exc:
-                errors.append(f"{backend} ({library_name}): {exc}")
+                errors.append(f"{rtc} ({library_name}): {exc}")
             else:
                 resources.enter_context(stack.pop_all())
                 return session
-    raise ExecutionError(
-        "synthetic runtime needs HIPRTC or NVRTC: " + "; ".join(errors)
-    )
+    raise DriverUnavailable("needs HIPRTC or NVRTC: " + "; ".join(errors))

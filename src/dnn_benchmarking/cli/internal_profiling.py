@@ -26,11 +26,13 @@ import json
 import sys
 from pathlib import Path
 
-import numpy as np
-
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import TimingPolicy
-from ..execution.buffer_manager import BufferManager, generate_input_data
+from ..execution.buffer_manager import (
+    BufferManager,
+    hipdnn_input_device,
+    load_input_spec,
+)
 from ..execution.executor import Executor
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import device_sync
@@ -88,21 +90,22 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
         else:
             knobs = getattr(args, "knob", None)
         executor.prepare(handle, engine_id=engine_id, knobs=knobs)
-        # sequence lengths need valid integers, not uniform noise.
         recipe = getattr(args, "input_recipe", "centered")
-        if getattr(args, "internal_inputs", None) is not None:
-            with np.load(args.internal_inputs, allow_pickle=False) as arrays:
-                input_data = {int(uid): arrays[uid] for uid in arrays}
-        elif recipe == "centered":
-            input_data = generate_input_data(tensor_infos, args.seed, graph_json)
-        else:
-            input_data = generate_input_data(
-                tensor_infos, args.seed, graph_json, recipe=recipe
-            )
-        tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+        input_data = load_input_spec(
+            tensor_infos,
+            args.seed,
+            graph_json,
+            recipe,
+            getattr(args, "internal_input_spec", None),
+        )
+        tensor_infos = resolve_varlen_layouts(
+            tensor_infos, graph_json, input_data.controls
+        )
+        device = hipdnn_input_device(input_data)
         with ExitStack() as stack:
             bms = [
-                stack.enter_context(BufferManager(tensor_infos)) for _ in range(n_rot)
+                stack.enter_context(BufferManager(tensor_infos, device=device))
+                for _ in range(n_rot)
             ]
             for bm in bms:
                 bm.allocate_all()

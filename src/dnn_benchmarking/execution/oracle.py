@@ -190,7 +190,7 @@ def run_hipdnn_tuned(
     config: SuiteConfig,
     validate: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int = 1,
-    inputs_path: Optional[Path] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> None:
     """Time the engine's tuned plan in a child; attach it as ``row.oracle``.
 
@@ -213,8 +213,8 @@ def run_hipdnn_tuned(
             child_extra: Dict[str, Any] = {}
             if rotate_count > 1:
                 child_extra["rotate_count"] = rotate_count
-            if inputs_path is not None:
-                child_extra["inputs_path"] = inputs_path
+            if input_spec_path is not None:
+                child_extra["input_spec_path"] = input_spec_path
             if row.knobs:
                 child_extra["knobs"] = row.knobs
             result = _run_hipdnn_tuned_child(
@@ -274,7 +274,7 @@ def _run_hipdnn_tuned_child(
     save_outputs: bool,
     *,
     rotate_count: int = 1,
-    inputs_path: Optional[Path] = None,
+    input_spec_path: Optional[Path] = None,
     knobs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run ``cli/hipdnn_tuned_child.py``; return its ``result.json``.
@@ -299,8 +299,8 @@ def _run_hipdnn_tuned_child(
         rotate_count=rotate_count,
         knobs=knobs,
     )
-    if inputs_path is not None:
-        argv += ["--inputs", str(inputs_path)]
+    if input_spec_path is not None:
+        argv += ["--input-spec", str(input_spec_path)]
     try:
         proc = run_capped(argv, timeout_s, env=_hipdnn_tuned_env(config, out_dir))
     except subprocess.TimeoutExpired:
@@ -329,6 +329,7 @@ def run_cudnn_tuned(
     validate: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int,
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> None:
     """Attach one independently measured cuDNN tuning winner."""
     with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
@@ -353,6 +354,8 @@ def run_cudnn_tuned(
                 "--rotate-count",
                 str(rotate_count),
             ]
+            if input_spec_path is not None:
+                argv += ["--input-spec", str(input_spec_path)]
             if validate is not None:
                 argv.append("--save-outputs")
             if reference_outputs:
@@ -477,7 +480,7 @@ def _run_pytorch_tuned_child(
     config: SuiteConfig,
     *,
     rotate_count: Optional[int] = None,
-    inputs_path: Optional[Path] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Time tuned PyTorch in a fresh process and return its result row.
 
@@ -499,8 +502,8 @@ def _run_pytorch_tuned_child(
         argv = _pytorch_tuned_argv(
             graph_path, config, output, rotate_count=rotate_count
         )
-        if inputs_path is not None:
-            argv += ["--internal-inputs", str(inputs_path)]
+        if input_spec_path is not None:
+            argv += ["--internal-input-spec", str(input_spec_path)]
         try:
             proc = run_capped(
                 argv,
@@ -551,7 +554,7 @@ def run_pytorch_tuned(
     graph_name: str,
     config: SuiteConfig,
     rotate_count: Optional[int] = None,
-    inputs_path: Optional[Path] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> None:
     """Attach a tuned PyTorch run as ``row.oracle``; never fails the row.
 
@@ -569,7 +572,9 @@ def run_pytorch_tuned(
             ``row.oracle_error``.
     """
     try:
-        extra = {"inputs_path": inputs_path} if inputs_path is not None else {}
+        extra = (
+            {"input_spec_path": input_spec_path} if input_spec_path is not None else {}
+        )
         child = _run_pytorch_tuned_child(
             graph_path, config, rotate_count=rotate_count, **extra
         )

@@ -126,7 +126,7 @@ def run_suite_cli(
         reporter.error(str(e))
         return 2
     if tuned_child:
-        config.tuned_child_inputs = getattr(args, "internal_inputs", None)
+        config.tuned_child_input_spec = getattr(args, "internal_input_spec", None)
     if (
         config.oracle
         and RuntimeName.HIPDNN in config.runtimes

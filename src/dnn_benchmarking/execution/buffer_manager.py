@@ -11,8 +11,12 @@ graph type, and are encoded to raw words only when written to device storage.
 
 import functools
 import hashlib
+import json
 import math
 import struct
+import sys
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import warnings
 from typing import Any, Collection, Dict, Iterator, List, Optional, Set, Tuple
 
@@ -20,12 +24,23 @@ import numpy as np
 
 from ..common.blocks import iter_blocks
 from ..common.dtypes import DType
-from ..common.exceptions import ExecutionError, UnsupportedGraphError
+from ..common.exceptions import (
+    ExecutionError,
+    InputGenerationError,
+    UnsupportedGraphError,
+)
 from ..config.benchmark_config import INPUT_RECIPE_CHOICES, INPUT_RECIPE_VERSION
 from ..graph.loader import tensor_data_type
 from ..graph.tensor_info import TensorInfo
 from ..graph.varlen import sdpa_operands
-from .sdpa_backward_inputs import set_sdpa_backward_inputs
+from .gpu_input_fill import GpuInputFill
+from .input_layout import fill_regions, logical_indices
+from .philox import TABLE_SIZE, philox_word
+from .sdpa_backward_inputs import (
+    backward_input_nodes,
+    set_sdpa_backward_device_inputs,
+    set_sdpa_backward_inputs,
+)
 from .sdpa_dropout import read_dropout
 from .varlen_inputs import generate_varlen_inputs
 
@@ -361,15 +376,6 @@ def _generate_dropout_input(
     """
     dims = list(tensor_info.dims)
     dtype = tensor_info.dtype
-
-    if role == "mask":
-        # Draw one block at a time, so no full-size float32 draw exists.
-        data = np.empty(dims, dtype=dtype.numpy)
-        for index in iter_blocks(data.shape):
-            draw = rng.random(data[index].shape, dtype=np.float32)
-            data[index] = draw < np.float32(keep)
-        return data
-
     if role in ("seed", "offset"):
         high = 1
         if dtype.numpy.kind in "iu":
@@ -722,23 +728,36 @@ def _draw_float_block(
     )
 
 
-def input_fingerprint(input_data: Dict[int, np.ndarray], recipe: str, seed: int) -> str:
-    """Deterministic 12-hex SHA-256 fingerprint of generated graph inputs."""
+def input_fingerprint(spec: "InputSpec", tensor_infos: List[TensorInfo]) -> str:
     h = hashlib.sha256()
-    h.update(f"v{INPUT_RECIPE_VERSION}:{recipe}:{seed}".encode("utf-8"))
-    for uid in sorted(input_data):
-        arr = np.asarray(input_data[uid])
-        h.update(f"|{uid}:{arr.shape}:{arr.dtype.str}:".encode("utf-8"))
-        flat = np.ascontiguousarray(arr).reshape(-1)
-        nbytes = flat.nbytes
-        if nbytes <= 65536:
-            h.update(flat.tobytes())
+    h.update(f"v{INPUT_RECIPE_VERSION}:{spec.recipe}:{spec.seed}".encode())
+    for uid, data in sorted(spec.controls.items()):
+        h.update(f"|{uid}:{data.shape}:{data.dtype.str}:".encode())
+        h.update(data.tobytes())
+    for info in sorted(tensor_infos, key=lambda tensor: tensor.uid):
+        if info.uid not in spec.draws:
+            continue
+        h.update(f"|{info.uid}:{info.dims}:{info.strides}:{info.dtype.name}:".encode())
+        size = info.num_elements * info.element_size
+        if size == 0:
+            continue
+        count = min(size, 4096)
+        if size <= 3 * count:
+            addresses = np.arange(size, dtype=np.uint64)
         else:
-            raw = flat.view(np.uint8)
-            step = max(1, nbytes // 4096)
-            h.update(raw[:4096].tobytes())
-            h.update(raw[::step][:4096].tobytes())
-            h.update(raw[-4096:].tobytes())
+            offsets = np.arange(count, dtype=np.uint64)
+            addresses = np.concatenate(
+                (offsets, offsets * (size // count), offsets + (size - count))
+            )
+        positions = logical_indices(info, addresses // info.element_size)
+        table = spec.table(info)
+        words = _sample_words(table, spec.seed, info.uid, positions)
+        byte_indices = (addresses % info.element_size).astype(np.intp)
+        h.update(
+            words.view(np.uint8)
+            .reshape(-1, info.element_size)[np.arange(len(words)), byte_indices]
+            .tobytes()
+        )
     return h.hexdigest()[:12]
 
 
@@ -763,100 +782,261 @@ def generate_input_data(
     recipe: str = "centered",
     use_torch: bool = True,
 ) -> Dict[int, np.ndarray]:
-    """Generate one graph-scoped logical input map.
+    spec = make_input_spec(tensor_infos, seed, graph_json, recipe=recipe)
+    return spec.host_data(tensor_infos, graph_json, use_torch=use_torch)
 
-    Returned arrays are dense logical ndarrays keyed by tensor UID, consumed
-    by both hipDNN buffers and reference providers. The default ``centered``
-    recipe fills unconstrained floating-point operands from seeded ``N(0, 1)``
-    (signed ``U[-1, 1)`` for fp16-output convolutions, ``N(0, d^-0.25)`` for
-    SDPA Q/K, ``U[0, 1)`` for SDPA V and fp32/fp64 convolutions) and keeps
-    positive-only normalization variance/scale inputs strictly positive in
-    ``U[0.5, 1.5)``. Use ``recipe="legacy"`` for the historical ``U[0, 1)``
-    distribution, ``"llm"`` for heavy-tailed model-like fills, ``"heavy_tail"``
-    for an outlier stress mixture, or ``"zeros"`` for diagnostic zero inputs.
 
-    ``graph_json`` selects the signed convolution operands and the SDPA
-    tensors with invariants random data cannot satisfy. Lengths and offset
-    tables come from :func:`generate_varlen_inputs`, which uses its own random
-    stream, so the float values do not change. Page tables come from
-    :func:`_generate_paged_input`. It also makes the O and stats inputs of an
-    SDPA backward node the exact forward outputs of its Q, K and V (see
-    :mod:`.sdpa_backward_inputs`). Dropout inputs get a 0/1 mask and scales
-    that agree with one keep rate, and nonzero seed and offset values (see
-    :func:`_generate_dropout_input`). The dropout inputs draw from their own
-    generator, spawned from ``seed``, so they do not change the values of the
-    other inputs.
+@dataclass(frozen=True)
+class _Draw:
+    role: str
+    signed_conv: bool = False
+    fp32_conv: bool = False
+    head_dim: int = 1
+    keep: float = 1.0
 
-    Raises:
-        ValueError: A ``dropout_scale`` value gives a keep rate outside (0, 1].
-    """
+
+@functools.lru_cache(maxsize=None)
+def _recipe_table(recipe: str, draw: _Draw, dtype: DType) -> np.ndarray:
+    n = 1 if recipe == "zeros" else TABLE_SIZE
+    if draw.role == "mask":
+        values = np.arange(n) < round(draw.keep * n)
+    elif dtype.numpy.kind in "iub":
+        values = np.zeros(n, dtype=dtype.numpy)
+    else:
+        values = _draw_float_block(
+            np.random.Generator(np.random.PCG64(0)),
+            (n,),
+            recipe=recipe,
+            role=draw.role,
+            is_signed_conv=draw.signed_conv,
+            is_fp32_conv=draw.fp32_conv,
+            head_dim=draw.head_dim,
+            dtype=dtype,
+        )
+    table = _encode(values, dtype)
+    table.flags.writeable = False
+    return table
+
+
+def _sample_words(table, seed, uid, positions):
+    if table.size == 1:
+        return np.full(positions.shape, table[0], dtype=table.dtype)
+    return table[philox_word(seed, uid, positions) & (table.size - 1)]
+
+
+@dataclass
+class InputSpec:
+    seed: int
+    recipe: str
+    controls: Dict[int, np.ndarray]
+    draws: Dict[int, _Draw]
+    graph: Optional[Dict[str, Any]]
+
+    def table(self, info):
+        return _recipe_table(self.recipe, self.draws[info.uid], info.dtype)
+
+    @property
+    def backward(self):
+        uids = self.controls.keys() | self.draws.keys()
+        return next(backward_input_nodes(self.graph, uids), None) is not None
+
+    def logical(self, info):
+        table = self.table(info)
+        data = np.empty(info.dims, dtype=info.dtype.numpy)
+        flat = data.reshape(-1)
+        for start in range(0, flat.size, 1 << 18):
+            end = min(start + (1 << 18), flat.size)
+            indices = logical_indices(info, np.arange(start, end, dtype=np.uint64))
+            flat[start:end] = _decode(
+                _sample_words(table, self.seed, info.uid, indices), info.dtype
+            )
+        return data
+
+    def words(self, info, *, logical=False):
+        table = self.table(info)
+        dims, strides = info.dims, info.logical_strides
+        size = (
+            1 + sum((dim - 1) * stride for dim, stride in zip(dims, strides))
+            if logical and strides and info.num_elements
+            else info.num_elements if logical else info.storage_elements
+        )
+        storage = np.empty(size, dtype=table.dtype)
+        for region, clear in fill_regions(info, logical=logical):
+            if clear:
+                storage[: region.count].fill(0)
+                continue
+            for start in range(0, region.count, 1 << 18):
+                end = min(start + (1 << 18), region.count)
+                dst, src = region.offsets(np.arange(start, end, dtype=np.uint64))
+                storage[dst] = _sample_words(table, self.seed, info.uid, src)
+        return storage
+
+    def host_data(self, tensor_infos, graph_json, *, use_torch=True):
+        data = dict(self.controls)
+        data.update(
+            (info.uid, self.logical(info))
+            for info in tensor_infos
+            if info.uid in self.draws
+        )
+        set_sdpa_backward_inputs(
+            graph_json, tensor_infos, data, _rounded, use_torch=use_torch
+        )
+        return data
+
+    def fill_storage(
+        self, infos, backend, write, pointer, *, logical=False, view=None, stream=None
+    ):
+        try:
+            with ExitStack() as stack:
+                host_backward = (
+                    self.host_data(infos, self.graph, use_torch=False)
+                    if self.backward and view is None
+                    else None
+                )
+                native = (
+                    GpuInputFill.open(stack, backend, stream=stream)
+                    if backend and self.draws and host_backward is None
+                    else None
+                )
+                try:
+                    for info in infos:
+                        if (
+                            info.is_virtual
+                            or info.is_output
+                            or info.is_pass_by_value
+                            or not info.num_elements
+                        ):
+                            continue
+                        uid = info.uid
+                        if uid in self.controls or host_backward is not None:
+                            source = (
+                                self.controls
+                                if host_backward is None
+                                else host_backward
+                            )
+                            layout = (
+                                replace(
+                                    info,
+                                    strides=info.logical_strides,
+                                    varlen=None,
+                                    ragged_offset_tensor_uid=None,
+                                )
+                                if logical and info.is_ragged
+                                else info
+                            )
+                            write(info, _encode_to_storage(source[uid], layout))
+                        elif native is None:
+                            write(info, self.words(info, logical=logical))
+                        else:
+                            native.fill(
+                                info,
+                                pointer(uid),
+                                self.seed,
+                                self.table(info),
+                                logical=logical,
+                            )
+                finally:
+                    if native is not None:
+                        native.synchronize()
+            if self.backward and view is not None:
+                set_sdpa_backward_device_inputs(self.graph, infos, self, view)
+        except (UnsupportedGraphError, MemoryError):
+            raise
+        except Exception as error:
+            cuda = getattr(sys.modules.get("torch"), "cuda", None)
+            if isinstance(error, getattr(cuda, "OutOfMemoryError", ())):
+                raise
+            raise InputGenerationError(f"{type(error).__name__}: {error}") from error
+
+    def payload(self):
+        return {
+            "seed": self.seed,
+            "recipe": self.recipe,
+            "version": INPUT_RECIPE_VERSION,
+            "controls": {
+                str(uid): [data.dtype.str, data.shape, data.tobytes().hex()]
+                for uid, data in self.controls.items()
+            },
+        }
+
+
+def make_input_spec(
+    tensor_infos, seed, graph_json=None, *, recipe="centered", payload=None
+):
+    if payload is not None and (
+        payload["version"],
+        payload["recipe"],
+        payload["seed"],
+    ) != (INPUT_RECIPE_VERSION, recipe, seed):
+        raise ValueError("Child input specification does not match the input recipe")
     if recipe not in INPUT_RECIPE_CHOICES:
         raise ValueError(
             f"Unknown input recipe {recipe!r}; expected one of: {', '.join(INPUT_RECIPE_CHOICES)}"
         )
-    rng = np.random.default_rng(seed)
-    input_data: Dict[int, np.ndarray] = {}
     page_tables = _page_table_uids(graph_json)
     dropout_roles = _dropout_input_roles(graph_json)
-    dropout_keep = _dropout_keep_rate(tensor_infos, dropout_roles)
+    keep = _dropout_keep_rate(tensor_infos, dropout_roles)
     dropout_rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
-    signed_uids = _signed_input_uids(graph_json)
-    fp32_conv_uids = _fp32_conv_input_uids(graph_json)
+    signed = _signed_input_uids(graph_json)
+    fp32 = _fp32_conv_input_uids(graph_json)
     roles = _tensor_roles(graph_json)
-    varlen_values = generate_varlen_inputs(graph_json, tensor_infos, seed)
+    if payload is None:
+        controls = generate_varlen_inputs(graph_json, tensor_infos, seed)
+    else:
+        controls = {
+            int(uid): np.frombuffer(bytes.fromhex(raw), dtype=dtype)
+            .reshape(shape)
+            .copy()
+            for uid, (dtype, shape, raw) in payload["controls"].items()
+        }
     num_pages = _paged_metadata(graph_json) if page_tables else 0
-
-    for tensor_info in tensor_infos:
-        if tensor_info.is_output or tensor_info.is_virtual:
+    draws = {}
+    for info in tensor_infos:
+        if info.is_output or info.is_virtual or info.uid in controls:
             continue
-        dtype = tensor_info.dtype
-
-        if tensor_info.is_pass_by_value:
-            input_data[tensor_info.uid] = np.asarray(
-                [tensor_info.value], dtype=dtype.numpy
-            )
-            continue
-
-        dropout_role = dropout_roles.get(tensor_info.uid)
-        if tensor_info.uid in varlen_values:
-            input_data[tensor_info.uid] = varlen_values[tensor_info.uid]
-        elif tensor_info.uid in page_tables:
-            input_data[tensor_info.uid] = _generate_paged_input(tensor_info, num_pages)
+        uid = info.uid
+        dropout_role = dropout_roles.get(uid)
+        role = roles.get(uid, "activation")
+        if info.is_pass_by_value:
+            controls[uid] = np.asarray([info.value], dtype=info.dtype.numpy)
+        elif uid in page_tables:
+            controls[uid] = _generate_paged_input(info, num_pages)
+        elif dropout_role == "mask":
+            draws[uid] = _Draw("mask", keep=1.0 if recipe == "zeros" else keep)
         elif dropout_role is not None:
-            input_data[tensor_info.uid] = _generate_dropout_input(
-                tensor_info, dropout_role, dropout_keep, dropout_rng
+            controls[uid] = _generate_dropout_input(
+                info, dropout_role, 1.0 if recipe == "zeros" else keep, dropout_rng
             )
-        elif dtype.numpy.kind in "iub":
-            # ponytail: zeros are safe for index/offset tensors (no OOB reads);
-            # per-role structured generation (e.g. MoE offsets) is the upgrade path.
-            input_data[tensor_info.uid] = np.zeros(tensor_info.dims, dtype=dtype.numpy)
         else:
-            # Draw and round one block at a time straight into the result, so
-            # no full-size float32 draw or conversion temporary exists. The
-            # blocks are drawn in C order, so the values match one full draw.
-            role = roles.get(tensor_info.uid, "activation")
-            is_signed = tensor_info.uid in signed_uids
-            is_fp32_conv = tensor_info.uid in fp32_conv_uids
-            head_dim = tensor_info.dims[-1] if tensor_info.dims else 1
-            data = np.empty(tensor_info.dims, dtype=dtype.numpy)
-            for index in iter_blocks(data.shape):
-                block = _draw_float_block(
-                    rng,
-                    data[index].shape,
-                    recipe=recipe,
-                    role=role,
-                    is_signed_conv=is_signed,
-                    is_fp32_conv=is_fp32_conv,
-                    head_dim=head_dim,
-                    dtype=dtype,
+            dim = (
+                info.dims[-1]
+                if info.dims and recipe == "centered" and role == "sdpa_qk"
+                else 1
+            )
+            draws[uid] = _Draw(role, uid in signed, uid in fp32, dim)
+            if info.num_elements == 1:
+                controls[uid] = InputSpec(seed, recipe, {}, draws, graph_json).logical(
+                    info
                 )
-                data[index] = _decode(_encode(block, dtype), dtype)
-            input_data[tensor_info.uid] = data
+                del draws[uid]
+    return InputSpec(seed, recipe, controls, draws, graph_json)
 
-    set_sdpa_backward_inputs(
-        graph_json, tensor_infos, input_data, _rounded, use_torch=use_torch
+
+def load_input_spec(tensor_infos, seed, graph, recipe, path):
+    payload = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+    return make_input_spec(tensor_infos, seed, graph, recipe=recipe, payload=payload)
+
+
+def hipdnn_input_device(spec):
+    if not isinstance(spec, InputSpec) or not spec.backward:
+        return None
+    from ..common import torch_support
+
+    return (
+        "cuda"
+        if torch_support.is_rocm_build() and torch_support.gpu_available()
+        else None
     )
-    return input_data
 
 
 def _rounded(values: np.ndarray, tensor_info: TensorInfo) -> np.ndarray:
@@ -963,7 +1143,7 @@ class BufferManager:
             source = torch.frombuffer(storage, dtype=torch.uint8)
         buffer.copy_(source)
 
-    def load_input_data(self, input_data: Dict[int, np.ndarray]) -> None:
+    def load_input_data(self, input_data: Dict[int, np.ndarray] | InputSpec) -> None:
         """Copy pre-generated graph input data into device buffers.
 
         Input generation and host-to-device copies are intentionally separate
@@ -976,6 +1156,9 @@ class BufferManager:
         """
         if not self._buffers:
             raise ExecutionError("Buffers not allocated. Call allocate_all() first.")
+        if isinstance(input_data, InputSpec):
+            self._load_spec(input_data)
+            return
 
         for tensor_info in self._tensor_infos:
             if (
@@ -992,6 +1175,52 @@ class BufferManager:
             buffer = self._buffers.get(tensor_info.uid)
             if buffer is not None:
                 self._write_storage(buffer, _encode_to_storage(data, tensor_info))
+
+    def _load_spec(self, spec):
+        def write(info, words):
+            self._write_storage(self._buffers[info.uid], words)
+
+        if self._device is None:
+            spec.fill_storage(
+                self._tensor_infos,
+                "hiprtc",
+                write,
+                lambda uid: self._buffers[uid].ptr(),
+            )
+            return
+        import torch
+
+        with torch.cuda.device(self._device):
+            spec.fill_storage(
+                self._tensor_infos,
+                "hiprtc",
+                write,
+                lambda uid: self._buffers[uid].data_ptr(),
+                view=self._input_view,
+                stream=torch.cuda.current_stream(self._device).cuda_stream,
+            )
+
+    def _input_view(self, uid, batch=None, length=None):
+        info = self._tensor_info_by_uid[uid]
+        dtype = info.dtype.torch_dtype()
+        if info.is_pass_by_value:
+            import torch
+
+            return torch.as_tensor(info.value, dtype=dtype, device=self._device)
+        typed = self._buffers[uid].view(dtype)
+        layout = info.varlen
+        if batch is not None and info.is_ragged:
+            return typed.as_strided(
+                (info.dims[1], length, info.dims[3]),
+                info.strides[1:],
+                storage_offset=layout.starts[batch],
+            )
+        tensor = (
+            typed.as_strided(info.dims, info.strides)
+            if info.strides
+            else typed.reshape(info.dims)
+        )
+        return tensor if batch is None else tensor[batch, :, :length]
 
     def zero_outputs(self, nan_uids: Collection[int] = ()) -> None:
         """Zero output tensor buffers.

@@ -863,18 +863,79 @@ def test_unsupported_graph_has_no_engines_and_keeps_the_reason(fake):
     assert graph.status == "no_engines"
     assert graph.results == [] and graph.error is None
     assert graph.message == "nothing applies"
+    assert graph.input_fingerprint is None
 
 
-def test_unsupported_graph_still_gets_the_pytorch_reference_row(fake_torch):
-    fake_torch.discover_error = UnsupportedGraphError("nothing applies")
+def test_no_engines_still_records_the_timed_reference(fake_torch):
+    fake_torch.discovered = []
 
     graph, _ = _validate()
 
     assert graph.status == "no_engines"
-    assert [(r.runtime, r.role, r.engine_id, r.verdict) for r in graph.results] == [
-        ("pytorch", "reference", None, "reference")
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+
+
+def test_all_engine_plans_skipped_still_record_the_timed_reference(fake_torch):
+    fake_torch.prepare_errors = {
+        engine_id: UnsupportedGraphError("plan unsupported")
+        for engine_id in fake_torch.discovered
+    }
+
+    graph, _ = _validate()
+
+    reference, *engines = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+    assert [(row.engine_id, row.status) for row in engines] == [
+        (1, "skipped"),
+        (2, "skipped"),
     ]
-    assert graph.results[0].ootb.gpu_kernel_stats is not None
+
+
+@pytest.mark.parametrize(
+    "failure, status",
+    [
+        ("RuntimeError", "error"),
+        ("MemoryError", "error"),
+        ("OutOfMemoryError", "error"),
+        ("UnsupportedGraphError", "skipped"),
+    ],
+)
+def test_later_input_fill_error_preserves_timed_rows(
+    fake_torch, monkeypatch, failure, status
+):
+    from torch.cuda import OutOfMemoryError
+
+    exception = {
+        "RuntimeError": RuntimeError,
+        "MemoryError": MemoryError,
+        "OutOfMemoryError": OutOfMemoryError,
+        "UnsupportedGraphError": UnsupportedGraphError,
+    }[failure]
+
+    def write(info, storage):
+        if fake_torch.current_engine == 1:
+            raise exception("cannot write input")
+
+    def load_input_data(self, spec):
+        spec.fill_storage(TENSORS, None, write, None)
+
+    monkeypatch.setattr(suite_runner.BufferManager, "load_input_data", load_input_data)
+
+    graph, _ = _validate()
+
+    assert graph.status == "ok"
+    reference, first, second = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+    assert (first.engine_id, first.verdict) == (1, "passed")
+    assert first.ootb.gpu_kernel_stats.median_ms > 0
+    assert (second.engine_id, second.status) == (2, status)
+    if status == "error":
+        reported_type = "InputGenerationError" if failure == "RuntimeError" else failure
+        assert second.error_message.startswith(f"{reported_type}:")
 
 
 def _varlen_graph(sources=("q", "kv")):
@@ -1063,7 +1124,7 @@ def test_graph_level_failure_sets_error_without_rows(fake, monkeypatch, patch, e
         def fail(*args, **kwargs):
             raise ValueError("bad dims")
 
-        monkeypatch.setattr(suite_runner, "generate_input_data", fail)
+        monkeypatch.setattr(suite_runner, "make_input_spec", fail)
 
     graph, _ = _run()
 
@@ -1719,6 +1780,12 @@ def test_profiling_runs_after_teardown_with_the_rows_payload(fake, monkeypatch):
 
     def run_profiling_passes(**kw):
         fake.events.append("profile")
+        from dnn_benchmarking.execution.buffer_manager import load_input_spec
+
+        spec = load_input_spec(
+            [], kw["seed"], {}, "centered", kw.pop("input_spec_path")
+        )
+        assert spec.seed == 7
         calls.append(kw)
         return {"perf": {"cycles": kw["engine_name"]}}
 
@@ -2046,7 +2113,10 @@ class TestPytorchRuntime:
     ):
         rows = []
 
-        def run_pytorch_tuned(*, row, graph_path, graph_json, graph_name, config):
+        def run_pytorch_tuned(
+            *, row, graph_path, graph_json, graph_name, config, input_spec_path
+        ):
+            assert input_spec_path.is_file()
             fake_torch.events.append("pytorch_tuned")
             rows.append((row, graph_path))
 
@@ -2276,7 +2346,9 @@ def test_rocke_without_any_kernel_names_both_reasons(fake_rocke):
 
     graph = _run_rocke()
 
-    assert (graph.status, graph.results) == ("no_engines", [])
+    assert graph.status == "no_engines"
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
     assert graph.message == (
         "no hipDNN-shipped rocKE variant matches; rocKE auto dispatch: causal-only"
     )
@@ -2845,7 +2917,7 @@ def test_aiter_rows_auto_runs_only_aiters_own_selection(fake_aiter):
     ]
 
 
-def test_aiter_without_a_problem_adds_no_rows(fake_aiter, monkeypatch):
+def test_aiter_without_a_problem_records_only_the_reference(fake_aiter, monkeypatch):
     def unsupported(graph, infos):
         raise UnsupportedGraphError("AITER runtime needs 4-D Q/K/V/O tensors")
 
@@ -2853,5 +2925,7 @@ def test_aiter_without_a_problem_adds_no_rows(fake_aiter, monkeypatch):
 
     graph = _run_aiter()
 
-    assert (graph.status, graph.results) == ("no_engines", [])
+    assert graph.status == "no_engines"
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
     assert graph.message == "AITER runtime needs 4-D Q/K/V/O tensors"

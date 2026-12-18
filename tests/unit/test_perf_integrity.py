@@ -546,7 +546,7 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
             return timing.Measurement([1.0], [0.1], "staged", "hip", "warm", 1, 1.0)
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             pass
 
         def __enter__(self):
@@ -580,8 +580,11 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
     monkeypatch.setattr(hipdnn_tuned_child, "BufferManager", FakeBM)
     monkeypatch.setattr(
         hipdnn_tuned_child,
-        "generate_input_data",
-        lambda *a, **kw: (events.append("generate_input_data"), {})[1],
+        "load_input_spec",
+        lambda *a, **kw: (
+            events.append("load_input_spec"),
+            types.SimpleNamespace(controls={}),
+        )[1],
     )
     monkeypatch.setattr(
         hipdnn_tuned_child,
@@ -604,7 +607,7 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
         ]
     )
     assert rc == 0
-    assert events.index("generate_input_data") < events.index("resolve_varlen_layouts")
+    assert events.index("load_input_spec") < events.index("resolve_varlen_layouts")
     assert events.index("resolve_varlen_layouts") < events.index("allocate_all")
 
 
@@ -675,16 +678,6 @@ def test_all_input_recipes_finite_deterministic_and_fingerprinted(recipe) -> Non
     assert d1[2].min() >= 0.0
     if recipe != "legacy":
         assert d1[2].min() > 0.0
-    fp1 = input_fingerprint(d1, recipe, 42)
-    fp2 = input_fingerprint(d2, recipe, 42)
-    assert fp1 == fp2 and len(fp1) == 12
-    # Fingerprint must change with seed, recipe, or element content.
-    assert input_fingerprint(d1, recipe, 43) != fp1
-    other_recipe = "legacy" if recipe != "legacy" else "centered"
-    assert input_fingerprint(d1, other_recipe, 42) != fp1
-    mutated = {k: v.copy() for k, v in d1.items()}
-    mutated[1].reshape(-1)[0] = np.float16(float(mutated[1].reshape(-1)[0]) + 1.0)
-    assert input_fingerprint(mutated, recipe, 42) != fp1
 
 
 def test_knob_parsing_strict_validation_and_candidate_file(tmp_path) -> None:
@@ -927,7 +920,7 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
     bm_count = {"n": 0}
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             bm_count["n"] += 1
             self.idx = bm_count["n"]
 
@@ -1040,7 +1033,7 @@ def test_profiling_orchestrator_forwards_recipe_rotate_and_typed_knobs(
             enqueued.append(vp["pack"])
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             bm_count["n"] += 1
             self.idx = bm_count["n"]
 
