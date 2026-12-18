@@ -155,9 +155,12 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
         tensor_infos, args.seed, graph_json, args.input_recipe, args.input_spec
     )
     tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data.controls)
-    device = hipdnn_input_device(input_data)
+    device = (
+        "cuda"
+        if validation is not None and validation.has_device_references
+        else hipdnn_input_device(input_data)
+    )
     n_rot = max(1, int(args.rotate_count))
-    device = "cuda" if validation and validation.has_device_references else None
     with ExitStack() as stack:
         bms = [
             stack.enter_context(BufferManager(tensor_infos, device=device))
