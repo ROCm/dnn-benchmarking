@@ -15,6 +15,7 @@ from threading import Thread
 from typing import Any, TextIO
 
 from ..common.exceptions import InputGenerationError, UnsupportedGraphError
+from ..metrics._diagnostic import warn_once
 from ..metrics._subprocess import _kill_tree
 from .timing import StallFallbackError
 
@@ -26,10 +27,18 @@ class WorkerError(RuntimeError):
 class WorkerProcess:
     """Start on demand, and discard the child on transport failure or timeout."""
 
-    def __init__(self, module: str, label: str, env: Callable[[Path], dict[str, str]]):
+    def __init__(
+        self,
+        module: str,
+        label: str,
+        env: Callable[[Path], dict[str, str]],
+        *,
+        before_stop: Callable[[], None] | None = None,
+    ):
         self._argv = [sys.executable, "-m", "dnn_benchmarking.worker_entry", module]
         self._label = label
         self._env = env
+        self._before_stop = before_stop
         self._root = tempfile.TemporaryDirectory(
             prefix="dnn-bench-worker-", ignore_cleanup_errors=True
         )
@@ -83,13 +92,28 @@ class WorkerProcess:
 
     def request(self, payload: dict[str, Any], timeout_s: int) -> dict[str, Any]:
         """Run one request. Zero disables the timeout."""
+        return self._request(payload, timeout_s)
+
+    def request_if_running(self, payload: dict[str, Any], timeout_s: int) -> None:
+        """Send a request without starting or restarting the child."""
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            self._request(payload, timeout_s, proc)
+
+    def _request(
+        self,
+        payload: dict[str, Any],
+        timeout_s: int,
+        proc: subprocess.Popen[str] | None = None,
+    ) -> dict[str, Any]:
         message = json.dumps(payload) + "\n"
         # Requests carry metadata only. Large tensors travel in files so a
         # request cannot fill a pipe while the parent waits for a reply.
         if len(message.encode("utf-8")) > 4096:
             raise WorkerError(f"{self._label}: request metadata exceeds 4096 bytes")
         try:
-            proc = self._start()
+            if proc is None:
+                proc = self._start()
             proc.stdin.write(message)
             proc.stdin.flush()
             line = self._responses.get(timeout=timeout_s or None)
@@ -123,6 +147,15 @@ class WorkerProcess:
     def _stop(self, *, kill: bool = False) -> None:
         if self._proc is None:
             return
+        try:
+            if self._before_stop is not None:
+                self._before_stop()
+        except Exception as e:
+            warn_once("worker", f"{self._label}: cleanup before shutdown failed: {e}")
+        finally:
+            self._shutdown(kill)
+
+    def _shutdown(self, kill: bool) -> None:
         proc, self._proc = self._proc, None
         try:
             proc.stdin.close()  # EOF tells an idle child to exit.

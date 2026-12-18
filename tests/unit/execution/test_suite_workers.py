@@ -18,6 +18,7 @@ import pytest
 from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import _configure_work_dir
 from dnn_benchmarking.cli.parser import create_parser
+from dnn_benchmarking.cli.suite_runner_cli import _Terminated
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import SuiteConfig
 from dnn_benchmarking.execution import oracle, suite_runner, worker_process
@@ -92,12 +93,17 @@ def reference(ctx):
     ctx.reference_outputs = {2: ReferenceOutput(np.ones(4), 2, precision='float64')}
     return row
 
-def hip_row(args, handle):
+def hip_row(args, handle, validation):
     assert args.engine == 1
     m = record(args.graph.stem, args.timing_policy, 'engine')
-    if args.save_outputs:
-        np.save(hip.output_file(args.out_dir, 2), np.ones(4))
-    return dict(measurement=asdict(m), build_ms=2.5, workspace_bytes=256, tuning_available=True)
+    correctness = None
+    if validation is not None:
+        outputs = types.SimpleNamespace(get_output_data=lambda uid: np.ones(4))
+        loader = hip.GraphLoader()
+        infos = loader.extract_tensor_info(loader.load_json(args.graph))
+        correctness = asdict(validation.check(outputs, infos))
+    return dict(measurement=asdict(m), build_ms=2.5, workspace_bytes=256,
+        tuning_available=True, correctness=correctness)
 
 runner._run_pytorch_row = pt_row
 runner._prepare_references = reference
@@ -185,8 +191,12 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
         if validation:
             ctx.prepare_references()
             assert suite_runner._hipdnn_buffer_device(ctx.reference_outputs) is None
-            row.ootb.correctness = suite_runner._tuned_validator(ctx)(
-                type("Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)})()
+            suite_runner._validate_row(
+                row,
+                ctx,
+                type(
+                    "Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)}
+                )(),
             )
         with log.open("a") as stream:
             stream.write(
@@ -268,7 +278,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             engine_id=1,
             plugin_path=tuned_plugin,
             config=config,
-            validate=None,
+            validate_philox=None,
         )
         assert seed_row.oracle is not None and seed_row.oracle_error is None
         pid, runtime, tuned, _, _, state, prior, _ = json.loads(log.read_text())
@@ -347,7 +357,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
 
 
 @pytest.mark.parametrize("timeout", [False, True], ids=["crash", "timeout"])
-def test_failed_request_restarts_child(tmp_path, monkeypatch, timeout):
+def test_failed_request_restarts_child(monkeypatch, capsys, timeout):
     program = r"""
 import os, sys, time
 from dnn_benchmarking.execution.worker_process import serve
@@ -360,14 +370,21 @@ def dispatch(req):
     return {'pid': os.getpid()}
 serve(dispatch, sys.stdout)
 """
+
+    cleanup_error = f"cleanup after child failure (timeout={timeout})"
+
+    def fail_cleanup():
+        raise RuntimeError(cleanup_error)
+
     worker = worker_process.WorkerProcess(
-        "unused", "test worker", lambda root: dict(os.environ)
+        "unused", "test worker", lambda root: dict(os.environ), before_stop=fail_cleanup
     )
     monkeypatch.setattr(worker, "_argv", [sys.executable, "-c", program])
     try:
         old = worker.request({}, 10)["pid"]
         with pytest.raises(worker_process.WorkerError, match="native failure"):
             worker.request({"fail": True, "hang": timeout}, 1)
+        assert cleanup_error in capsys.readouterr().err
         assert worker.request({}, 10)["pid"] != old
     finally:
         worker.close()
@@ -424,6 +441,43 @@ def main(reply):
         worker._stop()
         assert proc.returncode == 0
         assert "clean EOF" in log.read_text().splitlines()
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, _Terminated])
+def test_failed_shutdown_cleanup_preserves_interruption(
+    worker_module, monkeypatch, interruption
+):
+    module = worker_module(
+        """
+from dnn_benchmarking.execution.worker_process import serve
+
+def main(reply):
+    serve(lambda req: {}, reply)
+"""
+    )
+    original = interruption()
+
+    def interrupt(*args, **kwargs):
+        raise original
+
+    def fail_cleanup():
+        raise RuntimeError("cleanup after interruption")
+
+    worker = worker_process.WorkerProcess(
+        module, "test worker", lambda _: dict(os.environ), before_stop=fail_cleanup
+    )
+    try:
+        worker.request({}, 10)
+        proc = worker._proc
+        monkeypatch.setattr(worker._responses, "get", interrupt)
+
+        with pytest.raises(interruption) as failure:
+            worker.request({}, 10)
+
+        assert failure.value is original
+        assert proc.poll() is not None
     finally:
         worker.close()
 
@@ -518,6 +572,48 @@ main = child.main
     worker.process._argv[-1] = module
     try:
         yield worker, config
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("state", ["not-started", "exited", "release-error"])
+def test_pytorch_reference_release_preserves_worker_state(
+    worker_module, tmp_path, capsys, state
+):
+    module = worker_module(
+        """
+from dnn_benchmarking.execution.worker_process import serve
+
+def dispatch(req):
+    if req["op"] == "release_references":
+        raise RuntimeError("could not free reference")
+    return {"cuda": False}
+
+def main(reply):
+    serve(dispatch, reply)
+"""
+    )
+    config = SuiteConfig(benchmark_work_dir=str(tmp_path), fresh_state=True)
+    worker = PyTorchWorker(config)
+    worker.process._argv[-1] = module
+    closed = []
+    try:
+        if state != "not-started":
+            worker.check(gpu=False, reference=False)
+            if state == "exited":
+                worker.process._proc.kill()
+                worker.process._proc.wait(timeout=10)
+        proc = worker.process._proc
+        worker._exports_active = True
+        worker._reference_views.callback(closed.append, True)
+
+        worker.release_references()
+
+        assert closed == [True]
+        assert worker.process._proc is proc
+        if state == "release-error":
+            assert "could not free reference" in capsys.readouterr().err
+            assert not worker.check(gpu=False, reference=False)
     finally:
         worker.close()
 

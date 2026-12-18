@@ -954,7 +954,9 @@ def _add_hipdnn_oracle(
             engine_id=engine_id,
             plugin_path=plugin_path,
             config=ctx.config,
-            validate=_tuned_validator(ctx),
+            validate_philox=_tuned_philox_validator(ctx),
+            reference_outputs=ctx.reference_outputs,
+            host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
             **oracle_kwargs,
         )
     return row
@@ -1013,17 +1015,9 @@ def _validate_row(
         )
 
 
-def _tuned_validator(
+def _tuned_philox_validator(
     ctx: _GraphContext,
 ) -> Optional[Callable[[Any], CorrectnessResult]]:
-    """How to grade the tuned plan's saved outputs, or None for no grading.
-
-    A Philox graph grades the tuned plan's own dump and output, as for the
-    OOTB row. Its tuned plan is not graded when validation is off, when the
-    graph has no usable reference provider, or when the dump does not fit
-    in host memory. Other graphs compare against the reference outputs when
-    they exist. Without a validator the tuned child saves no outputs.
-    """
     config = ctx.config
     if (
         ctx.philox is not None
@@ -1032,15 +1026,6 @@ def _tuned_validator(
         and _rng_dump_skip_reason(ctx) is None
     ):
         return lambda outputs: _check_philox_outputs(ctx, outputs)
-    reference_outputs = ctx.reference_outputs
-    if reference_outputs is not None:
-        return lambda outputs: check_correctness(
-            outputs,
-            ctx.tensor_infos,
-            reference_outputs,
-            config.validation.provider.value,
-            config,
-        )
     return None
 
 
@@ -1610,12 +1595,17 @@ def _run_graph(
         ctx.input_spec_path = path
         graph.input_fingerprint = ctx.input_fingerprint
         ctx.reference_pending = config.validation.enabled
+        if ctx.reference_pending and pytorch_worker is not None:
+            resources.callback(pytorch_worker.release_references)
     for plan in plans:
         graph.results.extend(plan.rows(ctx))
     if ctx is not None:
         ctx.prepare_references()
         if ctx.reference_row is not None:
             graph.results.insert(0, ctx.reference_row)
+        if pytorch_worker is not None:
+            ctx.reference_outputs = None
+            pytorch_worker.release_references()
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
         modes = {
             plan.timing.mode
@@ -1907,10 +1897,11 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                     row=row,
                     graph_path=ctx.graph_path,
                     config=config,
-                    validate=_tuned_validator(ctx),
+                    validate_philox=_tuned_philox_validator(ctx),
                     rotate_count=row.ootb.timing.rotated_buffers,
                     reference_outputs=ctx.reference_outputs,
                     input_spec_path=ctx.child_input_spec(),
+                    host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
                 )
             return row
 

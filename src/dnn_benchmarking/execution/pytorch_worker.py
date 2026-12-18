@@ -4,6 +4,7 @@
 """Run PyTorch rows and references outside the hipDNN process."""
 
 import tempfile
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -13,15 +14,17 @@ import numpy as np
 from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionState, kept_state, work_dir
 from ..config.benchmark_config import RuntimeName, SuiteConfig
+from ..metrics._diagnostic import warn_once
 from ..reporting.statistics import BenchmarkStats, TimingInfo
 from ..reporting.suite_results import (
     CorrectnessResult,
     PlanResult,
     ProviderEngineResult,
 )
-from ..validation import ReferenceOutput
+from .gpu_ipc import IpcUnavailable
+from .reference_transfer import open_references
 from .timing import release_flush_buffers
-from .worker_process import WorkerProcess
+from .worker_process import WorkerError, WorkerProcess
 
 
 def isolate_pytorch(runtimes: tuple[RuntimeName, ...], uses_pytorch: bool) -> bool:
@@ -54,10 +57,13 @@ class PyTorchWorker:
         def env(root: Path) -> dict[str, str]:
             return {**profiler_child_env(), **_ootb_state(config, root).env()}
 
+        self._reference_views = ExitStack()
+        self._exports_active = False
         self.process = WorkerProcess(
             "dnn_benchmarking.cli.pytorch_worker_child",
             "OOTB PyTorch worker",
             env,
+            before_stop=self._close_reference_views,
         )
         self.timeout = config.oracle_timeout_s
 
@@ -78,6 +84,8 @@ class PyTorchWorker:
         dump: Any = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
+        if op in {"reference", "philox"}:
+            self.release_references()
         release_flush_buffers()
         with tempfile.TemporaryDirectory(dir=self.process.root) as directory:
             root = Path(directory)
@@ -106,17 +114,38 @@ class PyTorchWorker:
                 response["row"] = row_from_worker(response["row"])
             refs = response.pop("references", None)
             if refs is not None:
-                response["outputs"] = {
-                    int(uid): ReferenceOutput(
-                        data=np.load(root / f"ref_{uid}.npy", allow_pickle=False),
-                        tensor_uid=int(uid),
-                        precision=precision,
-                    )
-                    for uid, precision in refs.items()
-                }
+                response["outputs"] = self._receive_references(root, refs)
             if response.get("failure") is not None:
                 response["failure"] = CorrectnessResult(**response["failure"])
             return response
+
+    def _receive_references(self, root, specs):
+        self._exports_active = any("ipc" in spec for spec in specs.values())
+        try:
+            return open_references(self._reference_views, root, specs)
+        except IpcUnavailable:
+            self._reference_views.close()
+            try:
+                self.process.request(
+                    {"op": "host_references", "root": str(root)}, self.timeout
+                )
+                return open_references(self._reference_views, root, specs, host=True)
+            finally:
+                self.release_references()
+
+    def _close_reference_views(self) -> None:
+        self._exports_active = False
+        self._reference_views.close()
+
+    def release_references(self) -> None:
+        if self._exports_active:
+            self._close_reference_views()
+            try:
+                self.process.request_if_running(
+                    {"op": "release_references"}, self.timeout
+                )
+            except WorkerError as e:
+                warn_once("worker", f"PyTorch reference release failed: {e}")
 
     def close(self) -> None:
         self.process.close()

@@ -15,7 +15,7 @@ import sys
 import tempfile
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 import numpy as np
 
@@ -40,6 +40,7 @@ from .timing import (
     StallFallbackError,
     release_flush_buffers,
 )
+from .tuned_validation import IPC_FAILURE, ReferenceIpcUnavailable, run_with_references
 
 #: hipDNN knob that makes a provider sample its candidate kernels on the first
 #: execute() and keep the fastest (kernel ingestor, MIOpen).
@@ -64,11 +65,6 @@ _PYTORCH_TUNABLE_OPS = frozenset(
 def output_file(out_dir: Path, uid: int) -> Path:
     """Path of a child's saved output tensor ``uid``."""
     return out_dir / f"output_{uid}.npy"
-
-
-def reference_file(out_dir: Path, uid: int) -> Path:
-    """Path of a parent-generated reference for cuDNN candidate validation."""
-    return out_dir / f"reference_{uid}.npy"
 
 
 @dataclass(frozen=True)
@@ -188,17 +184,18 @@ def run_hipdnn_tuned(
     engine_id: int,
     plugin_path: Optional[Path],
     config: SuiteConfig,
-    validate: Optional[Callable[[Any], CorrectnessResult]],
+    validate_philox: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int = 1,
     input_spec_path: Optional[Path] = None,
+    reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
+    host_uids: Collection[int] = (),
 ) -> None:
     """Time the engine's tuned plan in a child; attach it as ``row.oracle``.
 
     Do not overlap this measurement with other GPU timing or retain OOTB
-    buffers during it. With ``validate``, the child saves its outputs and
-    this process grades them with ``validate(outputs)``. The ``outputs``
-    object reads the saved files (:class:`_SavedOutputs`). On a cache miss,
-    the search runs during the first launch and contributes to
+    buffers during it. The child validates against the supplied references.
+    For Philox dropout, the parent validates the child's outputs against
+    its own RNG dump. On a cache miss, the search contributes to
     ``timing.first_call_ms``.
 
     Raises:
@@ -217,14 +214,21 @@ def run_hipdnn_tuned(
                 child_extra["input_spec_path"] = input_spec_path
             if row.knobs:
                 child_extra["knobs"] = row.knobs
-            result = _run_hipdnn_tuned_child(
-                graph_path,
-                engine_id,
-                plugin_path,
-                config,
+            result = run_with_references(
+                lambda: _run_hipdnn_tuned_child(
+                    graph_path,
+                    engine_id,
+                    plugin_path,
+                    config,
+                    out_dir,
+                    save_outputs=validate_philox is not None,
+                    **child_extra,
+                ),
                 out_dir,
-                save_outputs=validate is not None,
-                **child_extra,
+                config.validation,
+                reference_outputs,
+                host_uids,
+                FAILURE_FILE,
             )
             m = Measurement(**result["measurement"])
             oracle = OracleResult(
@@ -239,14 +243,15 @@ def run_hipdnn_tuned(
                 dispatch=result.get("dispatch"),
             )
             _set_throughputs(oracle, row)
-            if validate is not None:
-                oracle.correctness = validate(_SavedOutputs(out_dir))
-                if oracle.correctness.explicitly_failed:
-                    warn_once(
-                        "oracle_correctness",
-                        f"tuned plan for {what} failed validation; no speedup "
-                        "is reported",
-                    )
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
+            if oracle.correctness is not None and oracle.correctness.explicitly_failed:
+                warn_once(
+                    "oracle_correctness",
+                    f"tuned plan for {what} failed validation; no speedup "
+                    "is reported",
+                )
         except StallFallbackError:
             raise  # The suite runner remeasures the whole graph unstalled.
         except Exception as e:
@@ -254,6 +259,15 @@ def run_hipdnn_tuned(
             return
     row.oracle = oracle
     _record_tuned_dispatch_warning(row, result)
+
+
+def _set_tuned_correctness(oracle, result, reference_outputs, validate_philox, out_dir):
+    if result.get("correctness") is not None:
+        oracle.correctness = CorrectnessResult(**result["correctness"])
+    elif reference_outputs is not None:
+        raise RuntimeError("tuned child returned no verdict")
+    elif validate_philox is not None:
+        oracle.correctness = validate_philox(_SavedOutputs(out_dir))
 
 
 def _record_tuned_dispatch_warning(
@@ -312,6 +326,8 @@ def _run_hipdnn_tuned_child(
         failure = json.loads(failure_path.read_text())
         if failure["kind"] == "stall":
             raise StallFallbackError(failure["message"])
+        if failure["kind"] == IPC_FAILURE:
+            raise ReferenceIpcUnavailable(failure["message"])
         raise RuntimeError(failure["message"])
     result_path = out_dir / RESULT_FILE
     if proc.returncode != 0 or not result_path.is_file():
@@ -326,10 +342,11 @@ def run_cudnn_tuned(
     row: ProviderEngineResult,
     graph_path: Path,
     config: SuiteConfig,
-    validate: Optional[Callable[[Any], CorrectnessResult]],
+    validate_philox: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int,
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
     input_spec_path: Optional[Path] = None,
+    host_uids: Collection[int] = (),
 ) -> None:
     """Attach one independently measured cuDNN tuning winner."""
     with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
@@ -356,42 +373,16 @@ def run_cudnn_tuned(
             ]
             if input_spec_path is not None:
                 argv += ["--input-spec", str(input_spec_path)]
-            if validate is not None:
+            if validate_philox is not None:
                 argv.append("--save-outputs")
-            if reference_outputs:
-                precisions = {}
-                for uid, reference in reference_outputs.items():
-                    np.save(reference_file(out_dir, uid), reference.host_data())
-                    precisions[uid] = reference.precision
-                argv += [
-                    "--reference",
-                    json.dumps(
-                        {
-                            "outputs": precisions,
-                            "validation": asdict(config.validation),
-                        }
-                    ),
-                ]
-            try:
-                proc = run_capped(argv, timeout_s)
-            except subprocess.TimeoutExpired:
-                raise RuntimeError(
-                    f"tuned cuDNN child timed out after {timeout_s} s (--oracle-timeout)"
-                ) from None
-            failure_path = out_dir / FAILURE_FILE
-            if failure_path.is_file():
-                failure = json.loads(failure_path.read_text())
-                if failure["kind"] == "mixed":
-                    raise MixedModeFallbackError(failure["message"])
-                if failure["kind"] == "stall":
-                    raise StallFallbackError(failure["message"])
-                raise RuntimeError(failure["message"])
-            result_path = out_dir / RESULT_FILE
-            if proc.returncode or not result_path.is_file():
-                raise RuntimeError(
-                    f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
-                )
-            result = json.loads(result_path.read_text())
+            result = run_with_references(
+                lambda: _run_cudnn_tuned_child(argv, timeout_s, out_dir),
+                out_dir,
+                config.validation,
+                reference_outputs,
+                host_uids,
+                FAILURE_FILE,
+            )
             m = Measurement(**result["measurement"])
             oracle = OracleResult(
                 tuning_available=result["tuning_available"],
@@ -406,14 +397,40 @@ def run_cudnn_tuned(
                 selection=result["selection"],
             )
             _set_throughputs(oracle, row)
-            if validate is not None:
-                oracle.correctness = validate(_SavedOutputs(out_dir))
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
             row.oracle = oracle
             _record_tuned_dispatch_warning(row, result)
         except StallFallbackError:
             raise
         except Exception as e:
             _record_error(row, f"cuDNN on {graph_path.stem}", e)
+
+
+def _run_cudnn_tuned_child(argv, timeout_s, out_dir):
+    try:
+        proc = run_capped(argv, timeout_s)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"tuned cuDNN child timed out after {timeout_s} s (--oracle-timeout)"
+        ) from None
+    failure_path = out_dir / FAILURE_FILE
+    if failure_path.is_file():
+        failure = json.loads(failure_path.read_text())
+        if failure["kind"] == "mixed":
+            raise MixedModeFallbackError(failure["message"])
+        if failure["kind"] == "stall":
+            raise StallFallbackError(failure["message"])
+        if failure["kind"] == IPC_FAILURE:
+            raise ReferenceIpcUnavailable(failure["message"])
+        raise RuntimeError(failure["message"])
+    result_path = out_dir / RESULT_FILE
+    if proc.returncode or not result_path.is_file():
+        raise RuntimeError(
+            f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
+        )
+    return json.loads(result_path.read_text())
 
 
 def _pytorch_tuned_argv(
