@@ -6,6 +6,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 from dnn_benchmarking.execution.buffer_manager import make_input_spec
 from dnn_benchmarking.execution.gpu_input_fill import GpuInputFill
+from dnn_benchmarking.execution.philox import philox_word
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
 
 
@@ -56,6 +57,51 @@ def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype):
         native.synchronize()
         for info, buffer in zip(infos, buffers):
             assert buffer.cpu().numpy().tobytes() == spec.words(info).tobytes()
+
+
+def _assert_sampled_fill(torch, info, indices, offsets):
+    seed = 0x0123456789ABCDEF
+    table = make_input_spec([info], seed).table(info)
+    buffer = torch.full((info.size_bytes,), 0xFF, device="cuda", dtype=torch.uint8)
+    with ExitStack() as stack:
+        native = GpuInputFill.open(
+            stack,
+            "hiprtc" if torch.version.hip else "nvrtc",
+            stream=torch.cuda.current_stream().cuda_stream,
+        )
+        if native is None:
+            pytest.skip("This GPU does not have a runtime compiler")
+        native.fill(info, buffer.data_ptr(), seed, table)
+        native.synchronize()
+    actual = buffer[torch.tensor(offsets, device="cuda")].cpu().numpy()
+    expected = table[philox_word(seed, info.uid, indices) & (table.size - 1)]
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.gpu
+def test_native_fill_uses_high_index_word(torch_gpu):
+    base = 2**32
+    info = TensorInfo(
+        19,
+        "K",
+        [2, 1, base, 1],
+        [base, 1, 1, 1],
+        "fp8_e4m3",
+        False,
+        ragged_offset_tensor_uid=9,
+    )
+    info.varlen = VarlenLayout((8, 8), (0, 8), 16)
+    indices = np.array([*range(8), *range(base, base + 8)], dtype=np.uint64)
+    _assert_sampled_fill(torch_gpu, info, indices, list(range(16)))
+
+
+@pytest.mark.gpu
+def test_native_fill_uses_grid_stride_after_grid_limit(torch_gpu):
+    limit = 65535 * 256
+    count = limit + 509
+    info = TensorInfo(19, "K", [count], [], "fp8_e4m3", False)
+    offsets = [0, limit - 1, *range(limit, count)]
+    _assert_sampled_fill(torch_gpu, info, np.array(offsets, dtype=np.uint64), offsets)
 
 
 @pytest.mark.gpu

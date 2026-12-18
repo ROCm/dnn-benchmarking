@@ -149,10 +149,10 @@ The writer recalculates the summary from `graphs`. The row counts include
 | `graph_path` | string or null | Path of the graph file; `null` for built-in synthetic graphs. |
 | `operation` | string or null | Built-in synthetic operation. `null` for graph files. |
 | `status` | string | `ok`, `no_engines` (no engine applies to the graph) or `error` (graph-level failure). |
-| `error` | string or null | Graph-level failure, as `ExceptionType: message`. A failure before any row runs has the prefix `Engine discovery failed: ` or `Input data generation failed: `. |
+| `error` | string or null | Graph-level failure, as `ExceptionType: message`. Discovery failures start with `Engine discovery failed: `. Input specification failures start with `Input data generation failed: `. A failure to fill a row's buffers is recorded on that row, not on the graph. |
 | `message` | string or null | Why no engine applies, when `status` is `no_engines`: hipDNN's reason, the unsupported tensor data type, or why the tool cannot serve the layout of a variable-length or ragged SDPA graph (the message names the tensor). The console shows `no engines applicable: <message>`. |
 | `input_fingerprint` | string or null | First 12 hexadecimal characters of SHA-256. Version 2 hashes the recipe, version, seed, tensor layout, control values, and generated input samples. It hashes up to 12 KiB of encoded values per data tensor: up to 4 KiB each from the beginning, at regular intervals, and from the end. It does not hash the computed SDPA backward O, `stats`, or dO scale. `null` if the run does not form an input specification. |
-| `results` | array | One [row](#row) per attempted engine or reference. A graph that no engine accepts does not run a PyTorch reference. A graph-level failure before row execution leaves the array empty. |
+| `results` | array | One [row](#row) per attempted engine or reference. With `--validate pytorch`, the benchmark attempts a PyTorch reference even if no engine accepts the graph. Graphs that need a separate reference for each engine's `rng_dump` have no shared reference row. A graph-level failure before row execution can leave the array empty. |
 
 ### graph_id
 
@@ -540,12 +540,10 @@ A `.csv` path writes one line per row with these columns (`ROW_COLUMNS`):
 | `max_abs_diff` | `row.ootb.correctness.max_abs_diff` |
 | `message` | `row.message` |
 
-A graph with no rows (status `error`, or `no_engines` without `--validate`)
-gives one line. That line has the graph status in `status`, and the graph
-`error` or `message` in `message`. A `no_engines` graph with `--validate
-pytorch` gives only its `reference` row when PyTorch supports the graph; the
-graph status is then not in the CSV. When PyTorch does not support it, the
-graph has no rows and gives the one status line.
+A graph with no rows gives one line. That line has the graph status in
+`status` and the graph `error` or `message` in `message`.
+If no engine accepts a graph and the benchmark attempts a PyTorch reference,
+the CSV has only the `reference` row. It does not include the graph status.
 
 `dnn-benchmark compare` reads JSON only. It stops with exit code 2 on a CSV
 file.

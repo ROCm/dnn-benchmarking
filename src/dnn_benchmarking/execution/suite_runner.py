@@ -514,7 +514,7 @@ def _run_pytorch_row(
             row = _pytorch_request(ctx, "engine")["row"]
             if row.status == "success":
                 ctx.prepare_references()
-        except WorkerError as e:
+        except (InputGenerationError, WorkerError) as e:
             return (
                 ProviderEngineResult.error_row(
                     "pytorch", None, str(e), engine_name="pytorch"
@@ -714,8 +714,8 @@ def _time_pytorch_row(
         _add_pytorch_oracle(ctx, row)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
-    except InputGenerationError:
-        raise
+    except InputGenerationError as e:
+        return _failed_pytorch_row(row, True, str(e), role, stage), None
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
@@ -768,7 +768,7 @@ def _prepare_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineRes
 def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineResult]:
     try:
         reply = _pytorch_request(ctx, "reference")
-    except WorkerError as e:
+    except (InputGenerationError, WorkerError) as e:
         ctx.reference_error = str(e)
         ctx.reporter.engine_start("pytorch reference")
         return ProviderEngineResult.error_row(
@@ -917,8 +917,6 @@ def run_single_provider_engine(
             _validate_row(row, ctx, bm, execute)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
-    except InputGenerationError:
-        raise
     except KnobConstraintError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
     except InvalidKnobError as e:
@@ -1582,7 +1580,7 @@ def _run_graph(
         graph.message = "; ".join(messages) or None
 
     ctx: Optional[_GraphContext] = None
-    if any(p.needs_inputs for p in plans):
+    if config.validation.enabled or any(p.needs_inputs for p in plans):
         try:
             path = config.tuned_child_input_spec
             payload = (
@@ -1612,15 +1610,12 @@ def _run_graph(
         ctx.input_spec_path = path
         graph.input_fingerprint = ctx.input_fingerprint
         ctx.reference_pending = config.validation.enabled
-    try:
-        for plan in plans:
-            graph.results.extend(plan.rows(ctx))
-    except InputGenerationError as e:
-        errors.append(f"Input data generation failed: {e}")
-        graph.error = "; ".join(errors)
-        return graph
-    if ctx is not None and ctx.reference_row is not None:
-        graph.results.insert(0, ctx.reference_row)
+    for plan in plans:
+        graph.results.extend(plan.rows(ctx))
+    if ctx is not None:
+        ctx.prepare_references()
+        if ctx.reference_row is not None:
+            graph.results.insert(0, ctx.reference_row)
     if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
         modes = {
             plan.timing.mode
@@ -2111,8 +2106,6 @@ def _run_executor_row(
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
-    except InputGenerationError:
-        raise
     except UnsupportedGraphError as e:
         return _failed_row(ProviderEngineResult.skipped_row, row, str(e))
     except Exception as e:

@@ -41,7 +41,11 @@ recipes = st.sampled_from(INPUT_RECIPE_CHOICES)
 
 @pytest.mark.parametrize(
     "seed,uid,index,expected",
-    [(0, 0, 0, 0x6627E8D5), (2**64 - 1, 2**64 - 1, 2**64 - 1, 0x408F276D)],
+    [
+        (0, 0, 0, 0x6627E8D5),
+        (2**64 - 1, 2**64 - 1, 2**64 - 1, 0x408F276D),
+        (0x299F31D0A4093822, 0x0370734413198A2E, 0x85A308D3243F6A88, 0xD16CFE09),
+    ],
 )
 def test_philox_matches_random123_reference_vectors(seed, uid, index, expected):
     assert philox_word(seed, uid, np.array([index], np.uint64))[0] == expected

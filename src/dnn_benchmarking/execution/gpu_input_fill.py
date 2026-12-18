@@ -4,7 +4,7 @@ from contextlib import ExitStack
 import numpy as np
 
 from .input_layout import fill_regions
-from .philox import DEVICE_SOURCE
+from .philox import DEVICE_SOURCE, INPUT_FILL_PREFIX
 from .synthetic_driver import DriverUnavailable, open_driver
 
 
@@ -45,7 +45,9 @@ class GpuInputFill:
                     )
                 self._module = driver.load(image, self._stack)
                 self._stack.callback(driver.synchronize)
-            self._functions[width] = driver.function(self._module, f"fill{width}")
+            self._functions[width] = driver.function(
+                self._module, f"{INPUT_FILL_PREFIX}{width}"
+            )
         if id(table) not in self._tables:
             self._tables[id(table)] = (table, driver.upload(table, self._stack))
         table_address = self._tables[id(table)][1]

@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import struct
+import sys
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 import warnings
@@ -939,7 +940,12 @@ class InputSpec:
                         native.synchronize()
             if self.backward and view is not None:
                 set_sdpa_backward_device_inputs(self.graph, infos, self, view)
+        except (UnsupportedGraphError, MemoryError):
+            raise
         except Exception as error:
+            cuda = getattr(sys.modules.get("torch"), "cuda", None)
+            if isinstance(error, getattr(cuda, "OutOfMemoryError", ())):
+                raise
             raise InputGenerationError(f"{type(error).__name__}: {error}") from error
 
     def payload(self):

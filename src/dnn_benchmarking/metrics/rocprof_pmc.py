@@ -28,11 +28,14 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List
 
+from ..execution.philox import INPUT_FILL_PREFIX
 from ._artifact_paths import find_first, flatten_hostname_dir
 from ._diagnostic import warn_once
 from ._subprocess import run_tool
 from ._tool_resolver import resolve_rocm_tool
 from .arch import detect_arch
+
+_INPUT_FILL_KERNELS = frozenset(f"{INPUT_FILL_PREFIX}{width}" for width in (1, 2, 4, 8))
 
 _CDNA_SETS: Dict[str, List[str]] = {
     "basic": [
@@ -174,7 +177,10 @@ def _parse_rocpd_db(db_path: Path) -> Dict[str, Any]:
             """  # nosec B608
         )
         for kname, pmc_id, sum_v, dispatches in rows:
-            entry = per_kernel.setdefault(str(kname), {"dispatches": 0, "counters": {}})
+            kname = str(kname)
+            if kname.removesuffix(".kd").removesuffix("()") in _INPUT_FILL_KERNELS:
+                continue
+            entry = per_kernel.setdefault(kname, {"dispatches": 0, "counters": {}})
             counter = id_to_name.get(int(pmc_id), f"pmc_id_{pmc_id}")
             entry["counters"][counter] = float(sum_v) / dispatches
             entry["dispatches"] = max(entry["dispatches"], int(dispatches))

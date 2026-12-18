@@ -2,6 +2,7 @@ import numpy as np
 
 
 TABLE_SIZE = 1 << 16
+INPUT_FILL_PREFIX = "dnn_benchmark_fill"
 _MASK = (1 << 32) - 1
 _M0, _M1 = 0xD2511F53, 0xCD9E8D57
 _W0, _W1 = 0x9E3779B9, 0xBB67AE85
@@ -66,7 +67,7 @@ __device__ void fill(Word* dst, const Word* table, const u64* axes, u32 rank,
 }}
 
 #define ENTRY(N, Word) \\
-extern "C" __global__ void fill##N(Word* dst, const Word* table, const u64* axes, \\
+extern "C" __global__ void {INPUT_FILL_PREFIX}##N(Word* dst, const Word* table, const u64* axes, \\
     u32 rank, u64 count, u64 base, u64 seed, u64 uid, u32 mask) {{ \\
     fill(dst, table, axes, rank, count, base, seed, uid, mask); \\
 }}

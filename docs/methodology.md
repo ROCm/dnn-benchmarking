@@ -657,13 +657,16 @@ The profiling child uses the timed row's selection state.
 
 Before each child starts, the parent frees the engine buffers. The child thus
 has the same free VRAM as the timed run. Counter values come from this child,
-not from the timed loop. The child also launches input-fill kernels, and a
-graph can launch more than one kernel. For an SDPA backward graph, the input
-fill includes the PyTorch attention forward that computes O and `stats` (see
-[SDPA backward inputs](#sdpa-backward-inputs)). Its matmul, `exp` and
-`logsumexp` kernels run on the GPU before the graph executes, and the
-profiler records them. Use `pmc.per_kernel[...].dispatches` and the kernel
-name to find the engine kernel.
+not from the timed loop. Raw traces and counter databases can include
+`dnn_benchmark_fill1`, `dnn_benchmark_fill2`, `dnn_benchmark_fill4`, and
+`dnn_benchmark_fill8`. The reported counters and console summary exclude
+these input-fill kernels.
+
+For an SDPA backward graph, input setup also computes O and `stats` with
+PyTorch (see [SDPA backward inputs](#sdpa-backward-inputs)). The profiler
+still reports its matmul, `exp`, and `logsumexp` kernels.
+Use the kernel name and `pmc.per_kernel[...].dispatches` to identify engine
+kernels.
 
 ## Fast mode
 
