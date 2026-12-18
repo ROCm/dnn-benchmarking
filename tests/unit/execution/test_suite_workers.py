@@ -92,12 +92,17 @@ def reference(ctx):
     ctx.reference_outputs = {2: ReferenceOutput(np.ones(4), 2, precision='float64')}
     return row
 
-def hip_row(args, handle):
+def hip_row(args, handle, validation):
     assert args.engine == 1
     m = record(args.graph.stem, args.timing_policy, 'engine')
-    if args.save_outputs:
-        np.save(hip.output_file(args.out_dir, 2), np.ones(4))
-    return dict(measurement=asdict(m), build_ms=2.5, workspace_bytes=256, tuning_available=True)
+    correctness = None
+    if validation is not None:
+        outputs = types.SimpleNamespace(get_output_data=lambda uid: np.ones(4))
+        loader = hip.GraphLoader()
+        infos = loader.extract_tensor_info(loader.load_json(args.graph))
+        correctness = asdict(validation.check(outputs, infos))
+    return dict(measurement=asdict(m), build_ms=2.5, workspace_bytes=256,
+        tuning_available=True, correctness=correctness)
 
 runner._run_pytorch_row = pt_row
 runner._prepare_references = reference
@@ -185,8 +190,12 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
         if validation:
             ctx.prepare_references()
             assert suite_runner._hipdnn_buffer_device(ctx.reference_outputs) is None
-            row.ootb.correctness = suite_runner._tuned_validator(ctx)(
-                type("Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)})()
+            suite_runner._validate_row(
+                row,
+                ctx,
+                type(
+                    "Outputs", (), {"get_output_data": lambda self, uid: np.ones(4)}
+                )(),
             )
         with log.open("a") as stream:
             stream.write(
@@ -268,7 +277,7 @@ def test_mixed_suite_reuses_ootb_worker_but_not_tuned_children(
             engine_id=1,
             plugin_path=tuned_plugin,
             config=config,
-            validate=None,
+            validate_philox=None,
         )
         assert seed_row.oracle is not None and seed_row.oracle_error is None
         pid, runtime, tuned, _, _, state, prior, _ = json.loads(log.read_text())

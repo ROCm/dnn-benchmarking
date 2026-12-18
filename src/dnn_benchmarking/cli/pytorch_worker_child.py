@@ -5,6 +5,7 @@
 
 import io
 import json
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TextIO
@@ -18,6 +19,7 @@ from ..config.benchmark_config import (
     ValidationConfig,
 )
 from ..execution import suite_runner as runner
+from ..execution.reference_transfer import save_host_references, stage_references
 from ..execution.timing import is_cuda_torch, release_flush_buffers
 from ..execution.worker_process import serve
 from ..graph.loader import GraphLoader
@@ -26,8 +28,16 @@ from ..reporting.reporter import Reporter
 from .runtimes import _check_reference_provider, _check_torch_gpu
 
 
-def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
+def _dispatch(job: dict[str, Any], references: ExitStack, kept: dict) -> dict[str, Any]:
     op = job["op"]
+    if op == "host_references":
+        save_host_references(Path(job["root"]), kept)
+        return {}
+    if op in {"reference", "philox", "release_references"}:
+        kept.clear()
+        references.close()
+        if op == "release_references":
+            return {}
     is_amdsmi_available()
     if op == "check":
         if job["gpu"]:
@@ -89,9 +99,20 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
         return {"row": asdict(row)}
     if op == "reference":
         row = runner._prepare_references(ctx)
+        outputs = ctx.reference_outputs
         return {
             "row": asdict(row) if row is not None else None,
-            "references": _save_outputs(ctx.reference_outputs, root),
+            "references": (
+                stage_references(
+                    references,
+                    root,
+                    outputs,
+                    host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
+                    kept=kept,
+                )
+                if outputs is not None
+                else None
+            ),
             "reference_error": ctx.reference_error,
             "validation_skip_reason": ctx.validation_skip_reason,
         }
@@ -101,28 +122,36 @@ def _dispatch(job: dict[str, Any]) -> dict[str, Any]:
             return {"failure": asdict(runner.mismatch(config, error))}
         dump = np.load(root / "dump.npy", allow_pickle=False)
         outputs, failure = runner._philox_reference(ctx, provider, dump)
+        if outputs is not None:
+            save_host_references(root, outputs)
         return {
-            "references": _save_outputs(outputs, root),
+            "references": (
+                {uid: {"precision": ref.precision} for uid, ref in outputs.items()}
+                if outputs is not None
+                else None
+            ),
             "failure": asdict(failure) if failure is not None else None,
         }
     raise ValueError(f"unknown PyTorch worker operation: {op}")
 
 
-def _save_outputs(outputs, root: Path) -> dict[int, str] | None:
-    if outputs is None:
-        return None
-    for uid, ref in outputs.items():
-        np.save(root / f"ref_{uid}.npy", ref.host_data())
-    return {uid: ref.precision for uid, ref in outputs.items()}
-
-
-def _request(job: dict[str, Any]) -> dict[str, Any]:
+def _request(job: dict[str, Any], references: ExitStack, kept: dict) -> dict[str, Any]:
     try:
-        return _dispatch(job)
+        return _dispatch(job, references, kept)
+    except BaseException:
+        if job["op"] in {"reference", "philox"}:
+            kept.clear()
+            references.close()
+        raise
     finally:
         release_flush_buffers()
         runner._release_torch_cache()
 
 
 def main(reply: TextIO) -> None:
-    serve(_request, reply)
+    with ExitStack() as references:
+        kept = {}
+        try:
+            serve(lambda job: _request(job, references, kept), reply)
+        finally:
+            kept.clear()

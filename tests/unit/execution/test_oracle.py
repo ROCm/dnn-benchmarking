@@ -26,7 +26,6 @@ from dnn_benchmarking.config.benchmark_config import (
 )
 from dnn_benchmarking.execution import oracle as oracle_mod
 from dnn_benchmarking.execution import timing
-from dnn_benchmarking.execution.correctness import check_correctness
 from dnn_benchmarking.execution.timing import (
     STALL_RERUN_REASON,
     Measurement,
@@ -233,7 +232,9 @@ def _row(correctness=None):
     )
 
 
-def _run(tmp_path, row=None, validate=None, config=None, plugin_path=None):
+def _run(
+    tmp_path, row=None, refs=None, validate_philox=None, config=None, plugin_path=None
+):
     row = row or _row()
     oracle_mod.run_hipdnn_tuned(
         row=row,
@@ -242,15 +243,14 @@ def _run(tmp_path, row=None, validate=None, config=None, plugin_path=None):
         engine_id=5,
         plugin_path=plugin_path,
         config=config or _config(),
-        validate=validate,
+        reference_outputs=refs,
+        validate_philox=validate_philox,
     )
     return row
 
 
-def _validate():
-    """Grade the saved outputs against a zero reference, as the suite runner does."""
-    refs = {1: ReferenceOutput(data=np.zeros(2, np.float32), tensor_uid=1)}
-    return lambda outputs: check_correctness(outputs, [OUT], refs, "pytorch", _config())
+def _zero_reference():
+    return {1: ReferenceOutput(data=np.zeros(2, np.float32), tensor_uid=1)}
 
 
 # --- run_hipdnn_tuned -------------------------------------------------------
@@ -383,8 +383,8 @@ def test_workspace_is_not_reported_with_metrics_off(fake, tmp_path):
     assert _run(tmp_path, config=config).oracle.workspace_bytes is None
 
 
-def test_tuned_outputs_are_saved_from_zeroed_buffers_and_validated_here(fake, tmp_path):
-    row = _run(tmp_path, validate=_validate())
+def test_tuned_child_validates_zeroed_outputs_without_saving_them(fake, tmp_path):
+    row = _run(tmp_path, refs=_zero_reference())
 
     assert fake.calls[2:] == [
         ("zero_outputs", None, None),
@@ -402,27 +402,22 @@ def test_no_references_means_no_tuned_validation(fake, tmp_path):
     assert row.oracle.correctness is None
 
 
-def test_tuned_validation_matches_infinities_in_sdpa_stats(fake, tmp_path):
-    """Varlen graphs hold -inf in dead stats rows; the tuned check compares
-    them as equal, as the OOTB check does."""
-    dead = np.full(2, -np.inf, np.float32)
-    fake.output = dead.copy()
-    refs = {1: ReferenceOutput(data=dead.copy(), tensor_uid=1)}
-    out = replace(OUT, matching_infinities=True)
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_tuned_validation_matches_infinities_in_sdpa_stats(fake, tmp_path, sign):
+    fake.output = np.full(2, sign * np.inf, np.float32)
+    refs = {1: ReferenceOutput(data=np.full(2, -np.inf, np.float32), tensor_uid=1)}
+    fake.tensor_infos = [replace(OUT, matching_infinities=True)]
 
-    def validate(outputs):
-        return check_correctness(outputs, [out], refs, "pytorch", _config())
+    row = _run(tmp_path, refs=refs)
 
-    row = _run(tmp_path, validate=validate)
-
-    assert row.oracle.correctness.tolerance_match
+    assert row.oracle.correctness.tolerance_match is (sign == -1)
 
 
 def test_failing_tuned_plan_keeps_the_row_verdict(fake, tmp_path):
     passed = CorrectnessResult(tolerance_match=True, rtol=1e-5, atol=1e-6)
     fake.output = np.ones(2, np.float32)
 
-    row = _run(tmp_path, row=_row(passed), validate=_validate())
+    row = _run(tmp_path, row=_row(passed), refs=_zero_reference())
 
     assert row.oracle.correctness.explicitly_failed
     assert row.ootb.correctness is passed
@@ -438,7 +433,7 @@ def test_the_child_fills_the_rng_dump_with_nan_before_saving_outputs(
     fake.graph, fake.tensor_infos = PHILOX_GRAPH, [OUT, DUMP]
     passed = CorrectnessResult(tolerance_match=True, rtol=1e-5, atol=1e-6)
 
-    _run(tmp_path, validate=(lambda outputs: passed) if save else None)
+    _run(tmp_path, validate_philox=(lambda outputs: passed) if save else None)
 
     expected = [("zero_outputs", None, None), ("benchmark", None, None)]
     if save:
@@ -457,7 +452,7 @@ def test_the_validate_callable_receives_the_childs_saved_dump(fake, tmp_path):
         seen.append(outputs.get_output_data(DUMP.uid))
         return verdict
 
-    row = _run(tmp_path, validate=validate)
+    row = _run(tmp_path, validate_philox=validate)
 
     assert len(seen) == 1
     np.testing.assert_array_equal(seen[0], dump)

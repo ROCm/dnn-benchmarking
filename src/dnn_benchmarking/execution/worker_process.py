@@ -26,10 +26,18 @@ class WorkerError(RuntimeError):
 class WorkerProcess:
     """Start on demand, and discard the child on transport failure or timeout."""
 
-    def __init__(self, module: str, label: str, env: Callable[[Path], dict[str, str]]):
+    def __init__(
+        self,
+        module: str,
+        label: str,
+        env: Callable[[Path], dict[str, str]],
+        *,
+        before_stop: Callable[[], None] | None = None,
+    ):
         self._argv = [sys.executable, "-m", "dnn_benchmarking.worker_entry", module]
         self._label = label
         self._env = env
+        self._before_stop = before_stop
         self._root = tempfile.TemporaryDirectory(
             prefix="dnn-bench-worker-", ignore_cleanup_errors=True
         )
@@ -123,6 +131,13 @@ class WorkerProcess:
     def _stop(self, *, kill: bool = False) -> None:
         if self._proc is None:
             return
+        try:
+            if self._before_stop is not None:
+                self._before_stop()
+        finally:
+            self._shutdown(kill)
+
+    def _shutdown(self, kill: bool) -> None:
         proc, self._proc = self._proc, None
         try:
             proc.stdin.close()  # EOF tells an idle child to exit.

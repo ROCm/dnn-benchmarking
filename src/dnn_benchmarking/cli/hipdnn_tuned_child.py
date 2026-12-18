@@ -15,12 +15,11 @@ loads.
 The script primes the engine, builds its plan with ``global.benchmarking=1``,
 fills the inputs from the seed, and times the plan with the parent's timing
 policy. The first, untimed launch runs the search. It writes D/result.json
-(the timed loop, build time, workspace and whether the engine exposes the
-knob) and, with ``--save-outputs``, one ``output_<uid>.npy`` per output for
-the parent's validation. Before that output run, the outputs are zeroed and
-a Philox ``rng_dump`` output is filled with NaN instead. A failure goes to
-D/failure.json: kind ``stall`` when the stall gate failed (the parent then
-remeasures the whole graph without it), else ``error``.
+(the timing, build time, workspace, and whether the engine exposes the
+knob). If references are available, it also writes a correctness result.
+For Philox graphs, ``--save-outputs`` writes files for the parent's
+validation. The child fills ``rng_dump`` with NaN before that execution.
+A failure goes to D/failure.json.
 """
 
 import argparse
@@ -54,6 +53,11 @@ from ..execution.pytorch_dispatch import preload_torch, try_capture_dispatch
 from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import StallFallbackError
+from ..execution.tuned_validation import (
+    IPC_FAILURE,
+    ReferenceIpcUnavailable,
+    load_validation,
+)
 from ..graph.loader import GraphLoader
 from ..graph.varlen import resolve_varlen_layouts
 
@@ -93,6 +97,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         (args.out_dir / RESULT_FILE).write_text(json.dumps(result))
     except StallFallbackError as e:
         return _fail(args.out_dir, "stall", str(e))
+    except ReferenceIpcUnavailable as e:
+        return _fail(args.out_dir, IPC_FAILURE, str(e))
     except Exception as e:
         return _fail(args.out_dir, "error", f"{type(e).__name__}: {e}")
     return 0
@@ -121,13 +127,13 @@ def _run(args: argparse.Namespace) -> dict:
     preload_torch()
     set_plugin_path(hipdnn, args.plugin_path)
     handle = hipdnn.Handle()
-    try:
-        return _measure(args, handle)
-    finally:
-        hipdnn.destroy_handle(handle)
+    with ExitStack() as stack:
+        stack.callback(hipdnn.destroy_handle, handle)
+        validation = load_validation(stack, args.out_dir)
+        return _measure(args, handle, validation)
 
 
-def _measure(args: argparse.Namespace, handle) -> dict:
+def _measure(args: argparse.Namespace, handle, validation) -> dict:
     loader = GraphLoader()
     graph_json = loader.load_json(args.graph)
     loader.validate(graph_json)
@@ -151,6 +157,7 @@ def _measure(args: argparse.Namespace, handle) -> dict:
     tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data.controls)
     device = hipdnn_input_device(input_data)
     n_rot = max(1, int(args.rotate_count))
+    device = "cuda" if validation and validation.has_device_references else None
     with ExitStack() as stack:
         bms = [
             stack.enter_context(BufferManager(tensor_infos, device=device))
@@ -173,14 +180,13 @@ def _measure(args: argparse.Namespace, handle) -> dict:
         dispatch, warning = try_capture_dispatch(
             lambda: executor.capture_dispatch(handle, variant_pack)
         )
-        if args.save_outputs:
-            # An engine that does not write its rng_dump then leaves NaN,
-            # which the parent's dump check rejects.
-            if rng_dump is not None:
-                bm.zero_outputs(nan_uids={rng_dump.uid})
-            else:
-                bm.zero_outputs()
+        correctness = None
+        if validation is not None or args.save_outputs:
+            bm.zero_outputs(nan_uids={rng_dump.uid} if rng_dump is not None else ())
             executor.execute_once(handle, variant_pack)
+        if validation is not None:
+            correctness = asdict(validation.check(bm, tensor_infos))
+        elif args.save_outputs:
             for tensor_info in bm.get_output_tensors():
                 data = bm.get_output_data(tensor_info.uid)
                 if data is not None:
@@ -192,6 +198,7 @@ def _measure(args: argparse.Namespace, handle) -> dict:
         "tuning_available": tuning_available,
         "dispatch": dispatch,
         "dispatch_warning": warning,
+        "correctness": correctness,
     }
 
 

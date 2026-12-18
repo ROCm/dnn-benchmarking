@@ -1028,8 +1028,9 @@ operation graph build and the workspace allocation are not timed.
    same timing settings. A fresh process avoids a known MIOpen deadlock on
    consecutive tuning searches. The child never uses OOTB selection state.
    Without `--fresh-state`, the child can reuse kept tuned records.
-   The tool validates tuned outputs against the same reference as the OOTB
-   plan. For a Philox graph it uses the tuned plan's own `rng_dump` (see
+   The tuned child validates its outputs against the same reference as the
+   OOTB plan. For a Philox graph, the parent validates the tuned plan's
+   outputs against a reference that uses its own `rng_dump` (see
    [SDPA dropout](#sdpa-dropout)). With `--cache-mode cold`, the suite releases
    its flush buffer before starting the child.
 4. `--oracle-timeout` (default 1800 s) bounds each tuned child. A timeout
@@ -1039,6 +1040,13 @@ operation graph build and the workspace allocation are not timed.
    child, the tool measures every row of that graph again without the stall
    gate, the tuned runs included. Both children then time without the stall
    gate, as the OOTB rows do.
+
+On Linux, the PyTorch worker and tuned children share supported GPU
+references through interprocess communication (IPC). The tool closes the
+shared views and releases the references after each graph. If IPC is not
+available, the tool transfers references in NumPy files. If GPU comparison
+runs out of memory, the tool compares on the host. Set
+`DNN_BENCH_DISABLE_GPU_IPC=1` to use the file transfer path.
 
 A tuned build prepares every candidate that the provider can sample, so it is
 usually slower than the OOTB build. Providers that support the knob (today the

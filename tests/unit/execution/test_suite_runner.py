@@ -275,15 +275,24 @@ def fake(monkeypatch):
     def run_hipdnn_tuned(**kw):
         f.calls.append(("tuned", kw["engine_id"], None))
         f.tuned.append(kw)
-        validate = kw.get("validate")
+        validate = kw.get("validate_philox")
         saved = SimpleNamespace(
             get_output_tensor=lambda uid: None, get_output_data=f.tuned_outputs.get
         )
+        correctness = validate(saved) if validate is not None else None
+        if kw["reference_outputs"] is not None:
+            correctness = suite_runner.check_correctness(
+                saved,
+                f.buffer_infos[-1],
+                kw["reference_outputs"],
+                kw["config"].validation.provider.value,
+                kw["config"],
+            )
         kw["row"].oracle = OracleResult(
             tuning_available=True,
             timing=TimingInfo.from_measurement(_measurement()),
             gpu_kernel_stats=BenchmarkStats.from_timings([0.5] * 10),
-            correctness=validate(saved) if validate is not None else None,
+            correctness=correctness,
         )
 
     monkeypatch.setattr(suite_runner, "Executor", Executor)
@@ -815,7 +824,7 @@ def test_tuned_child_starts_after_the_ootb_row_is_timed_and_validated(fake, refe
         ("tuned", 2),
     ]
     for kw in fake.tuned:
-        assert kw.get("validate") is not None
+        assert kw["reference_outputs"] is not None
         assert kw["graph_path"] == PATH
     assert [r.verdict for r in graph.results if r.role == "engine"] == ["passed"] * 2
 
@@ -1060,45 +1069,6 @@ def test_varlen_sdpa_stats_with_matching_infinities_pass_validation(fake, monkey
     assert sum(next(i for i in infos if i.name == "stats").varlen.lengths) > 0
     (row,) = graph.results
     assert row.verdict == "passed"
-
-
-def test_tuned_validator_matches_infinities_in_sdpa_stats(fake, monkeypatch):
-    """suite_runner._tuned_validator must grade the tuned child's saved
-    outputs with the graph's resolved tensor infos (ctx.tensor_infos), not a
-    bare comparison built without them: the varlen stats output carries
-    matching_infinities, so the tuned verdict accepts dead -inf rows there
-    and still catches a real mismatch."""
-    fake.discovered = [1]
-    shape = (3, 1, 8)
-    o = np.zeros((*shape, 4), np.float32)
-    dead_stats = np.full((*shape, 1), -np.inf, np.float32)
-
-    def prepare(ctx):
-        ctx.reference_outputs = {
-            4: suite_runner.ReferenceOutput(data=o.copy(), tensor_uid=4),
-            5: suite_runner.ReferenceOutput(data=dead_stats.copy(), tensor_uid=5),
-        }
-
-    monkeypatch.setattr(suite_runner, "_prepare_references", prepare)
-
-    _run_varlen(
-        _varlen_graph(), validation=ValidationConfig(provider="pytorch"), oracle=True
-    )
-
-    (kw,) = fake.tuned
-    validate = kw["validate"]
-    assert validate is not None
-
-    def saved(stats):
-        return SimpleNamespace(
-            get_output_tensor=lambda uid: None,
-            get_output_data={4: o.copy(), 5: stats}.get,
-        )
-
-    assert validate(saved(dead_stats.copy())).tolerance_match
-
-    live_stats = np.full(shape + (1,), np.inf, np.float32)  # opposite sign
-    assert not validate(saved(live_stats)).tolerance_match
 
 
 def test_graph_the_varlen_resolver_refuses_has_no_engines_and_names_the_tensor(fake):
@@ -2737,7 +2707,7 @@ def test_a_tuned_plan_of_a_philox_graph_too_large_for_host_memory_is_not_validat
     (row,) = _run_philox(oracle=True).results
 
     (tuned,) = philox.tuned
-    assert (tuned.get("validate") is not None) is validated
+    assert (tuned.get("validate_philox") is not None) is validated
     assert (row.oracle.correctness is not None) is validated
 
 
@@ -2759,7 +2729,7 @@ def test_a_philox_row_whose_rng_dump_is_not_float_fails_and_keeps_its_timings(
     assert row.ootb.gpu_kernel_stats is not None
     assert "rng_dump" in row.ootb.correctness.error_message
     assert ("zero_outputs", (DUMP_UID,)) not in philox.events
-    assert philox.tuned[0].get("validate") is None
+    assert philox.tuned[0].get("validate_philox") is None
     assert _exit_code(graph) == 3
 
 
