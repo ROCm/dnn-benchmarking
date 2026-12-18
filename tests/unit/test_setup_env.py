@@ -598,6 +598,8 @@ def _git(*args, cwd=None):
             "user.email=t@t",
             "-c",
             "commit.gpgsign=false",
+            "-c",
+            "core.longpaths=true",
             *args,
         ],
         cwd=cwd,
@@ -2762,10 +2764,15 @@ def test_pull_provider_artifacts_selects_targets_and_cleans_stale_outputs(
         "add",
         "-f",
         "--",
-        *(str(p) for p in [*pointers.values(), tracked, ignore, retired_pointer]),
+        *(
+            p.relative_to(checkout).as_posix()
+            for p in [*pointers.values(), tracked, ignore, retired_pointer]
+        ),
         cwd=checkout,
     )
-    _git("rm", "-f", "--", str(retired_pointer), cwd=checkout)
+    _git(
+        "rm", "-f", "--", retired_pointer.relative_to(checkout).as_posix(), cwd=checkout
+    )
 
     monkeypatch.setattr(setup_env, "ROCM_LIBRARIES_DIR", checkout)
     monkeypatch.setattr(setup_env, "PROVIDER_DESCRIPTOR_ROOT", prod)

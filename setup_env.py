@@ -2329,6 +2329,8 @@ class Setup:
         outputs = {pointer.with_suffix("") for pointer in pointers}
         untracked = run_git(
             [
+                "-c",
+                "core.longpaths=true",
                 "-C",
                 str(ROCM_LIBRARIES_DIR),
                 "ls-files",
