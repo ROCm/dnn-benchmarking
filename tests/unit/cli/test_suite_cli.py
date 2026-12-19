@@ -934,6 +934,22 @@ def test_config_glob_conflicting_knobs_exit_2(tmp_path, monkeypatch, engine_cata
     assert "MIOPEN_ENGINE" in text
 
 
+def test_config_glob_knobs_conflict_with_sweep(tmp_path, monkeypatch, engine_catalog):
+    _install_catalog(monkeypatch, engine_catalog)
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'plugin_path = "."\n'
+        '[[engines]]\nid = "MIOPEN*"\nknobs = {"global.benchmarking" = 0}\n'
+    )
+
+    code, text = _run(
+        _args("--config", str(config), "--sweep-knobs"), _graphs(tmp_path, 1)
+    )
+
+    assert code == 2
+    assert "--sweep-knobs" in text
+
+
 def test_run_config_records_exclusions(tmp_path, runtime):
     runtime(lambda path: _graph(path, [_passed()]))
     out = tmp_path / "out.json"
@@ -1001,6 +1017,22 @@ def test_fast_loads_only_the_named_plugin_file(tmp_path, monkeypatch) -> None:
 
     assert calls == [[str(plugin)], "Handle"]
     assert planners == [True]
+
+
+def test_fast_rejects_glob_matching_multiple_engines(
+    tmp_path, monkeypatch, engine_catalog
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    plugin = tmp_path / "plugin.so"
+    plugin.write_bytes(b"")
+
+    code, text = _run(
+        _args("--fast", "-e", "hipkernel:flydsl_*", "--plugin-path", str(plugin)),
+        _graphs(tmp_path, 1),
+    )
+
+    assert code == 2
+    assert "--fast" in text and "--engine" in text
 
 
 def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> None:
