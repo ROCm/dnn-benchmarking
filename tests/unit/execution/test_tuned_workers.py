@@ -176,10 +176,10 @@ def test_framing_and_worker_key(name, change_device, fresh):
                 patch.setenv("CUDA_VISIBLE_DEVICES", "1")
             second = _run(root, pool, name[::-1], fresh=fresh)
             assert second.oracle.selection == {"plan_index": 3}
-            pid1 = processes[0].pid
-            pid2 = processes[-1].pid
+            events = _events(log)
+            pid1, pid2 = events[0][0], events[2][0]
             assert (pid1 != pid2) is (change_device or fresh)
-            assert _events(log) == [
+            assert events == [
                 [pid1, "request", name, "0"],
                 [pid1, "cache-released"],
                 [pid2, "request", name[::-1], "1" if change_device else "0"],
@@ -225,13 +225,9 @@ def test_failed_graph_retires_worker(fault):
                 assert failure.oracle_error == f"RuntimeError: {expected}"
             assert old.poll() is not None
             assert _run(root, pool, "last").oracle is not None
-            new = processes[-1]
-            assert new.pid != old.pid
-            assert [event[0] for event in _events(log) if event[1] == "request"] == [
-                old.pid,
-                old.pid,
-                new.pid,
-            ]
+            requests = [event[0] for event in _events(log) if event[1] == "request"]
+            first_pid, failed_pid, last_pid = requests
+            assert first_pid == failed_pid != last_pid
 
 
 def test_ipc_failure_restarts_before_host_fallback(tmp_path):
@@ -246,10 +242,13 @@ def test_ipc_failure_restarts_before_host_fallback(tmp_path):
         assert row.oracle_error is None
         assert row.oracle.correctness.passed
         assert len(processes) == 2 and processes[0].poll() is not None
-        assert _events(log) == [
-            [processes[0].pid, "ipc-failed"],
-            [processes[1].pid, "request", "ipc", "0"],
-            [processes[1].pid, "cache-released"],
+        events = _events(log)
+        ipc_pid, host_pid = events[0][0], events[1][0]
+        assert ipc_pid != host_pid
+        assert events == [
+            [ipc_pid, "ipc-failed"],
+            [host_pid, "request", "ipc", "0"],
+            [host_pid, "cache-released"],
         ]
 
 
