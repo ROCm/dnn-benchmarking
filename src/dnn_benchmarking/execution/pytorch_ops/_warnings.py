@@ -10,6 +10,7 @@ import torch.nn.functional as F
 from ..sdpa_dropout import read_dropout
 from ...graph.loader import tensors_by_uid
 from ...graph.varlen import has_varlen_source, sdpa_operands
+from ...metrics.analytical.sdpa import sdpa_band
 from ._common import (
     _effective_compute_type,
     _is_float32_compute,
@@ -57,12 +58,13 @@ def _sdpa_forward_workarounds(
         )
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)
+        _, right_bound, _ = sdpa_band(node)
     except ValueError:
-        causal, window, bottom_right = False, None, False
-    if window is not None:
+        causal, window, bottom_right, right_bound = False, None, False, None
+    if window is not None or right_bound not in (None, 0):
         reasons.append(
-            "PyTorch SDPA has no sliding-window option, so the window is passed "
-            "as an additive mask tensor that the kernel reads"
+            "PyTorch SDPA has no sliding-window or forward-looking band option, "
+            "so the band is passed as an additive mask tensor that the kernel reads"
         )
     elif bottom_right:
         reasons.append(
