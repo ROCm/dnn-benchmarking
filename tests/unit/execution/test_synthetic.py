@@ -13,6 +13,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -780,12 +781,15 @@ else:
 """
     env = os.environ.copy()
     env.pop("LD_LIBRARY_PATH", None)
+    if sysconfig.get_config_var("Py_ENABLE_SHARED"):
+        env["LD_LIBRARY_PATH"] = sysconfig.get_config_var("LIBDIR")
     for mode, expected in (("unfixed", "7"), ("fixed", "42")):
         result = subprocess.run(
             [sys.executable, "-c", script, str(nvrtc), mode],
             env=env,
             text=True,
             capture_output=True,
-            check=True,
+            check=False,
         )
+        assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == expected
