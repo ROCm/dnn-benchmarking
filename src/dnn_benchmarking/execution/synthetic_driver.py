@@ -109,6 +109,29 @@ def _nvrtc_paths():
     yield "libnvrtc.so.11.2"
 
 
+def _load_nvrtc_builtins(lib, major, minor):
+    name = getattr(lib, "_name", None)
+    if not isinstance(name, (str, os.PathLike)) or not Path(name).is_absolute():
+        return None
+    directory = Path(name).parent
+    candidates = sorted(directory.glob("libnvrtc-builtins.so*"))
+    if not candidates:
+        candidates = sorted(Path(name).resolve().parent.glob("libnvrtc-builtins.so*"))
+    prefix = f"libnvrtc-builtins.so.{major}.{minor}"
+    matching = [
+        path for path in candidates
+        if path.name == prefix or path.name.startswith(prefix + ".")
+    ]
+    if not matching and len(candidates) == 1:
+        matching = candidates
+    for path in matching:
+        try:
+            return ct.CDLL(str(path))
+        except OSError:
+            pass
+    return None
+
+
 def _function(lib, name, *args):
     fn = getattr(lib, name)
     fn.restype = _I
@@ -148,6 +171,11 @@ class RtcCompiler:
         self.image = self._bind(f"Get{binary}", _P, _P)
         major, minor = _I(), _I()
         _call(self.version, ct.byref(major), ct.byref(minor))
+        self._builtins = (
+            _load_nvrtc_builtins(lib, major.value, minor.value)
+            if backend == "nvrtc"
+            else None
+        )
         self.release = f"{major.value}.{minor.value}"
         self.cache_name = f"{backend}{self.release}"
 

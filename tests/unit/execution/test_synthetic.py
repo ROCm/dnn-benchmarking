@@ -8,7 +8,11 @@ from dataclasses import replace
 import itertools
 import json
 from math import prod
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -608,3 +612,173 @@ def test_native_rocm_prefers_configured_install_over_system(
     assert rc == 0
     assert doc["summary"]["unchecked"] == 5
     assert doc["environment"]["gpu_arch"] == "gfx950"
+
+
+@given(
+    major=st.integers(min_value=1, max_value=99),
+    minor=st.integers(min_value=0, max_value=99),
+    patch=st.integers(min_value=0, max_value=99),
+)
+@settings(max_examples=30)
+def test_nvrtc_builtins_prefers_matching_version(major, minor, patch):
+    with TemporaryDirectory() as directory:
+        libdir = Path(directory)
+        match = libdir / f"libnvrtc-builtins.so.{major}.{minor}.{patch}"
+        match.touch()
+        (libdir / f"libnvrtc-builtins.so.{major}.{minor + 100}").touch()
+        loaded = []
+        original = driver.ct.CDLL
+        try:
+            driver.ct.CDLL = lambda path: loaded.append(path) or object()
+            result = driver._load_nvrtc_builtins(
+                SimpleNamespace(_name=str(libdir / f"libnvrtc.so.{major}")),
+                major,
+                minor,
+            )
+        finally:
+            driver.ct.CDLL = original
+        assert result is not None
+        assert loaded == [str(match)]
+
+
+@pytest.mark.parametrize("layout", ["symlink", "full", "fallback", "absent"])
+def test_nvrtc_builtins_discovery(tmp_path, monkeypatch, layout):
+    libdir = tmp_path / "wheel"
+    libdir.mkdir()
+    if layout == "symlink":
+        match = libdir / "libnvrtc-builtins.so.13.0"
+        (libdir / "libnvrtc-builtins.so.13.0.99").touch()
+        match.symlink_to("libnvrtc-builtins.so.13.0.99")
+    elif layout == "full":
+        match = libdir / "libnvrtc-builtins.so.13.0.99"
+        match.touch()
+    elif layout == "fallback":
+        match = libdir / "libnvrtc-builtins.so"
+        match.touch()
+    else:
+        match = None
+    handle = object()
+    loaded = []
+    monkeypatch.setattr(driver.ct, "CDLL", lambda path: loaded.append(path) or handle)
+    lib = SimpleNamespace(_name=str(libdir / "libnvrtc.so.13"))
+    assert driver._load_nvrtc_builtins(lib, 13, 0) is (handle if match else None)
+    assert loaded == ([str(match)] if match else [])
+    assert (
+        driver._load_nvrtc_builtins(SimpleNamespace(_name="libnvrtc.so.13"), 13, 0)
+        is None
+    )
+
+
+def test_nvrtc_builtins_failure_does_not_prevent_compiler(tmp_path, monkeypatch):
+    (tmp_path / "libnvrtc-builtins.so.12.3").touch()
+    rtc = FakeRtc("nvrtc")
+    rtc._name = str(tmp_path / "libnvrtc.so.12")
+
+    def reject(path):
+        raise OSError(path)
+
+    monkeypatch.setattr(driver.ct, "CDLL", reject)
+    compiler = driver.RtcCompiler("nvrtc", rtc)
+    assert compiler.compile(b"source", "compute_90") == rtc.binary
+
+
+def test_nvrtc_builtins_tries_next_matching_file(tmp_path, monkeypatch):
+    first = tmp_path / "libnvrtc-builtins.so.13.0"
+    second = tmp_path / "libnvrtc-builtins.so.13.0.99"
+    first.touch()
+    second.touch()
+    handle = object()
+    loaded = []
+
+    def load(path):
+        loaded.append(path)
+        if path == str(first):
+            raise OSError(path)
+        return handle
+
+    monkeypatch.setattr(driver.ct, "CDLL", load)
+    lib = SimpleNamespace(_name=str(tmp_path / "libnvrtc.so.13"))
+    assert driver._load_nvrtc_builtins(lib, 13, 0) is handle
+    assert loaded == [str(first), str(second)]
+
+
+def test_nvrtc_builtins_does_not_choose_ambiguous_versions(tmp_path, monkeypatch):
+    (tmp_path / "libnvrtc-builtins.so.12.1").touch()
+    (tmp_path / "libnvrtc-builtins.so.12.2").touch()
+
+    def reject(path):
+        pytest.fail(f"unexpected library load: {path}")
+
+    monkeypatch.setattr(driver.ct, "CDLL", reject)
+    lib = SimpleNamespace(_name=str(tmp_path / "libnvrtc.so.13"))
+    assert driver._load_nvrtc_builtins(lib, 13, 0) is None
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires the Linux dynamic loader")
+@pytest.mark.parametrize("layout", ["symlink", "full"])
+def test_nvrtc_builtins_real_dlopen(tmp_path, layout):
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("requires a C compiler")
+    libdir = tmp_path / "nvidia" / "cu13" / "lib"
+    libdir.mkdir(parents=True)
+    builtins = libdir / "libnvrtc-builtins.so.13.0.99"
+    subprocess.run(
+        [
+            compiler, "-shared", "-fPIC", "-x", "c", "-",
+            "-Wl,-soname,libnvrtc-builtins.so.13.0", "-o", str(builtins),
+        ],
+        input="int builtin_value(void) { return 42; }\n",
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    if layout == "symlink":
+        (libdir / "libnvrtc-builtins.so.13.0").symlink_to(builtins.name)
+    nvrtc = libdir / "libnvrtc.so.13"
+    source = """
+    #include <dlfcn.h>
+    int nvrtcVersion(int *major, int *minor) { *major = 13; *minor = 0; return 0; }
+    int nvrtcCreateProgram(void) { return 0; }
+    int nvrtcDestroyProgram(void) { return 0; }
+    int nvrtcGetProgramLogSize(void) { return 0; }
+    int nvrtcGetProgramLog(void) { return 0; }
+    int nvrtcGetPTXSize(void) { return 0; }
+    int nvrtcGetPTX(void) { return 0; }
+    int nvrtcCompileProgram(void) {
+        void *h = dlopen("libnvrtc-builtins.so.13.0", RTLD_NOW);
+        if (!h) return 7;
+        int (*value)(void) = dlsym(h, "builtin_value");
+        return value ? value() : 8;
+    }
+    """
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", "-x", "c", "-", "-o", str(nvrtc), "-ldl"],
+        input=source,
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    script = """
+import gc
+import sys
+from dnn_benchmarking.execution.synthetic_driver import RtcCompiler, _load
+lib = _load("nvrtc", sys.argv[1])
+if sys.argv[2] == "fixed":
+    compiler = RtcCompiler("nvrtc", lib)
+    gc.collect()
+    print(compiler.compile_program(None, 0, None))
+else:
+    print(lib.nvrtcCompileProgram())
+"""
+    env = os.environ.copy()
+    env.pop("LD_LIBRARY_PATH", None)
+    for mode, expected in (("unfixed", "7"), ("fixed", "42")):
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(nvrtc), mode],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        assert result.stdout.strip() == expected
