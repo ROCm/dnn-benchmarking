@@ -924,46 +924,37 @@ class InputSpec:
                     if backend and self.draws and host_backward is None
                     else None
                 )
-                try:
-                    for info in infos:
-                        if (
-                            info.is_virtual
-                            or info.is_output
-                            or info.is_pass_by_value
-                            or not info.num_elements
-                        ):
-                            continue
-                        uid = info.uid
-                        if uid in self.controls or host_backward is not None:
-                            source = (
-                                self.controls
-                                if host_backward is None
-                                else host_backward
-                            )
-                            layout = (
-                                replace(
-                                    info,
-                                    strides=info.logical_strides,
-                                    varlen=None,
-                                    ragged_offset_tensor_uid=None,
-                                )
-                                if logical and info.is_ragged
-                                else info
-                            )
-                            write(info, _encode_to_storage(source[uid], layout))
-                        elif native is None:
-                            write(info, self.words(info, logical=logical))
-                        else:
-                            native.fill(
+                fills = []
+                for info in infos:
+                    if (
+                        info.is_virtual
+                        or info.is_output
+                        or info.is_pass_by_value
+                        or not info.num_elements
+                    ):
+                        continue
+                    uid = info.uid
+                    if uid in self.controls or host_backward is not None:
+                        source = (
+                            self.controls if host_backward is None else host_backward
+                        )
+                        layout = (
+                            replace(
                                 info,
-                                pointer(uid),
-                                self.seed,
-                                self.table(info),
-                                logical=logical,
+                                strides=info.logical_strides,
+                                varlen=None,
+                                ragged_offset_tensor_uid=None,
                             )
-                finally:
-                    if native is not None:
-                        native.synchronize()
+                            if logical and info.is_ragged
+                            else info
+                        )
+                        write(info, _encode_to_storage(source[uid], layout))
+                    elif native is None:
+                        write(info, self.words(info, logical=logical))
+                    else:
+                        fills.append((info, pointer(uid), self.table(info)))
+                if native is not None:
+                    native.fill_many(fills, self.seed, logical=logical)
             if self.backward and view is not None:
                 set_sdpa_backward_device_inputs(self.graph, infos, self, view)
         except (UnsupportedGraphError, MemoryError):
