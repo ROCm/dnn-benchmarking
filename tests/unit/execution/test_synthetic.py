@@ -725,8 +725,15 @@ def test_nvrtc_builtins_real_dlopen(tmp_path, layout):
     builtins = libdir / "libnvrtc-builtins.so.13.0.99"
     subprocess.run(
         [
-            compiler, "-shared", "-fPIC", "-x", "c", "-",
-            "-Wl,-soname,libnvrtc-builtins.so.13.0", "-o", str(builtins),
+            compiler,
+            "-shared",
+            "-fPIC",
+            "-x",
+            "c",
+            "-",
+            "-Wl,-soname,libnvrtc-builtins.so.13.0",
+            "-o",
+            str(builtins),
         ],
         input="int builtin_value(void) { return 42; }\n",
         text=True,

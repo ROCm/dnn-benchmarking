@@ -119,7 +119,8 @@ def _load_nvrtc_builtins(lib, major, minor):
         candidates = sorted(Path(name).resolve().parent.glob("libnvrtc-builtins.so*"))
     prefix = f"libnvrtc-builtins.so.{major}.{minor}"
     matching = [
-        path for path in candidates
+        path
+        for path in candidates
         if path.name == prefix or path.name.startswith(prefix + ".")
     ]
     if not matching and len(candidates) == 1:
