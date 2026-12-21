@@ -3,16 +3,17 @@
 
 """Oracle pass: time a tuned run next to a row's OOTB run.
 
-Every tuned row gets a fresh child process. hipDNN and PyTorch use separate
-tuned selection states and never write the OOTB state. A fresh process also
-avoids MIOpen tuning deadlocks and reuse of PyTorch's in-memory results.
-A failed tuned run sets ``row.oracle_error`` without failing the OOTB row.
+cuDNN and kept-state PyTorch can reuse a suite worker. hipDNN always uses a
+fresh process because consecutive MIOpen searches can deadlock. No tuned
+child writes the OOTB selection state. Failures leave OOTB results intact.
 """
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Collection, Dict, List, Optional
@@ -40,7 +41,9 @@ from .timing import (
     StallFallbackError,
     release_flush_buffers,
 )
+from .tuned_cleanup import dispatch_failure
 from .tuned_validation import IPC_FAILURE, ReferenceIpcUnavailable, run_with_references
+from .worker_process import WorkerError, WorkerExited, WorkerProcess, WorkerTimeout
 
 #: hipDNN knob that makes a provider sample its candidate kernels on the first
 #: execute() and keep the fastest (kernel ingestor, MIOpen).
@@ -65,6 +68,84 @@ _PYTORCH_TUNABLE_OPS = frozenset(
 def output_file(out_dir: Path, uid: int) -> Path:
     """Path of a child's saved output tensor ``uid``."""
     return out_dir / f"output_{uid}.npy"
+
+
+class TunedWorkerPool:
+    def __init__(self):
+        self._workers: dict[str, tuple[tuple, WorkerProcess]] = {}
+
+    def _close(self, module: str, *, kill: bool = False) -> None:
+        entry = self._workers.pop(module, None)
+        if entry is not None:
+            entry[1].close(kill=kill)
+
+    def close(self) -> None:
+        with ExitStack() as workers:
+            for _, worker in self._workers.values():
+                workers.callback(worker.close)
+            self._workers.clear()
+
+    @contextmanager
+    def run(self, argv, timeout_s, config, root, env):
+        module = argv[2]
+        pytorch = module.endswith(".pytorch_tuned_child")
+        key = (
+            os.getcwd(),
+            env,
+            work_dir(config.benchmark_work_dir) if pytorch else None,
+            config.pytorch_sdpa_backend if pytorch else None,
+            config.pytorch_rocm_fa_library if pytorch else None,
+            config.fresh_state,
+        )
+        current = self._workers.get(module)
+        if current is None or current[0] != key:
+            self._close(module)
+
+            def child_env(worker_root):
+                if not pytorch:
+                    return env
+                from ..common.pytorch_tuning import tuned_subprocess_env
+
+                return tuned_subprocess_env(
+                    str(worker_root),
+                    _tuned_state(config, "pytorch", worker_root),
+                    env=env,
+                )
+
+            worker = WorkerProcess(module, module, child_env, entrypoint="serve_stdin")
+            self._workers[module] = (key, worker)
+        else:
+            worker = current[1]
+        try:
+            request = root / "request.json"
+            request.write_text(json.dumps(argv[3:]), encoding="utf-8")
+            try:
+                response = worker.request({"argv_file": str(request)}, timeout_s or 0)
+            except WorkerTimeout as e:
+                raise subprocess.TimeoutExpired(argv, timeout_s) from e
+            code = response["returncode"]
+            diagnostic = worker.diagnostic() if code else ""
+            if code or response.get("retire"):
+                self._close(module, kill=True)
+            yield subprocess.CompletedProcess(argv, code, "", diagnostic)
+        except BaseException:
+            self._close(module, kill=True)
+            raise
+
+
+@contextmanager
+def _tuned_run(pool, argv, timeout_s, config, root, env=None):
+    pytorch = argv[2].endswith(".pytorch_tuned_child")
+    if pool is not None:
+        if not (pytorch and config.fresh_state):
+            with pool.run(argv, timeout_s, config, root, profiler_child_env()) as proc:
+                yield proc
+            return
+        pool._close(argv[2])
+    if env is not None:
+        yield run_capped(argv, timeout_s, env=env())
+    else:
+        yield run_capped(argv, timeout_s)
 
 
 @dataclass(frozen=True)
@@ -347,6 +428,7 @@ def run_cudnn_tuned(
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
     input_spec_path: Optional[Path] = None,
     host_uids: Collection[int] = (),
+    pool: Optional[TunedWorkerPool] = None,
 ) -> None:
     """Attach one independently measured cuDNN tuning winner."""
     with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
@@ -376,7 +458,7 @@ def run_cudnn_tuned(
             if validate_philox is not None:
                 argv.append("--save-outputs")
             result = run_with_references(
-                lambda: _run_cudnn_tuned_child(argv, timeout_s, out_dir),
+                lambda: _run_cudnn_tuned_child(argv, timeout_s, out_dir, config, pool),
                 out_dir,
                 config.validation,
                 reference_outputs,
@@ -408,29 +490,35 @@ def run_cudnn_tuned(
             _record_error(row, f"cuDNN on {graph_path.stem}", e)
 
 
-def _run_cudnn_tuned_child(argv, timeout_s, out_dir):
+def _run_cudnn_tuned_child(argv, timeout_s, out_dir, config, pool):
     try:
-        proc = run_capped(argv, timeout_s)
+        with _tuned_run(pool, argv, timeout_s, config, out_dir) as proc:
+            failure_path = out_dir / FAILURE_FILE
+            if failure_path.is_file():
+                failure = json.loads(failure_path.read_text())
+                if failure["kind"] == "mixed":
+                    raise MixedModeFallbackError(failure["message"])
+                if failure["kind"] == "stall":
+                    raise StallFallbackError(failure["message"])
+                if failure["kind"] == IPC_FAILURE:
+                    raise ReferenceIpcUnavailable(failure["message"])
+                raise RuntimeError(failure["message"])
+            result_path = out_dir / RESULT_FILE
+            if proc.returncode != 0 or not result_path.is_file():
+                raise RuntimeError(
+                    f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
+                )
+            return json.loads(result_path.read_text())
     except subprocess.TimeoutExpired:
         raise RuntimeError(
             f"tuned cuDNN child timed out after {timeout_s} s (--oracle-timeout)"
         ) from None
-    failure_path = out_dir / FAILURE_FILE
-    if failure_path.is_file():
-        failure = json.loads(failure_path.read_text())
-        if failure["kind"] == "mixed":
-            raise MixedModeFallbackError(failure["message"])
-        if failure["kind"] == "stall":
-            raise StallFallbackError(failure["message"])
-        if failure["kind"] == IPC_FAILURE:
-            raise ReferenceIpcUnavailable(failure["message"])
-        raise RuntimeError(failure["message"])
-    result_path = out_dir / RESULT_FILE
-    if proc.returncode or not result_path.is_file():
+    except WorkerExited as e:
         raise RuntimeError(
-            f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
-        )
-    return json.loads(result_path.read_text())
+            f"tuned cuDNN child exited {e.returncode}: {e.diagnostic}"
+        ) from e
+    except WorkerError as e:
+        raise RuntimeError(str(e)) from e
 
 
 def _pytorch_tuned_argv(
@@ -498,18 +586,9 @@ def _run_pytorch_tuned_child(
     *,
     rotate_count: Optional[int] = None,
     input_spec_path: Optional[Path] = None,
+    pool: Optional[TunedWorkerPool] = None,
 ) -> Dict[str, Any]:
-    """Time tuned PyTorch in a fresh process and return its result row.
-
-    The child owns the conv algorithm cache and the TunableOp results, in a
-    temporary directory that is deleted afterwards. It runs on the tuned
-    selection state of the work dir; no OOTB run uses it. This process's
-    cold-cache flush buffer is freed first, as for the hipDNN child.
-
-    Raises:
-        RuntimeError: If the child fails, times out (``--oracle-timeout``)
-            or reports no successful row.
-    """
+    """Time tuned PyTorch on selection state separate from the OOTB state."""
     from ..common.pytorch_tuning import tuned_subprocess_env
 
     release_flush_buffers()
@@ -522,30 +601,56 @@ def _run_pytorch_tuned_child(
         if input_spec_path is not None:
             argv += ["--internal-input-spec", str(input_spec_path)]
         try:
-            proc = run_capped(
+            with _tuned_run(
+                pool,
                 argv,
                 timeout_s,
-                env=tuned_subprocess_env(
+                config,
+                Path(state_dir),
+                env=lambda: tuned_subprocess_env(
                     state_dir, _tuned_state(config, "pytorch", Path(state_dir))
                 ),
-            )
+            ) as proc:
+                if not output.is_file():
+                    raise RuntimeError(
+                        f"tuned PyTorch child exited {proc.returncode}: "
+                        f"{_child_failure(proc)}"
+                    )
+                document = json.loads(output.read_text())
+                rows = [row for graph in document["graphs"] for row in graph["results"]]
+                if len(rows) != 1:
+                    raise RuntimeError(f"tuned PyTorch child returned {len(rows)} rows")
+                row = rows[0]
+                if row["status"] != "success":
+                    raise RuntimeError(row["message"] or row["status"])
+                if (
+                    config.timing_policy.stall_gate
+                    and row["ootb"]["timing"]["fallback_reason"] == STALL_RERUN_REASON
+                ):
+                    raise StallFallbackError(
+                        "stall gate failed in the tuned PyTorch child"
+                    )
+                for warning in row["warnings"]:
+                    if warning.startswith(DISPATCH_NOT_RECORDED) and (
+                        message := dispatch_failure(warning)
+                    ):
+                        raise RuntimeError(message)
+                return row
         except subprocess.TimeoutExpired:
             raise RuntimeError(
                 f"tuned PyTorch child timed out after {timeout_s} s "
                 "(--oracle-timeout)"
             ) from None
-        if not output.is_file():
+        except StallFallbackError:
+            raise StallFallbackError(
+                "stall gate failed in the tuned PyTorch child"
+            ) from None
+        except WorkerExited as e:
             raise RuntimeError(
-                f"tuned PyTorch child exited {proc.returncode}: "
-                f"{_child_failure(proc)}"
-            )
-        document = json.loads(output.read_text())
-    rows = [row for graph in document["graphs"] for row in graph["results"]]
-    if len(rows) != 1:
-        raise RuntimeError(f"tuned PyTorch child returned {len(rows)} rows")
-    if rows[0]["status"] != "success":
-        raise RuntimeError(rows[0]["message"] or rows[0]["status"])
-    return rows[0]
+                f"tuned PyTorch child exited {e.returncode}: {e.diagnostic}"
+            ) from e
+        except WorkerError as e:
+            raise RuntimeError(str(e)) from e
 
 
 def _stats(data: Optional[Dict[str, Any]], samples: int) -> Optional[BenchmarkStats]:
@@ -572,6 +677,7 @@ def run_pytorch_tuned(
     config: SuiteConfig,
     rotate_count: Optional[int] = None,
     input_spec_path: Optional[Path] = None,
+    pool: Optional[TunedWorkerPool] = None,
 ) -> None:
     """Attach a tuned PyTorch run as ``row.oracle``; never fails the row.
 
@@ -589,21 +695,17 @@ def run_pytorch_tuned(
             ``row.oracle_error``.
     """
     try:
-        extra = (
-            {"input_spec_path": input_spec_path} if input_spec_path is not None else {}
-        )
         child = _run_pytorch_tuned_child(
-            graph_path, config, rotate_count=rotate_count, **extra
+            graph_path,
+            config,
+            rotate_count=rotate_count,
+            input_spec_path=input_spec_path,
+            pool=pool,
         )
         plan = child["ootb"]
         timing = TimingInfo(**plan["timing"])
         kernel = _stats(plan["kernel"], timing.samples)
         host = _stats(plan["host"], timing.samples)
-        if (
-            config.timing_policy.stall_gate
-            and timing.fallback_reason == STALL_RERUN_REASON
-        ):
-            raise StallFallbackError("stall gate failed in the tuned PyTorch child")
         oracle = OracleResult(
             tuning_available=any(
                 node.get("type") in _PYTORCH_TUNABLE_OPS

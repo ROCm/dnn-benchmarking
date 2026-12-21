@@ -11,6 +11,7 @@ from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from .cudnn_graph import translate
 from .pytorch_dispatch import capture_plan_kernels
 from .timing import MixedModeFallbackError, Timer, measure
+from .tuned_cleanup import is_gpu_failure
 
 
 def require_cuda_frontend():
@@ -174,7 +175,7 @@ class CudnnExecutor:
                 self._torch.cuda.synchronize,
             )
 
-    def tune(self, load_ring, rotated_bytes=None, validate=None):
+    def tune(self, load_ring, rotated_bytes=None, validate=None, *, decline_oom=True):
         """Time runnable candidates and select the lowest valid median.
 
         The same timing path measures every candidate. When staging falls
@@ -199,7 +200,9 @@ class CudnnExecutor:
                     with Timer() as build:
                         graph.build_plan_at_index(index)
                         size = graph.get_workspace_size()
-                except self._declines:
+                except self._declines as e:
+                    if is_gpu_failure(str(e)):
+                        raise
                     declined += 1
                     continue
                 finally:
@@ -214,6 +217,8 @@ class CudnnExecutor:
                 try:
                     workspace = self._allocate_workspace(size)
                 except self._torch.cuda.OutOfMemoryError:
+                    if not decline_oom:
+                        raise
                     declined += 1
                     continue
                 next_pack = 0
@@ -230,7 +235,9 @@ class CudnnExecutor:
                         rotated_buffers=len(packs),
                         rotated_bytes=rotated_bytes,
                     )
-                except self._declines:
+                except self._declines as e:
+                    if is_gpu_failure(str(e)):
+                        raise
                     declined += 1
                     continue
                 finally:

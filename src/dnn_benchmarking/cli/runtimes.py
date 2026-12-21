@@ -18,6 +18,7 @@ from ..config.benchmark_config import (
     RuntimeName,
     SuiteConfig,
 )
+from ..execution.oracle import TunedWorkerPool
 from ..execution.pytorch_dispatch import preload_torch
 from ..execution.pytorch_worker import PyTorchWorker, isolate_pytorch
 from ..execution.worker_process import WorkerError
@@ -94,6 +95,9 @@ def start_runtime(
             planners.append(isolated_pytorch_plan)
         else:
             planners.append(_STARTERS[runtime](config, reporter))
+    tuned_workers = TunedWorkerPool() if config.oracle else None
+    if tuned_workers is not None:
+        resources.callback(tuned_workers.close)
     return lambda path, graph_json, infos: run_graph(
         path,
         graph_json,
@@ -103,6 +107,7 @@ def start_runtime(
         planners,
         pytorch_worker=worker,
         cuda_worker=cuda_worker,
+        tuned_workers=tuned_workers,
     )
 
 

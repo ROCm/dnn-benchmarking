@@ -30,6 +30,7 @@ from ..config.benchmark_config import (
     ReferenceProviderName,
     SuiteConfig,
 )
+from ..execution.timing import StallFallbackError
 from ..graph.loader import GraphLoader
 from ..metrics.gpu_smi import is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
@@ -115,6 +116,7 @@ def run_suite_cli(
     argv: Optional[List[str]] = None,
     *,
     tuned_child: bool = False,
+    tuned_worker: bool = False,
 ) -> int:
     """Build the config, run startup checks, run the suite; return the exit code.
 
@@ -127,6 +129,7 @@ def run_suite_cli(
         return 2
     if tuned_child:
         config.tuned_child_input_spec = getattr(args, "internal_input_spec", None)
+        config.tuned_worker = tuned_worker
     if (
         config.oracle
         and RuntimeName.HIPDNN in config.runtimes
@@ -330,7 +333,9 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
     }
 
 
-def _run_one_graph(graph_path: Path, run_graph: GraphRunner) -> GraphResult:
+def _run_one_graph(
+    graph_path: Path, run_graph: GraphRunner, *, propagate_stall: bool = False
+) -> GraphResult:
     """Load and run one graph; any failure becomes a graph-level error.
 
     An unsupported graph (e.g. a tensor data type this tool cannot allocate)
@@ -354,6 +359,8 @@ def _run_one_graph(graph_path: Path, run_graph: GraphRunner) -> GraphResult:
             message=str(e),
         )
     except Exception as e:
+        if propagate_stall and isinstance(e, StallFallbackError):
+            raise
         return GraphResult(
             graph_name=graph_path.stem,
             graph_path=str(graph_path),
@@ -375,7 +382,13 @@ def _run_suite(
     environment = collect_environment_info()
     environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
     items = (
-        (path.stem, partial(_run_one_graph, path, run_graph)) for path in graph_paths
+        (
+            path.stem,
+            partial(
+                _run_one_graph, path, run_graph, propagate_stall=config.tuned_worker
+            ),
+        )
+        for path in graph_paths
     )
     return _run_items(
         items, len(graph_paths), config, output_path, reporter, argv, environment

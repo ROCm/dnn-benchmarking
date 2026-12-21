@@ -24,6 +24,19 @@ class WorkerError(RuntimeError):
     """The worker failed to complete a request."""
 
 
+class WorkerTimeout(WorkerError):
+    pass
+
+
+class WorkerExited(WorkerError):
+    def __init__(self, label: str, returncode: int | None, diagnostic: str):
+        self.returncode = returncode
+        self.diagnostic = diagnostic
+        super().__init__(
+            f"{label}: exited unexpectedly (status {returncode}): {diagnostic}"
+        )
+
+
 class WorkerProcess:
     """Start on demand, and discard the child on transport failure or timeout."""
 
@@ -34,8 +47,11 @@ class WorkerProcess:
         env: Callable[[Path], dict[str, str]],
         *,
         before_stop: Callable[[], None] | None = None,
+        entrypoint: str = "main",
     ):
         self._argv = [sys.executable, "-m", "dnn_benchmarking.worker_entry", module]
+        if entrypoint != "main":
+            self._argv.append(entrypoint)
         self._label = label
         self._env = env
         self._before_stop = before_stop
@@ -44,6 +60,8 @@ class WorkerProcess:
         )
         self.root = Path(self._root.name)
         self._log = self.root / "worker.log"
+        self._log.touch()
+        self._log_start = 0
         self._proc: subprocess.Popen[str] | None = None
         self._reader: Thread | None = None
         self._responses: Queue[str] = Queue()
@@ -55,7 +73,11 @@ class WorkerProcess:
             with self._log.open("wb") as log:
                 proc = subprocess.Popen(
                     self._argv,
-                    env=self._env(self.root),
+                    env={
+                        **self._env(self.root),
+                        "DNN_BENCH_WORKER_PARENT_PID": str(os.getpid()),
+                        "PYTHONUNBUFFERED": "1",
+                    },
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
                     stderr=log,
@@ -80,10 +102,10 @@ class WorkerProcess:
         finally:
             responses.put("")
 
-    def _diagnostic(self) -> str:
+    def diagnostic(self) -> str:
         try:
             with self._log.open("rb") as log:
-                log.seek(max(0, self._log.stat().st_size - 8192))
+                log.seek(max(self._log_start, self._log.stat().st_size - 8192))
                 lines = log.read().decode(errors="replace").strip().splitlines()
         except OSError:
             return "no output"
@@ -112,25 +134,36 @@ class WorkerProcess:
         if len(message.encode("utf-8")) > 4096:
             raise WorkerError(f"{self._label}: request metadata exceeds 4096 bytes")
         try:
+            if proc is not None or (
+                self._proc is not None and self._proc.poll() is None
+            ):
+                self._log_start = self._log.stat().st_size
+            else:
+                self._log_start = 0
             if proc is None:
                 proc = self._start()
             proc.stdin.write(message)
             proc.stdin.flush()
             line = self._responses.get(timeout=timeout_s or None)
             if not line:
-                raise OSError(f"exited unexpectedly (status {proc.poll()})")
+                try:
+                    proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+                self._stop(kill=True)
+                raise WorkerExited(self._label, proc.returncode, self.diagnostic())
             response = json.loads(line)
             if not isinstance(response, dict):
                 raise ValueError("invalid worker response")
         except Empty:
             self._stop(kill=True)
-            raise WorkerError(
+            raise WorkerTimeout(
                 f"{self._label} timed out after {timeout_s} s (--oracle-timeout): "
-                f"{self._diagnostic()}"
+                f"{self.diagnostic()}"
             ) from None
         except (OSError, ValueError) as e:
             self._stop(kill=True)
-            raise WorkerError(f"{self._label}: {e}: {self._diagnostic()}") from e
+            raise WorkerError(f"{self._label}: {e}: {self.diagnostic()}") from e
         except BaseException:
             self._stop(kill=True)
             raise
@@ -176,9 +209,9 @@ class WorkerProcess:
             self._reader.join(timeout=1)
             self._reader = None
 
-    def close(self) -> None:
+    def close(self, *, kill: bool = False) -> None:
         try:
-            self._stop()
+            self._stop(kill=kill)
         finally:
             self._root.cleanup()
 
