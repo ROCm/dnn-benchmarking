@@ -13,7 +13,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import sysconfig
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
@@ -780,9 +779,16 @@ else:
     print(lib.nvrtcCompileProgram())
 """
     env = os.environ.copy()
-    env.pop("LD_LIBRARY_PATH", None)
-    if sysconfig.get_config_var("Py_ENABLE_SHARED"):
-        env["LD_LIBRARY_PATH"] = sysconfig.get_config_var("LIBDIR")
+    search_paths = [
+        entry
+        for entry in env.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+        if entry
+        and Path(entry).resolve() != libdir.resolve()
+        and "nvidia" not in Path(entry).parts
+        and not any(part.startswith("cuda") for part in Path(entry).parts)
+    ]
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(search_paths)
+    assert libdir.resolve() not in (Path(entry).resolve() for entry in search_paths)
     for mode, expected in (("unfixed", "7"), ("fixed", "42")):
         result = subprocess.run(
             [sys.executable, "-c", script, str(nvrtc), mode],
