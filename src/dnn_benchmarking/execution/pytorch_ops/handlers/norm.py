@@ -113,18 +113,34 @@ def _reshape_affine_for_broadcast(
 
 
 def _rmsnorm_layout_from_shapes(
-    x_shape: Sequence[int], scale_shape: Sequence[int]
+    x_shape: Sequence[int],
+    scale_shape: Sequence[int],
+    inv_shape: Optional[Sequence[int]] = None,
 ) -> Tuple[str, Tuple[int, ...], Tuple[int, ...], Optional[Tuple[int, ...]]]:
     x = tuple(int(dim) for dim in x_shape)
     scale = tuple(int(dim) for dim in scale_shape)
 
-    if _shape_is_channel_affine(scale, x):
+    stripped = _strip_leading_singletons(scale)
+    trailing_matches = (
+        bool(stripped)
+        and len(stripped) <= len(x)
+        and tuple(x[-len(stripped) :]) == stripped
+    )
+    trailing_stat = (
+        (*x[: -len(stripped)], *([1] * len(stripped))) if trailing_matches else None
+    )
+    channel_stat = (*x[:2], *([1] * (len(x) - 2)))
+    use_trailing_stat = (
+        inv_shape is not None
+        and tuple(inv_shape) == trailing_stat
+        and trailing_stat != channel_stat
+    )
+    if _shape_is_channel_affine(scale, x) and not use_trailing_stat:
         broadcast_shape = (1, x[1], *([1] * (len(x) - 2)))
         reduce_dims = tuple(range(2, len(x)))
         return "channel", reduce_dims, broadcast_shape, None
 
-    stripped = _strip_leading_singletons(scale)
-    if stripped and len(stripped) <= len(x) and tuple(x[-len(stripped) :]) == stripped:
+    if trailing_matches:
         reduce_dims = tuple(range(len(x) - len(stripped), len(x)))
         broadcast_shape = (*([1] * (len(x) - len(stripped))), *stripped)
         return "trailing", reduce_dims, broadcast_shape, stripped
@@ -153,11 +169,13 @@ def _rmsnorm_graph_can_use_builtin(
         return False
     x_shape = _tensor_shape(graph_json, int(x_uid))
     scale_shape = _tensor_shape(graph_json, int(scale_uid))
+    inv_uid = _node_uid(node, "inv_rms_tensor_uid", ("outputs",), required=False)
+    inv_shape = _tensor_shape(graph_json, int(inv_uid)) if inv_uid is not None else None
     if x_shape is None or scale_shape is None:
         return False
     try:
         layout, _dims, _broadcast_shape, normalized_shape = _rmsnorm_layout_from_shapes(
-            x_shape, scale_shape
+            x_shape, scale_shape, inv_shape
         )
     except ValueError:
         return False
@@ -165,9 +183,9 @@ def _rmsnorm_graph_can_use_builtin(
 
 
 def _rmsnorm_layout(
-    x: torch.Tensor, scale: torch.Tensor
+    x: torch.Tensor, scale: torch.Tensor, inv_shape: Optional[Sequence[int]] = None
 ) -> Tuple[str, Tuple[int, ...], Tuple[int, ...], Optional[Tuple[int, ...]]]:
-    return _rmsnorm_layout_from_shapes(x.shape, scale.shape)
+    return _rmsnorm_layout_from_shapes(x.shape, scale.shape, inv_shape)
 
 
 @register_handler("LayernormAttributes")
@@ -250,7 +268,7 @@ def compile_rmsnorm(
         scale = _tensor(tensors, scale_uid, node)
         epsilon = _scalar_value(tensors, epsilon_uid, node)
         layout, reduce_dims, broadcast_shape, normalized_shape = _rmsnorm_layout(
-            x, scale
+            x, scale, inv_shape
         )
 
         use_builtin = (
@@ -331,7 +349,7 @@ def compile_rmsnorm_backward(
         ).to(device=x.device)
 
         _layout, reduce_dims, broadcast_shape, _normalized_shape = _rmsnorm_layout(
-            x, scale
+            x, scale, inv_rms.shape
         )
         scale_b = _reshape_affine_for_broadcast(
             scale, broadcast_shape, x, "RMSNorm scale"

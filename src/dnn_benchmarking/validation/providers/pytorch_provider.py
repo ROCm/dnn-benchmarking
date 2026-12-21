@@ -92,6 +92,7 @@ def _sdpa_scratch_bytes(
         _sdpa_bool,
         _sdpa_derive_mask,
     )
+    from ...metrics.analytical.sdpa import sdpa_band
 
     inputs = node.get("inputs") or {}
     q = _dims(_uid_tensor(inputs, "q_tensor_uid", tensors))
@@ -115,8 +116,9 @@ def _sdpa_scratch_bytes(
     alibi = _sdpa_bool(node, "alibi_mask")
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)
+        _, right_bound, _ = sdpa_band(node)
     except ValueError:
-        causal, window, bottom_right = False, None, False  # reference declines
+        causal, window, bottom_right, right_bound = False, None, False, None
 
     row_bytes = rows * kv_len * 4  # one query row of float32 scores
     block_rows = _block_rows(q_len, row_bytes)
@@ -145,10 +147,14 @@ def _sdpa_scratch_bytes(
     expanded = rows * kv_len * head_dim * 4 * 2
     if backward:
         expanded *= 2
-    needs_band = window is not None or (bottom_right and q_len not in (1, kv_len))
+    needs_band = (
+        window is not None
+        or right_bound not in (None, 0)
+        or (bottom_right and q_len not in (1, kv_len))
+    )
     # Two float32 masks (zeros, then masked_fill) and two bool masks.
     band = q_len * kv_len * (2 * 4 + 2) if needs_band else 0
-    has_bounds = causal or window is not None or bottom_right
+    has_bounds = causal or window is not None or right_bound is not None
     sink_mask = q_len * kv_len * 4 if manual and has_bounds else 0
     return block + expanded + band + sink_mask + alibi_mask
 

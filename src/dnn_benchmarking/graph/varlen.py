@@ -394,15 +394,14 @@ def live_rows(
     is_causal: bool,
     window: Optional[int],
     bottom_right: bool,
+    *,
+    right_bound: Optional[int] = 0,
 ) -> Tuple[int, int]:
     """Return the half-open range ``[start, stop)`` of query rows with a key.
 
-    Arguments follow ``_sdpa_derive_mask``: row ``i`` keeps keys ``k`` with
-    ``k <= i + shift`` and, with a window width ``w``, ``k > i + shift - w``,
-    where ``shift`` is ``lkv - lq`` for bottom-right alignment and 0 otherwise.
-    Leading rows with ``i + shift < 0`` have no key. With a window, trailing
-    rows with ``i + shift - w >= lkv - 1`` have none either. ``start == stop``
-    when no row has a key.
+    With shift ``lkv - lq`` for bottom-right alignment, row ``i`` keeps keys
+    above ``i + shift - window`` and at most ``i + shift + right_bound``.
+    A ``None`` bound has no limit. Return an empty range when no row has a key.
     """
     if lq <= 0 or lkv <= 0:
         return 0, 0
@@ -411,7 +410,7 @@ def live_rows(
     if window is not None and window <= 0:
         return 0, 0
     shift = lkv - lq if bottom_right else 0
-    start = min(lq, max(0, -shift))
+    start = 0 if right_bound is None else min(lq, max(0, -shift - right_bound))
     stop = lq
     if window is not None:
         stop = min(lq, lkv - 1 + window - shift)

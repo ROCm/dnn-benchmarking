@@ -2044,8 +2044,30 @@ class TestPyTorchOpsNewHandlers:
                 6,
                 lambda i, j: i + 2 <= j <= i + 3,
             ),
+            (
+                {"left_bound": 2, "right_bound": 1, "diagonal_alignment": "TOP_LEFT"},
+                3,
+                6,
+                lambda i, j: i - 1 <= j <= i + 1,
+            ),
+            (
+                {
+                    "left_bound": 2,
+                    "right_bound": 2,
+                    "diagonal_alignment": "BOTTOM_RIGHT",
+                },
+                3,
+                6,
+                lambda i, j: i + 2 <= j <= i + 5,
+            ),
         ],
-        ids=["bottom-right", "window", "bottom-right-window"],
+        ids=[
+            "bottom-right",
+            "window",
+            "bottom-right-window",
+            "forward-top",
+            "forward-bottom",
+        ],
     )
     def test_sdpa_backward_bounds_match_autograd(
         self, attrs, q_len: int, kv_len: int, keep
@@ -3314,6 +3336,34 @@ class TestPyTorchSdpaPaged:
         for s, (v, q_len) in enumerate(zip(dense_v, self.Q_LENS)):
             expected[s, :, :q_len, :] = v[:, :q_len, :].repeat_interleave(rep, dim=0)
         assert torch.allclose(tensors[4], expected, atol=1e-5)
+
+    @pytest.mark.parametrize("bottom_right", [False, True])
+    def test_paged_forward_looking_band(self, bottom_right) -> None:
+        q, k_pages, v_pages, page_table, dense_k, dense_v = self._build()
+        tensors = self._tensors(q, k_pages, v_pages, page_table)
+        pytorch_ops.execute_graph(
+            self._graph(
+                left_bound=2,
+                right_bound=2,
+                diagonal_alignment="BOTTOM_RIGHT" if bottom_right else "TOP_LEFT",
+            ),
+            tensors,
+        )
+        expected = torch.zeros_like(q)
+        rep = self.HQ // self.HKV
+        for s, (qlen, kvlen) in enumerate(zip(self.Q_LENS, self.KV_LENS)):
+            shift = kvlen - qlen if bottom_right else 0
+            rows = torch.arange(qlen)[:, None] + shift
+            keys = torch.arange(kvlen)[None, :]
+            keep = (keys > rows - 2) & (keys <= rows + 2)
+            scores = q[s, :, :qlen, :] @ dense_k[s].repeat_interleave(rep, 0).transpose(
+                -2, -1
+            )
+            scores = scores / (self.D**0.5)
+            expected[s, :, :qlen, :] = scores.masked_fill(~keep, -torch.inf).softmax(
+                -1
+            ) @ dense_v[s].repeat_interleave(rep, 0)
+        torch.testing.assert_close(tensors[4], expected)
 
     def test_replay_reads_seq_lens_from_host_once(self, monkeypatch) -> None:
         """A seq_len .tolist() on every replay syncs the stream inside the staged
@@ -4861,11 +4911,6 @@ class TestPyTorchSdpaMaskDerivation:
             ({"left_bound": -5}, "below -1"),
             # cuDNN's left_bound counts the diagonal, so 0 keeps no keys.
             ({"left_bound": 0, "right_bound": 0}, "left_bound 0"),
-            ({"right_bound": 3}, "forward-looking band"),
-            # hipDNN keeps k <= q + right_bound; an unbounded or positive right
-            # edge is not the causal band the reference builds.
-            ({"left_bound": 2}, "forward-looking band"),
-            ({"left_bound": 2, "right_bound": 1}, "forward-looking band"),
         ],
     )
     def test_illegal_bounds_are_declined(self, attributes, match) -> None:

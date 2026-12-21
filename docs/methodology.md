@@ -138,8 +138,9 @@ first `enqueue()`, so `first_call_ms` includes it and `kernel_med` does not:
   `--pytorch-sdpa-backend math`, `efficient`, `cudnn` or `overrideable`. Those
   strict backends can reject `enable_gqa`, and a row that does not use it
   still runs.
-- Sliding-window and bottom-right masks, where a graph needs one, are built
-  once. The dense per-sequence K and V of paged graphs are also built once. A
+- Diagonal band masks, including forward-looking and bottom-right bounds,
+  are built once when a graph needs one. The dense per-sequence K and V of
+  paged graphs are also built once. A
   timed paged iteration does one SDPA call per sequence. A packed Q (one
   batch row for all sequences) then gets one `torch.cat` along the query
   axis. A Q with one batch row per sequence, padded or ragged, gets a scatter
@@ -180,7 +181,7 @@ as unsupported and does not time them. On ROCm, Flash rejects any
 `attn_mask` and memory-efficient rejects GQA, so the skipped rows are the
 GQA graphs that need a mask tensor:
 
-- a sliding window (any `left_bound`);
+- a sliding window (any `left_bound` or positive `right_bound`);
 - bottom-right causal with a query length above 1 that differs from the KV
   length;
 - an explicit `attn_mask` input;

@@ -192,6 +192,7 @@ class _SdpaPlan(NamedTuple):
     scale_uid: Optional[int]
     attn_scale_value: Any
     window: Optional[int]
+    right_bound: Optional[int]
     bottom_right: bool
     sink_uid: Optional[int]
     alibi: bool
@@ -310,6 +311,7 @@ def _plan_sdpa_common(
 
     mask_uid = _optional_uid(node, "attn_mask_tensor_uid")
     is_causal, window, bottom_right = _sdpa_derive_mask(node)
+    _, right_bound, _ = sdpa_band(node)
     alibi = _sdpa_bool(node, "alibi_mask")
     if alibi:
         # hipDNN's reference (isSupportedSdpaAlibi) requires top-left
@@ -321,7 +323,7 @@ def _plan_sdpa_common(
                 "SDPA ALiBi does not support bottom-right causal alignment; "
                 "hipDNN's ALiBi form requires top-left alignment"
             )
-        if not is_causal and window is None:
+        if right_bound != 0:
             raise ValueError(
                 "SDPA ALiBi requires top-left causal masking or a top-left "
                 "sliding window"
@@ -336,6 +338,7 @@ def _plan_sdpa_common(
         scale_uid=scale_uid,
         attn_scale_value=attn_scale_value,
         window=window,
+        right_bound=right_bound,
         bottom_right=bottom_right,
         sink_uid=sink_uid,
         alibi=alibi,
@@ -354,17 +357,13 @@ def _sdpa_derive_mask(
     keeps ``L`` keys up to and including the diagonal, so the window width is
     ``L``; ``left_bound = 0`` raises ValueError. ``is_causal`` is reserved for
     PyTorch's native top-left mask; bottom-right masks are materialized as
-    additive masks. A band with a forward-looking right edge raises
-    ValueError: the reference cannot express it.
+    additive masks. Other bands are materialized as additive masks.
     """
     left, right, bottom_right = sdpa_band(node)
     if right is None and left is None:
         return False, None, False
     if right != 0:
-        raise ValueError(
-            f"SDPA right_bound {-1 if right is None else right} is a forward-looking "
-            "band the reference cannot express"
-        )
+        return False, left, bottom_right
     if left is None:
         return (False, None, True) if bottom_right else (True, None, False)
     return False, left, bottom_right
@@ -396,6 +395,7 @@ def _diagonal_band_mask(
     width: Optional[int],
     *,
     bottom_right: bool,
+    right_bound: Optional[int] = 0,
     device: torch.device,
     dtype: torch.dtype,
     rows: Optional[Tuple[int, int]] = None,
@@ -403,14 +403,18 @@ def _diagonal_band_mask(
     """Build the additive diagonal-band mask used by hipDNN SDPA.
 
     Bottom-right alignment shifts the diagonal by ``kv_len - q_len``. A
-    ``None`` width leaves the lower edge unbounded, producing a causal mask.
-    ``rows`` limits the mask to query rows ``[start, end)``.
+    ``None`` width or right bound leaves that edge unbounded. ``rows`` limits
+    the mask to query rows ``[start, end)``.
     """
     start, end = (0, q_len) if rows is None else rows
     q_idx = torch.arange(start, end, device=device).unsqueeze(-1)
     k_idx = torch.arange(kv_len, device=device).unsqueeze(0)
     diagonal = q_idx + (kv_len - q_len if bottom_right else 0)
-    keep = k_idx <= diagonal
+    keep = (
+        torch.ones((end - start, kv_len), device=device, dtype=torch.bool)
+        if right_bound is None
+        else k_idx <= diagonal + right_bound
+    )
     if width is not None:
         keep &= k_idx > diagonal - width
     mask = torch.zeros((end - start, kv_len), device=device, dtype=dtype)
@@ -553,6 +557,8 @@ def _attention_bounds(
     extra_bias: Optional[torch.Tensor],
     is_causal: bool,
     like: torch.Tensor,
+    *,
+    right_bound: Optional[int] = 0,
 ) -> Tuple[Optional[torch.Tensor], bool]:
     """The ``(attn_mask, is_causal)`` pair that expresses a call's bounds.
 
@@ -567,21 +573,25 @@ def _attention_bounds(
     Passing those natively keeps the fused kernels eligible, since Flash
     rejects any ``attn_mask``. A bias always needs the band as a mask tensor.
     """
-    if extra_bias is None:
-        if window is None and not bottom_right:
-            return None, is_causal
-        if window is None:
-            if q_len == kv_len:
-                return None, True
-            if q_len == 1:
-                return None, False
-    elif window is None and not bottom_right and not is_causal:
+    if window is None and right_bound is None:
         return extra_bias, False
+    if right_bound == 0:
+        if extra_bias is None:
+            if window is None and not bottom_right:
+                return None, is_causal
+            if window is None:
+                if q_len == kv_len:
+                    return None, True
+                if q_len == 1:
+                    return None, False
+        elif window is None and not bottom_right and not is_causal:
+            return extra_bias, False
     band = _diagonal_band_mask(
         q_len,
         kv_len,
         window,
         bottom_right=bottom_right,
+        right_bound=right_bound,
         device=like.device,
         dtype=like.dtype,
     )
@@ -836,6 +846,7 @@ def _plan_paged_sdpa(
     rep_v: int,
     window: Optional[int],
     bottom_right: bool,
+    right_bound: Optional[int],
     sink: Optional[torch.Tensor],
 ) -> List[_PagedSegment]:
     """Gather a paged KV cache into dense per-sequence K/V and masks.
@@ -930,7 +941,14 @@ def _plan_paged_sdpa(
             v_seq = v_seq.unsqueeze(0)
         seq_q_len = int(q_seq.shape[-2])
         seq_mask, seq_causal = _attention_bounds(
-            seq_q_len, kv_len, window, bottom_right, None, is_causal, q
+            seq_q_len,
+            kv_len,
+            window,
+            bottom_right,
+            None,
+            is_causal,
+            q,
+            right_bound=right_bound,
         )
         if sink is not None:
             # Sinks run the manual fp32 attention: its operands replace K/V.
@@ -1330,11 +1348,23 @@ def _plan_varlen_sdpa(
     for b, (lq, lkv) in enumerate(zip(q_lens, kv_lens)):
         if lkv == 0:
             continue
-        start, stop = live_rows(lq, lkv, plan.is_causal, plan.window, plan.bottom_right)
+        start, stop = live_rows(
+            lq,
+            lkv,
+            plan.is_causal,
+            plan.window,
+            plan.bottom_right,
+            right_bound=plan.right_bound,
+        )
         rows = stop - start
         if rows <= 0:
             continue
-        if start and plan.window is None and plan.bottom_right:
+        if (
+            start
+            and plan.window is None
+            and plan.bottom_right
+            and plan.right_bound == 0
+        ):
             # The trimmed block is top-left causal: keep the call native.
             band, causal = _attention_bounds(
                 rows, lkv, None, True, None, plan.is_causal, q
@@ -1342,7 +1372,14 @@ def _plan_varlen_sdpa(
             mask = band
         else:
             band, causal = _attention_bounds(
-                lq, lkv, plan.window, plan.bottom_right, None, plan.is_causal, q
+                lq,
+                lkv,
+                plan.window,
+                plan.bottom_right,
+                None,
+                plan.is_causal,
+                q,
+                right_bound=plan.right_bound,
             )
             mask = None
             if band is not None:
@@ -1723,6 +1760,7 @@ def compile_sdpa(
             attn_mask,
             is_causal,
             q,
+            right_bound=plan.right_bound,
         )
 
     def block_bounds(
@@ -1736,7 +1774,7 @@ def compile_sdpa(
             return lambda start, end: _alibi_mask_rows(
                 start, end, q_len, kv_len, slopes, attn_mask, plan.window
             )
-        banded = is_causal or plan.window is not None or plan.bottom_right
+        banded = is_causal or plan.window is not None or plan.right_bound is not None
 
         def rows(start: int, end: int) -> Optional[torch.Tensor]:
             mask = _rows(attn_mask, start, end)
@@ -1749,6 +1787,7 @@ def compile_sdpa(
                 kv_len,
                 plan.window,
                 bottom_right=plan.bottom_right,
+                right_bound=plan.right_bound,
                 device=q.device,
                 dtype=torch.float32,
                 rows=(start, end),
@@ -1843,6 +1882,7 @@ def compile_sdpa(
             rep_v,
             plan.window,
             plan.bottom_right,
+            plan.right_bound,
             sink,
         )
         q_float = None if sink is None else q.to(dtype=torch.float32)
@@ -2102,6 +2142,9 @@ def compile_sdpa(
                 *setup(tensors, "stats", lambda: stats_operands(tensors, q, k, d)),
                 d.scale,
             )
+        elif d.attn_mask is not None and not isinstance(tensors, ReplayTensors):
+            empty = torch.isneginf(d.attn_mask).all(dim=-1, keepdim=True)
+            stats = stats.masked_fill(empty, float("-inf"))
         _store_tensor(tensors, stats_uid, stats)
 
     return run
@@ -2518,7 +2561,11 @@ def compile_sdpa_backward(
             "SDPA: the PyTorch reference does not implement dropout with "
             "ragged or variable-length K/V"
         )
-    if is_varlen and (plan.window is not None or plan.bottom_right):
+    if is_varlen and (
+        plan.window is not None
+        or plan.bottom_right
+        or plan.right_bound not in (None, 0)
+    ):
         raise ValueError(
             "SDPA bottom-right/sliding-window bounds with variable lengths are "
             "not supported by the PyTorch reference backward"
@@ -2572,6 +2619,7 @@ def compile_sdpa_backward(
             attn_mask,
             plan.is_causal,
             q,
+            right_bound=plan.right_bound,
         )
         return attn_mask, causal, float(scale), rep_k, rep_v
 
