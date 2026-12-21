@@ -428,7 +428,9 @@ Version 1 and version 2 do not generate the same values for a given seed.
 The tool keeps control values on the host. These include sequence lengths,
 offset tables, page tables, and scalar parameters. The tool allocates data
 buffers after an engine accepts the graph. If the GPU runtime compiler is
-available, the tool fills those buffers on the GPU. Otherwise, the CPU
+available, the tool fills those buffers on the GPU. The GPU groups independent
+regions with the same element width into one launch. It preserves the write
+order for overlapping regions. Without a GPU runtime compiler, the CPU
 generates the same values for upload. Child processes regenerate data
 buffers from the recipe version, seed, and control values.
 
