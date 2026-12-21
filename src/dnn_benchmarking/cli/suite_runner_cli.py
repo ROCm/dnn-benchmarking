@@ -4,7 +4,9 @@
 """Suite CLI: config, startup checks, the per-graph loop, result writes, exit codes."""
 
 import argparse
+import ctypes
 import os
+import re
 import signal
 import sys
 import threading
@@ -31,7 +33,7 @@ from ..config.benchmark_config import (
     SuiteConfig,
 )
 from ..graph.loader import GraphLoader
-from ..metrics.gpu_smi import is_amdsmi_available
+from ..metrics.gpu_smi import _loaded_hip_runtime, is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
 from ..metrics.profiling_orchestrator import check_requested_tools
 from ..reporting.reporter import Reporter
@@ -382,6 +384,72 @@ def _run_suite(
     )
 
 
+_STICKY_FAULT = re.compile(
+    r"\b(?:CUDA_ERROR_(?:MISALIGNED_ADDRESS|ILLEGAL_ADDRESS|ILLEGAL_INSTRUCTION|"
+    r"LAUNCH_FAILED|HARDWARE_STACK_ERROR|ASSERT|ECC_UNCORRECTABLE|LAUNCH_TIMEOUT|"
+    r"INVALID_ADDRESS_SPACE|INVALID_PC)|"
+    r"hipError(?:IllegalAddress|MisalignedAddress|IllegalInstruction|LaunchFailure|"
+    r"LaunchTimeOut|HardwareStackError|Assert|ECCNotCorrectable|InvalidAddressSpace|"
+    r"InvalidPC)|sticky error detected|illegal memory access|"
+    r"misaligned address|device-side assert(?:ion)?|uncorrectable ECC)\b",
+    re.IGNORECASE,
+)
+_STICKY_STATUS = re.compile(
+    r"\b(?:CUDA|HIP|cuDNN)\b[^\n]{0,100}?\b(?:status|error(?:\s+code)?)\s*[:=]?\s*"
+    r"(?:214|700|702|710|714|715|716|717|718|719)\b",
+    re.IGNORECASE,
+)
+_STICKY_CODES = {214, 700, 702, 710, 714, 715, 716, 717, 718, 719}
+
+
+def _sticky_message(message: Optional[str]) -> bool:
+    return bool(
+        message and (_STICKY_FAULT.search(message) or _STICKY_STATUS.search(message))
+    )
+
+
+def _probe_device_fault() -> Optional[str]:
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None)
+    if cuda is not None and getattr(cuda, "is_initialized", lambda: False)():
+        try:
+            cuda.synchronize()
+        except Exception as e:
+            message = f"{type(e).__name__}: {e}"
+            if _sticky_message(message):
+                return message
+
+    hip = _loaded_hip_runtime()
+    if hip is not None:
+        try:
+            context = ctypes.c_void_p()
+            status = hip.hipCtxGetCurrent(ctypes.byref(context))
+            if status == 0 and context.value:
+                status = hip.hipDeviceSynchronize()
+            if status in _STICKY_CODES:
+                return f"HIP device health probe returned status {status}"
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
+def _graph_device_fault(graph: GraphResult) -> Optional[str]:
+    messages = [graph.error, graph.message]
+    for row in graph.results:
+        messages.extend((row.error_message, row.skip_reason, row.oracle_error))
+        for plan in (row.ootb, row.oracle):
+            if plan is not None and plan.correctness is not None:
+                messages.append(plan.correctness.error_message)
+    for message in messages:
+        if _sticky_message(message):
+            return message
+    if graph.error or any(
+        row.status == "error" or row.oracle_error for row in graph.results
+    ):
+        return _probe_device_fault()
+    return None
+
+
 def _run_items(
     items: Iterable[tuple[str, Callable[[], GraphResult]]],
     total: int,
@@ -411,6 +479,7 @@ def _run_items(
 
     interrupted: Optional[int] = None
     invalid_knob: Optional[str] = None
+    device_fault: Optional[str] = None
     previous_sigterm = (
         signal.signal(signal.SIGTERM, _raise_terminated)
         if signal.getsignal(signal.SIGTERM) is not None
@@ -424,11 +493,18 @@ def _run_items(
             gr = run_one()
             suite.graphs.append(gr)
             reporter.print_graph_table(gr)
+            device_fault = _graph_device_fault(gr)
+            if device_fault:
+                reporter.error(
+                    f"GPU context fault after graph {gr.graph_name}: {device_fault}; "
+                    "stopping the suite"
+                )
+                break
             if time.monotonic() - last_write >= WRITE_INTERVAL_S:
                 write()  # a failure is reported; the final write decides
                 last_write = time.monotonic()
         suite.run.finished_at = _now()
-        suite.run.complete = True
+        suite.run.complete = device_fault is None
     except InvalidKnobError as e:
         invalid_knob = str(e)
     except KeyboardInterrupt:
@@ -474,7 +550,7 @@ def _run_items(
     )
     if config.oracle:
         reporter.print_oracle_summary(suite.graphs)
-    return _exit_code(suite, write_ok)
+    return max(_exit_code(suite, write_ok), 1 if device_fault else 0)
 
 
 def _exit_code(suite: SuiteResult, write_ok: bool) -> int:

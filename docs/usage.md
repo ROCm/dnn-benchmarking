@@ -1216,12 +1216,17 @@ After Ctrl-C or SIGTERM the file holds every completed graph and has
 30 seconds after SIGTERM (for example, blocked in a hung GPU kernel) exits
 with code 143 without it. The file then holds the last periodic write.
 
+If a graph reports an unrecoverable GPU context fault, the tool stops the
+suite. The final file includes that graph and has `run.complete = false`.
+The diagnostic names the graph and fault. Start a new process to run the
+remaining graphs.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. A run where every row is skipped also exits 0. |
-| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
+| 1 | An engine row error, a graph error, an unrecoverable GPU context fault, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
 | 2 | Usage error: a bad flag (a `--tag` without `KEY=VALUE`, a store URL without a bucket), a bad config file, an option that the runtime does not support, an unknown `--engine`, an unknown `--knob` ID or wrong `--knob` value type, an unreadable or malformed `--knob-candidates` file, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. If `-o` is set and a fatal `--knob` fails mid-run, the written file holds the graphs finished so far with `run.complete = false`. Per-graph `--knob` domain or range mismatches skip that row instead. |
 | 3 | At least one engine row failed validation. |
 | 130 | Interrupted by SIGINT (Ctrl-C). |
