@@ -115,6 +115,8 @@ def _worker_scope(root):
     popen = subprocess.Popen
 
     def launch(argv, **kwargs):
+        if argv[:3] != [sys.executable, "-m", "dnn_benchmarking.worker_entry"]:
+            return popen(argv, **kwargs)
         proc = popen([sys.executable, "-c", _CHILD, *argv[3:]], **kwargs)
         processes.append(proc)
         return proc
