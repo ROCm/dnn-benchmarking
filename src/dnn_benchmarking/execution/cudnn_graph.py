@@ -195,10 +195,11 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
         attn_mask="bias",
         seq_len_q="seq_len_q",
         seq_len_kv="seq_len_kv",
+        sink_token="sink_token",
     )
     if backward:
         ports.update(o="o", do="dO", stats="stats")
-        auxiliary = {"dbias": "dBias"}
+        auxiliary = {"dbias": "dBias", "dsink_token": "dSink_token"}
         result_ports = "dq dk dv"
         if (deterministic := p.pop("is_deterministic_algorithm", None)) is not None:
             if type(deterministic) is not bool:
@@ -209,7 +210,6 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
             page_table_k="paged_attention_k_table",
             page_table_v="paged_attention_v_table",
             block_mask="block_mask",
-            sink_token="sink_token",
             cu_seq_len_q="cu_seq_len_q",
             cu_seq_len_kv="cu_seq_len_kv",
         )
@@ -287,7 +287,10 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
                 raise UnsupportedGraphError(
                     f"Multiple producers for cuDNN tensor {uid}"
                 )
-            args[dst] = tensors[uid] = descriptor(uid)
+            tensor = descriptor(uid)
+            if dst == "dSink_token" and tensor.data_type != fe.data_type.FLOAT:
+                raise UnsupportedGraphError("cuDNN SDPA dSink_token must use FLOAT")
+            args[dst] = tensors[uid] = tensor
     fn = g.sdpa_backward if backward else g.sdpa
     return fn(**args, **common), result_ports
 

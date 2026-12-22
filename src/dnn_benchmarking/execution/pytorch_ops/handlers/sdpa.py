@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 
 import torch
 
+from ....common.dtypes import get_dtype
 from ....common.exceptions import UnsupportedGraphError
 from ....config.benchmark_config import PyTorchSdpaBackendName
 from ....graph.loader import tensor_data_type, tensors_by_uid
@@ -271,7 +272,6 @@ def _forward_dropout_form(dropout: SdpaDropout) -> Optional[str]:
 def _plan_sdpa_common(
     node: Dict[str, Any],
     allow_paged: bool = False,
-    allow_sink: bool = False,
 ) -> _SdpaPlan:
     unsupported = [
         "block_mask_tensor_uid",
@@ -282,8 +282,6 @@ def _plan_sdpa_common(
         "scale_s_tensor_uid",
         "scale_o_tensor_uid",
     ]
-    if not allow_sink:
-        unsupported.append("sink_token_tensor_uid")
     _sdpa_unsupported_if_present(node, unsupported)
     operands = sdpa_operands(node)
     if not allow_paged:
@@ -1621,7 +1619,7 @@ def compile_sdpa(
     k_uid = _required_input_uid(node, "k_tensor_uid")
     v_uid = _required_input_uid(node, "v_tensor_uid")
     o_uid = _required_output_uid(node, "o_tensor_uid")
-    plan = _plan_sdpa_common(node, allow_paged=True, allow_sink=True)
+    plan = _plan_sdpa_common(node, allow_paged=True)
     is_causal = plan.is_causal
     operands = sdpa_operands(node)
     stats_uid = operands.stats
@@ -2446,6 +2444,9 @@ def _sdpa_gradients(
     keep: Optional[torch.Tensor] = None,
     keep_scale: float = 1.0,
     scale_inv: float = 1.0,
+    *,
+    sink_logits: Optional[torch.Tensor] = None,
+    dsink: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp32 ``(dQ, dK, dV)`` of one backward, dK and dV at the query head count.
 
@@ -2481,7 +2482,8 @@ def _sdpa_gradients(
             scale,
             alibi_slopes,
         )
-        probs = scores.sub_(_rows(stats, start, end)).exp_()
+        stats_block = _rows(stats, start, end)
+        probs = scores.sub_(stats_block).exp_()
         row_dot = (do_block * o_f[..., start:end, :]).sum(dim=-1, keepdim=True)
         d_scores = torch.matmul(do_block, v_f.transpose(-2, -1))
         keep_block = None
@@ -2489,6 +2491,9 @@ def _sdpa_gradients(
             keep_block = _rows(keep, start, end)
             d_scores.mul_(keep_block)
             row_dot.mul_(scale_inv)
+        if dsink is not None:
+            sink_grad = (sink_logits - stats_block).exp_().mul_(row_dot)
+            dsink.sub_(sink_grad.sum(dim=(0, 2, 3)), alpha=keep_scale)
         d_scores.sub_(row_dot).mul_(probs).mul_(keep_scale)
         if dbias is not None:
             _add_dbias_rows(dbias, d_scores, start, end)
@@ -2543,6 +2548,7 @@ def compile_sdpa_backward(
     block by block (``_add_dbias_rows``).
     """
     dbias_uid = _optional_uid(node, "dbias_tensor_uid")
+    dsink_uid = _optional_uid(node, "dsink_token_tensor_uid")
 
     q_uid = _required_input_uid(node, "q_tensor_uid")
     k_uid = _required_input_uid(node, "k_tensor_uid")
@@ -2555,10 +2561,17 @@ def compile_sdpa_backward(
     dv_uid = _required_output_uid(node, "dv_tensor_uid")
     _decline_backward_philox(read_dropout(node))
     plan = _plan_sdpa_common(node)
+    tensors_json = tensors_by_uid(graph_json)
+    if dsink_uid is not None and plan.sink_uid is None:
+        raise ValueError("SDPA backward dSink_token needs a sink_token input")
+    dsink_shape = None
+    dsink_dtype = None
+    if dsink_uid is not None:
+        dsink_shape = _tensor_shape(graph_json, dsink_uid)
+        dsink_dtype = tensor_data_type(tensors_json.get(dsink_uid, {}), graph_json)
     _check_backward_dropout(node, graph_json, plan)
     dropout = plan.dropout if plan.dropout_form == _EXPLICIT_DROPOUT else None
     operands = sdpa_operands(node)
-    tensors_json = tensors_by_uid(graph_json)
     is_varlen = not operands.is_paged and has_varlen_source(node, tensors_json)
     if dropout is not None and is_varlen:
         raise ValueError(
@@ -2586,6 +2599,7 @@ def compile_sdpa_backward(
             stats_uid,
             plan.mask_uid,
             plan.scale_uid,
+            plan.sink_uid,
             plan.dropout.mask_uid,
             plan.dropout.scale_uid,
             plan.dropout.scale_inv_uid,
@@ -2626,6 +2640,13 @@ def compile_sdpa_backward(
                 f"SDPA backward inputs {computed_inputs} are computed inside the "
                 "graph, so the PyTorch baseline cannot build their setup outside "
                 "the timed region"
+            )
+        if plan.sink_uid is not None:
+            if strict_sdpa_selection() is None:
+                return None
+            raise UnsupportedGraphError(
+                "PyTorch SDPA backward: attention sinks have no fused backward "
+                "kernel; use the default --pytorch-sdpa-backend"
             )
         if plan.alibi or is_varlen or dropout is not None:
             # The fused backward kernels take no ALiBi slopes, no lengths and
@@ -2725,6 +2746,10 @@ def compile_sdpa_backward(
             if bias is None
             else torch.zeros(bias.shape, device=q.device, dtype=torch.float32)
         )
+        sink_logits = dsink = None
+        if dsink_uid is not None:
+            sink_logits = _sink_logits(_tensor(tensors, plan.sink_uid, node), q)
+            dsink = torch.zeros(q.shape[1], device=q.device, dtype=torch.float32)
 
         if not is_varlen:
             dq, dk, dv = _sdpa_gradients(
@@ -2742,6 +2767,8 @@ def compile_sdpa_backward(
                 keep,
                 keep_scale,
                 scale_inv,
+                sink_logits=sink_logits,
+                dsink=dsink,
             )
         else:
             q_lens, kv_lens = _sdpa_varlen_lengths(node, tensors_json, tensors, q, k)
@@ -2785,6 +2812,8 @@ def compile_sdpa_backward(
                     scale_value,
                     alibi_slopes,
                     _batch_attn_mask(dbias, b, start, stop, lkv),
+                    sink_logits=sink_logits,
+                    dsink=dsink,
                 )
 
         _store_tensor(tensors, dq_uid, dq.to(dtype=q.dtype))
@@ -2792,5 +2821,11 @@ def compile_sdpa_backward(
         _store_tensor(tensors, dv_uid, _sum_head_groups(dv, rep_v).to(v.dtype))
         if dbias is not None:
             _store_tensor(tensors, dbias_uid, dbias.to(dtype=bias.dtype))
+        if dsink is not None:
+            if dsink_dtype is not None:
+                dsink = dsink.to(get_dtype(dsink_dtype).torch_dtype())
+            _store_tensor(
+                tensors, dsink_uid, dsink.reshape(dsink_shape or sink_logits.shape)
+            )
 
     return run
