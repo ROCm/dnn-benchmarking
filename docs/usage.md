@@ -111,6 +111,11 @@ in the same way.
 | `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
+The cuDNN runtime requires a FLOAT `sink_token` for forward SDPA.
+For SDPA backward, it passes `is_deterministic_algorithm` to cuDNN when
+the graph specifies it. A request for determinism does not guarantee that
+cuDNN has an applicable plan.
+
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
 the plugin directory of the pip ROCm SDK. The `setup_env.py` activation script

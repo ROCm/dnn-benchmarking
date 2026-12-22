@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config import MetricsConfig, SuiteConfig, TimingPolicy
@@ -186,6 +187,30 @@ def test_frontend_preserves_numeric_norm_phase_and_inferred_axes(
         graph["tensors"] = graph["tensors"][:5]
     (op,) = translate(graph, frontend).nodes
     assert op.params["norm_forward_phase"] == frontend.norm_forward_phase[member]
+
+
+@given(deterministic=st.booleans())
+def test_frontend_preserves_sdpa_backward_determinism(deterministic):
+    pytest.importorskip("torch")
+    fe = pytest.importorskip("cudnn")
+    graph = json.loads((GRAPHS / "sample_sdpa_backward.json").read_text())
+    graph["nodes"][0]["is_deterministic_algorithm"] = deterministic
+    (op,) = translate(graph, fe).nodes
+    assert op.params["use_deterministic_algorithm"] is deterministic
+
+
+def test_frontend_declines_bfloat16_sdpa_sink(frontend):
+    graph = json.loads((GRAPHS / "sample_sdpa.json").read_text())
+    graph["nodes"][0]["inputs"]["sink_token_tensor_uid"] = 99
+    graph["tensors"].append(
+        {
+            "uid": 99,
+            "dims": [1, graph["tensors"][0]["dims"][1], 1, 1],
+            "data_type": "bfloat16",
+        }
+    )
+    with pytest.raises(UnsupportedGraphError):
+        translate(graph, frontend)
 
 
 class _Declined(RuntimeError):

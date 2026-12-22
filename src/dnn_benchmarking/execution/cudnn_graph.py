@@ -198,6 +198,10 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
         ports.update(o="o", do="dO", stats="stats")
         auxiliary = {"dbias": "dBias"}
         result_ports = "dq dk dv"
+        if (deterministic := p.pop("is_deterministic_algorithm", None)) is not None:
+            if type(deterministic) is not bool:
+                raise UnsupportedGraphError("SDPA determinism must be a boolean")
+            args["use_deterministic_algorithm"] = deterministic
     else:
         ports.update(
             page_table_k="paged_attention_k_table",
@@ -226,6 +230,8 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
     for src, dst in ports.items():
         if src in ins:
             args[dst] = tensors[ins.pop(src)]
+    if "sink_token" in args and args["sink_token"].data_type != fe.data_type.FLOAT:
+        raise UnsupportedGraphError("cuDNN SDPA sink_token must use FLOAT")
     scale = p.pop("attn_scale_value", None)
     if scale is not None and "attn_scale" in args:
         raise UnsupportedGraphError(
