@@ -165,6 +165,13 @@ These rows do not fail validation (no exit code 3).
 A Philox forward graph has no `reference` row: each engine row gets its own
 reference (see [SDPA dropout](#sdpa-dropout)).
 
+The PyTorch reference supports grouped matrix multiplication for
+Mixture-of-Experts (MoE) graphs. The forward operation supports `NONE`,
+`GATHER`, and `SCATTER` routing. Data-gradient graphs use this operation
+with transposed expert weights. The backward operation computes weight
+gradients for each expert. Both operations use the
+`first_token_offset_tensor_uid` input to select active rows.
+
 #### SDPA dropout
 
 `--validate pytorch` validates two forms of SDPA dropout:

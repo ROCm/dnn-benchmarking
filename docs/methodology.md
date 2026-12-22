@@ -417,6 +417,11 @@ seeded, versioned recipe (`run.config.input_recipe` and
 - `zeros`: zero fill where the data type can represent zero. Positive
   normalization values and E8M0 scales remain `1.0`.
 
+For MoE grouped matrix multiplication, the benchmark divides routed rows
+evenly among expert groups. It generates valid token indices for `GATHER`
+and unique output slots for `SCATTER`. These routing values are the same on
+the CPU and GPU and do not change with `--input-recipe`.
+
 Version 2 draws 65,536 samples per recipe, data type, and operand role or
 distribution parameter. It encodes these samples once on the host.
 The `zeros` recipe needs one entry per table. Explicit dropout masks use
