@@ -10,6 +10,7 @@ from statistics import median
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from .cudnn_graph import translate
 from .pytorch_dispatch import capture_plan_kernels
+from .sdpa_dropout import rng_dump_pass
 from .timing import MixedModeFallbackError, Timer, measure
 from .tuned_cleanup import is_gpu_failure
 
@@ -282,4 +283,32 @@ class CudnnExecutor:
             candidates_invalid=rejected,
             search_ms=search.elapsed_ms + validation_timer.elapsed_ms - input_ms,
             search_timing_mode=m.mode,
+        )
+
+    def rng_dump_pass(self, graph, infos, inputs, dump_uids):
+        from .pytorch_buffer_manager import PyTorchCudaBufferManager
+
+        engine_id, knobs = self.graph.get_engine_and_knobs_at_index(
+            self.selection["plan_index"]
+        )
+        self._pack = self._workspace = None
+        try:
+            replay = CudnnExecutor(graph, self._policy, self._fe, self._handle)
+            replay.graph.validate()
+            replay.graph.build_operation_graph()
+            replay.graph.create_execution_plan(engine_id, knobs)
+            replay.graph.build_plan_at_index(0)
+            replay.workspace_size = replay.graph.get_workspace_size()
+        except (*self._declines, ValueError) as e:
+            raise UnsupportedGraphError(str(e)) from e
+
+        def execute(buffers):
+            replay.prepare(buffers.get_tensors())
+            replay.execute_once()
+
+        return rng_dump_pass(
+            lambda: PyTorchCudaBufferManager(infos, device=replay.device),
+            inputs,
+            dump_uids,
+            execute,
         )

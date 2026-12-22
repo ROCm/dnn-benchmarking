@@ -249,5 +249,5 @@ def test_tuned_child_retries_open_failure_with_host_references(tmp_path, monkeyp
 def test_tuned_verdict_retains_every_field_over_json(verdict):
     result = json.loads(json.dumps({"correctness": asdict(verdict)}))
     oracle = OracleResult(tuning_available=True)
-    _set_tuned_correctness(oracle, result, {}, None, None)
+    _set_tuned_correctness(oracle, result, {}, None, None, SuiteConfig())
     assert oracle.correctness == verdict
