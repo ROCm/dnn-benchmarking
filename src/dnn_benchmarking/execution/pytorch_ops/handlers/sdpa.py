@@ -2136,7 +2136,11 @@ def compile_sdpa(
                 _alibi_stats(q, k, d.rep_k, d.scale, mask_input(tensors), plan.window),
             )
             return
-        stats = fused_logsumexp(o, int(q.shape[-2]))
+        stats = (
+            fused_logsumexp(o, int(q.shape[-2]))
+            if isinstance(tensors, ReplayTensors) or q.device.type != "cpu"
+            else None
+        )
         if stats is None:
             stats = _sdpa_stats(
                 *setup(tensors, "stats", lambda: stats_operands(tensors, q, k, d)),

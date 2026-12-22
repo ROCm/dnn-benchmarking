@@ -169,6 +169,8 @@ first `enqueue()`, so `first_call_ms` includes it and `kernel_med` does not:
   If the kernel saves none under another selection, the tool does the same
   and the row gets a warning, because the timed region then includes that
   matmul.
+  The CPU reference computes dense `stats` from the FP32 scores. It does not
+  use the fused kernel's saved log-sum-exp.
 - Attention sinks have no PyTorch SDPA input. These graphs run attention as
   separate fp32 ops (score matmul, softmax with the sinks, output matmul).
   The fp32 copies of Q, K and V, the K/V expansion, the mask and the sink

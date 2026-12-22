@@ -4547,6 +4547,15 @@ class TestSdpaTimedRegion:
 
         torch.testing.assert_close(tensors[5], self._expected_stats(tensors, True))
 
+    def test_cpu_validation_stats_ignore_rounded_fused_stats(self, monkeypatch):
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        tensors = self._tensors(8, 8)
+        expected = self._expected_stats(tensors, False)
+        monkeypatch.setattr(sdpa, "fused_logsumexp", lambda *_: expected + 0.01)
+        pytorch_ops.execute_graph(self._graph(stats=True), tensors)
+        torch.testing.assert_close(tensors[5], expected)
+
     @pytest.mark.parametrize("causal", [False, True])
     def test_stats_come_from_fused_kernel(self, causal: bool) -> None:
         """The fused SDPA forward emits the log-sum-exp, as in a training step,
