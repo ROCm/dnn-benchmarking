@@ -748,6 +748,8 @@ dropout mask and `s` is the dropout scale.
   row as `M`. The scale is `s = 1 / (1 - p)` in float32, where `p` is
   `dropout_probability`. At `p = 0` the dump applies as is, with `s = 1`.
   The tool does not read the values of `seed` and `offset`.
+  For hipDNN and cuDNN, a dense graph without this output gets a packed
+  FLOAT dump for one validation launch. The timed graph does not change.
 - Backward with an explicit mask: `inv` is the `dropout_scale_inv` input, or
   1 when the graph has none. `O` is the forward output that the graph gives.
   - `D = rowsum(dO * O) * inv`: the row sums of `dO * O`, times `inv`.
@@ -1126,10 +1128,10 @@ The tool does not do these things yet:
   or variable-length ALiBi graphs. For dropout, the reference supports an
   explicit dropout mask (forward and backward), a `dropout_probability` of
   0 in the backward (no dropout, with or without `seed` or `offset`), and
-  Philox forward graphs with an `rng_dump` output (see
-  [Dropout validation](#dropout-validation)). It declines Philox forward
-  graphs without `rng_dump`, Philox backward graphs (`dropout_probability`
-  above 0, with `seed` or `offset`), and dropout with paged, ragged or
+  Philox forward graphs with an original or synthesized `rng_dump` output
+  (see [Dropout validation](#dropout-validation)). It declines Philox
+  backward graphs (`dropout_probability` above 0, with `seed` or `offset`)
+  and dropout with paged, ragged or
   variable-length K/V. The PyTorch reference does not
   implement that last combination; it is a limit of this tool, not of
   hipDNN, which densifies paged and ragged dropout in its own reference.

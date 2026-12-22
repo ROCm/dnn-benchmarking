@@ -213,6 +213,9 @@ and its `error` starts with `Input data generation failed: `.
 An explicit-mask graph gets one reference, as other graphs do.
 
 The tool validates a Philox forward graph only through its `rng_dump` output.
+For hipDNN and cuDNN, if the graph does not specify `rng_dump`, the tool adds
+a packed FLOAT `[B, Hq, Sq, Skv]` output to a copy of the graph. The copy
+serves only the validation run. Timed launches use the original graph.
 For each engine row, after the timed loop:
 
 1. The tool fills the `rng_dump` buffer with NaN, zeroes the other
@@ -241,27 +244,25 @@ available host memory, the tool does not run the validation step. The row
 gets the verdict `unchecked` with the reason (no exit code 3), and
 `--oracle` does not validate its tuned plan.
 
-A Philox engine row with `rng_dump` writes the dump in each timed launch.
-Its timings thus include the dump write: they are not the time of a
-training step.
+A graph that specifies `rng_dump` writes it in each timed launch. Only
+these timings include the dump write.
 
-With `--oracle`, the tuned child also fills its `rng_dump` with NaN before
-it saves its outputs. The tool checks that dump and grades the tuned
-outputs against a reference built from it.
+With `--oracle`, the tuned child uses the same rule: it adds a missing dump
+only after timing. The tool checks the tuned plan's dump and uses it to
+grade the tuned outputs.
+
+If the tool cannot add a dense dump, the row gets `unchecked`. This occurs
+for ragged or variable-length attention. A plan that does not support the
+added dump also gets `unchecked`.
 
 The reference declines these graphs. With `--validate pytorch`, their
 engine rows fail (exit code 3) and keep their timings:
 
-- A Philox forward graph without `rng_dump` (a `dropout_probability` above
-  0 and no `dropout_mask` or `dropout_scale`). The message names `rng_dump`,
-  and the graph has no `reference` row. The rows fail also when a CPU
-  reference would not fit in host memory.
 - A Philox forward graph whose `rng_dump` is not FLOAT. The message names
   `rng_dump`. The tool declines the graph before the NaN fill. The rows thus
   fail also when a CPU reference or the dump would not fit in host memory.
-- Dropout with paged, ragged or variable-length K/V: the PyTorch
-  reference does not implement that combination (not a hipDNN rule). The
-  message names the feature.
+- Dropout with paged, ragged or variable-length K/V in graphs that specify
+  a mask or dump: the PyTorch reference does not implement that combination.
 - A Philox backward graph: a backward node with a `dropout_probability`
   above 0, with `seed` or `offset`. hipDNN's backward graph API has no
   `rng_dump`, so no reference can replay the Philox mask (rocm-libraries
@@ -270,8 +271,8 @@ engine rows fail (exit code 3) and keep their timings:
 - The other dropout combinations that the hipDNN references also decline
   (see [Dropout validation](methodology.md#dropout-validation)).
 
-Exception: the rows of the last three kinds get `unchecked` when a CPU
-reference would not fit in host memory. This is the host memory rule above.
+The last three kinds can get `unchecked` instead when a CPU reference would
+not fit in host memory.
 
 Other runtimes and options:
 

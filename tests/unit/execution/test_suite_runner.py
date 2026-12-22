@@ -2386,38 +2386,40 @@ def _exit_code(graph):
     return suite_runner_cli._exit_code(SimpleNamespace(graphs=[graph]), True)
 
 
-def test_philox_without_rng_dump_fails_with_a_message_naming_it(fake_torch):
-    """The reference cannot make the Philox stream again; without the engine's
-    dump, validation must fail and say what is missing."""
-    graph_json, tensors = _philox_graph(rng_dump=False)
-
-    graph, _ = _validate(graph=graph_json, tensors=tensors)
-
-    engines = [r for r in graph.results if r.role == "engine"]
-    assert [e.verdict for e in engines] == ["failed", "failed"]
-    assert all("rng_dump" in e.ootb.correctness.error_message for e in engines)
-    assert _exit_code(graph) == 3
-
-
-def test_philox_without_rng_dump_fails_even_when_the_cpu_reference_would_not_fit(
-    fake_torch, monkeypatch
+@pytest.mark.parametrize("layout", ["host-budget", "variable-length"])
+def test_synthetic_dump_that_cannot_be_validated_keeps_timings(
+    fake_torch, monkeypatch, layout
 ):
-    """A large graph must not turn the missing rng_dump into "unchecked"."""
     import psutil
 
-    monkeypatch.setattr(
-        psutil, "virtual_memory", lambda: SimpleNamespace(available=10 << 30)
-    )
-    fake_torch.torch_error = ExecutionError("PyTorch GPU not available")
-    fake_torch.cpu_reference.estimated_bytes = 9 << 30  # over 80% of 10 GiB
-    graph_json, tensors = _philox_graph(rng_dump=False)
+    graph_json, _ = _philox_graph(rng_dump=False)
+    if layout == "host-budget":
+        monkeypatch.setattr(
+            psutil, "virtual_memory", lambda: SimpleNamespace(available=470)
+        )
+    else:
+        for uid, side in ((8, "q"), (9, "kv")):
+            graph_json["nodes"][0]["inputs"][f"seq_len_{side}_tensor_uid"] = uid
+            graph_json["tensors"].append(
+                {
+                    "uid": uid,
+                    "dims": [1, 1, 1, 1],
+                    "strides": [1, 1, 1, 1],
+                    "data_type": "int32",
+                }
+            )
+    infos = GraphLoader().extract_tensor_info(graph_json)
 
-    graph, _ = _validate(graph=graph_json, tensors=tensors)
+    graph, _ = _validate(graph=graph_json, tensors=infos, oracle=True)
 
-    engines = [r for r in graph.results if r.role == "engine"]
-    assert [e.verdict for e in engines] == ["failed", "failed"]
-    assert all("rng_dump" in e.ootb.correctness.error_message for e in engines)
-    assert _exit_code(graph) == 3
+    assert len(graph.results) == 2
+    assert _exit_code(graph) == 0
+    for row in graph.results:
+        assert row.verdict == "unchecked"
+        assert row.ootb.gpu_kernel_stats is not None
+        assert row.ootb.correctness.error_message
+        assert row.oracle.correctness is None
+    assert "execute_once" not in fake_torch.events
 
 
 def _philox_engines(fake, dumps):

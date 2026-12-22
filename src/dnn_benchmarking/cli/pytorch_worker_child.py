@@ -117,11 +117,14 @@ def _dispatch(job: dict[str, Any], references: ExitStack, kept: dict) -> dict[st
             "validation_skip_reason": ctx.validation_skip_reason,
         }
     if op == "philox":
-        provider, error = runner._reference_provider(config, graph)
+        provider, error = runner._reference_provider(config, ctx.validation_graph)
         if provider is None:
             return {"failure": asdict(runner.mismatch(config, error))}
-        dump = np.load(root / "dump.npy", allow_pickle=False)
-        outputs, failure = runner._philox_reference(ctx, provider, dump)
+        dumps = {
+            uid: np.load(root / f"dump_{uid}.npy", allow_pickle=False)
+            for uid in job["dump_uids"]
+        }
+        outputs, failure = runner._philox_reference(ctx, provider, dumps)
         if outputs is not None:
             save_host_references(root, outputs)
         return {
