@@ -36,6 +36,7 @@ from ..graph.tensor_info import TensorInfo
 from ..graph.varlen import sdpa_operands
 from .gpu_input_fill import GpuInputFill
 from .input_layout import fill_regions, logical_indices
+from .moe_routing import generate_moe_routing
 from .philox import TABLE_SIZE, philox_word
 from .sdpa_backward_inputs import (
     backward_input_nodes,
@@ -999,6 +1000,7 @@ def make_input_spec(
     roles = _tensor_roles(graph_json)
     if payload is None:
         controls = generate_varlen_inputs(graph_json, tensor_infos, seed)
+        controls.update(generate_moe_routing(graph_json, tensor_infos))
     else:
         controls = {
             int(uid): np.frombuffer(bytes.fromhex(raw), dtype=dtype)

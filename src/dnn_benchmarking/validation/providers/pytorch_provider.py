@@ -202,11 +202,6 @@ class PyTorchReferenceProvider(ReferenceProvider):
 
     Uses the shared operation handlers from pytorch_ops module, executing
     on host tensors, or on a GPU when the caller names a device.
-
-    Supported operations:
-    - ConvolutionFwdAttributes: 2D convolution forward pass
-    - MatmulAttributes: Matrix multiplication
-    - PointwiseAttributes: Element-wise operations (relu, add, mul, etc.)
     """
 
     @property
