@@ -1951,7 +1951,8 @@ def compile_sdpa(
                     )
                 stats = None
                 if stats_uid is not None:
-                    stats = fused_logsumexp(o, batch.rows)
+                    if isinstance(tensors, ReplayTensors) or q.device.type != "cpu":
+                        stats = fused_logsumexp(o, batch.rows)
                     if stats is None:
                         stats = _sdpa_stats(
                             *setup(
@@ -2524,8 +2525,7 @@ def compile_sdpa_backward(
 
     A non-paged varlen node (``seq_len_q`` / ``seq_len_kv`` or ragged
     offsets) runs the formula per batch on the batch's live rows and keys;
-    gradients past a length stay 0. Varlen with bottom-right or sliding-window
-    bounds, or with dropout, is not supported.
+    gradients past a length stay 0. Varlen with dropout is not supported.
 
     With an explicit dropout mask ``M``, scale ``s`` (``dropout_scale``) and
     ``dropout_scale_inv`` ``inv`` (1 when absent), ``P`` stays the softmax
@@ -2564,15 +2564,6 @@ def compile_sdpa_backward(
         raise ValueError(
             "SDPA: the PyTorch reference does not implement dropout with "
             "ragged or variable-length K/V"
-        )
-    if is_varlen and (
-        plan.window is not None
-        or plan.bottom_right
-        or plan.right_bound not in (None, 0)
-    ):
-        raise ValueError(
-            "SDPA bottom-right/sliding-window bounds with variable lengths are "
-            "not supported by the PyTorch reference backward"
         )
     if dbias_uid is not None:
         # hipDNN's dBias has the bias dims (isSupportedSdpaBwdNode).
@@ -2615,6 +2606,8 @@ def compile_sdpa_backward(
             plan.scale_uid,
             plan.attn_scale_value,
         )
+        if is_varlen:
+            return attn_mask, plan.is_causal, float(scale), rep_k, rep_v
         attn_mask, causal = _attention_bounds(
             int(q.shape[-2]),
             int(k.shape[-2]),
@@ -2751,29 +2744,47 @@ def compile_sdpa_backward(
                 scale_inv,
             )
         else:
-            # Per batch on the valid slices. Gradients past a length stay 0.
-            # Varlen refuses bottom-right and window bounds, so no live row
-            # is dead.
             q_lens, kv_lens = _sdpa_varlen_lengths(node, tensors_json, tensors, q, k)
             dq = torch.zeros_like(q_f)
             dk = torch.zeros_like(k_f)
             dv = torch.zeros_like(v_f)
             for b, (lq, lkv) in enumerate(zip(q_lens, kv_lens)):
-                if lq == 0 or lkv == 0:
+                start, stop = live_rows(
+                    lq,
+                    lkv,
+                    plan.is_causal,
+                    plan.window,
+                    plan.bottom_right,
+                    right_bound=plan.right_bound,
+                )
+                if stop <= start:
                     continue
-                one = slice(b, b + 1)
-                dq[one, :, :lq], dk[one, :, :lkv], dv[one, :, :lkv] = _sdpa_gradients(
-                    q_f[one, :, :lq],
-                    k_f[one, :, :lkv],
-                    v_f[one, :, :lkv],
-                    o_f[one, :, :lq],
-                    do_f[one, :, :lq],
-                    stats[one, :, :lq],
+                mask, causal = _attention_bounds(
+                    lq,
+                    lkv,
+                    plan.window,
+                    plan.bottom_right,
                     _batch_attn_mask(attn_mask, b, 0, lq, lkv),
                     is_causal,
+                    q_f,
+                    right_bound=plan.right_bound,
+                )
+                if mask is not None and (start or stop < lq):
+                    mask = _rows(mask, start, stop)
+                one = slice(b, b + 1)
+                rows = slice(start, stop)
+                dq[one, :, rows], dk[one, :, :lkv], dv[one, :, :lkv] = _sdpa_gradients(
+                    q_f[one, :, rows],
+                    k_f[one, :, :lkv],
+                    v_f[one, :, :lkv],
+                    o_f[one, :, rows],
+                    do_f[one, :, rows],
+                    stats[one, :, rows],
+                    mask,
+                    causal,
                     scale_value,
                     alibi_slopes,
-                    _batch_attn_mask(dbias, b, 0, lq, lkv),
+                    _batch_attn_mask(dbias, b, start, stop, lkv),
                 )
 
         _store_tensor(tensors, dq_uid, dq.to(dtype=q.dtype))

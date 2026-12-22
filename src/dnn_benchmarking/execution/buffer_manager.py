@@ -763,14 +763,14 @@ def input_fingerprint(spec: "InputSpec", tensor_infos: List[TensorInfo]) -> str:
     return h.hexdigest()[:12]
 
 
-def buffer_set_bytes(tensor_infos: List[TensorInfo]) -> int:
+def buffer_set_bytes(tensor_infos: List[TensorInfo], storage_bytes=None) -> int:
     """Total device storage bytes for one non-virtual tensor set.
 
     Uses resolved ``storage_elements`` so varlen and ragged tensors count
     their real device buffer footprint, independent of ``--no-metrics``.
     """
     return sum(
-        ti.storage_elements * ti.element_size
+        ti.size_bytes if storage_bytes is None else storage_bytes(ti)
         for ti in tensor_infos
         if not ti.is_virtual and not ti.is_pass_by_value
     )
