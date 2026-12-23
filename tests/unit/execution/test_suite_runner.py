@@ -238,8 +238,11 @@ def fake(monkeypatch):
             return self
 
         def __exit__(self, *exc):
-            f.events.append("buffers_freed")
+            self.cleanup()
             return False
+
+        def cleanup(self):
+            f.events.append("buffers_freed")
 
         def allocate_all(self):
             pass
