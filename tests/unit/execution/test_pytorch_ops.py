@@ -8,11 +8,13 @@ from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 torch = pytest.importorskip("torch")
 
 from dnn_benchmarking.execution import pytorch_ops
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
+from tests.rocke_graphs import bshd_tensor, sdpa_graph
 
 
 class TestPyTorchOpsErrorPaths:
@@ -3751,6 +3753,127 @@ class TestPyTorchSdpaPagedRagged:
         )
         with pytest.raises(UnsupportedGraphError, match="ragged"):
             pytorch_ops.execute_graph(graph, tensors)
+
+
+def _paired_sdpa(b, hq, hkv, sq, skv, dqk, dv, causal, dtype):
+    graph = sdpa_graph(
+        b=b,
+        hq=hq,
+        hkv=hkv,
+        s=sq,
+        s_kv=skv,
+        d=dqk,
+        d_v=dv,
+        dtype=dtype,
+        causal_mask=causal,
+        padding_mask=True,
+    )
+    node = graph["nodes"][0]
+    node["inputs"].update(seq_len_q_tensor_uid=5, seq_len_kv_tensor_uid=6)
+    node["outputs"]["stats_tensor_uid"] = 7
+    graph["tensors"].extend(
+        {
+            "uid": uid,
+            "dims": [b, 1, 1, 1],
+            "strides": [1, 1, 1, 1],
+            "data_type": "int32",
+        }
+        for uid in (5, 6)
+    )
+    graph["tensors"].append(bshd_tensor(7, "stats", b, hq, sq, 1, "float"))
+    return graph
+
+
+def _paired_inputs(graph, q_lens, kv_lens):
+    from dnn_benchmarking.execution.pytorch_buffer_manager import (
+        PyTorchCudaBufferManager,
+    )
+    from dnn_benchmarking.graph.loader import GraphLoader
+
+    bm = PyTorchCudaBufferManager(
+        GraphLoader().extract_tensor_info(graph), device="cpu"
+    )
+    bm.allocate_all()
+    tensors = bm.get_tensors()
+    q, k, v = (tensors[uid] for uid in (1, 2, 3))
+    q.zero_()
+    k.zero_()
+    q[..., 0] = torch.arange(q.shape[1]).view(1, -1, 1) / 8.0
+    k[..., 0] = 1.0
+    v.copy_(torch.arange(v.shape[1]).view(1, -1, 1, 1) + 0.5)
+    tensors[5].flatten().copy_(torch.tensor(q_lens))
+    tensors[6].flatten().copy_(torch.tensor(kv_lens))
+    return tensors
+
+
+def _run_paired_fused_cpu(graph, tensors, keep_last_dim):
+    from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+    class FusedAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, query, key, value, causal, scale):
+            rows = torch.arange(1, query.shape[-2] + 1)
+            counts = (
+                rows.clamp(max=key.shape[-2])
+                if causal
+                else torch.full_like(rows, key.shape[-2])
+            )
+            lse = query[..., 0].float() * scale + counts.log()
+            ctx._saved_logsumexp = lse.unsqueeze(-1) if keep_last_dim else lse
+            first = value[..., :1, :]
+            if value.shape[1] != query.shape[1]:
+                first = first.repeat_interleave(query.shape[1] // value.shape[1], dim=1)
+            return first.expand(-1, -1, query.shape[-2], -1)
+
+    def fused(q, k, v, *, is_causal, scale, **kwargs):
+        return FusedAttention.apply(q, k, v, is_causal, scale)
+
+    replay = pytorch_ops.ReplayTensors(tensors)
+    plan = pytorch_ops.compile_graph(graph)
+    with patch.object(sdpa, "execute_selected_sdpa", fused):
+        plan.execute(replay)
+        plan.execute(replay)
+    return replay[4], replay[7]
+
+
+def test_bshd_asymmetric_paired_sdpa_keeps_fused_stats_shape():
+    graph = _paired_sdpa(3, 12, 12, 1536, 1536, 192, 128, True, "bfloat16")
+    tensors = _paired_inputs(graph, [1536, 128, 512], [1536, 256, 384])
+    with pytorch_ops.reference_sdpa_pass():
+        pytorch_ops.execute_graph(graph, tensors)
+
+    output, stats = _run_paired_fused_cpu(graph, tensors, keep_last_dim=True)
+
+    torch.testing.assert_close(output, tensors[4])
+    torch.testing.assert_close(stats, tensors[7], rtol=1e-6, atol=1e-6)
+
+
+@settings(max_examples=24, deadline=None)
+@given(
+    causal=st.booleans(),
+    keep_last_dim=st.booleans(),
+    heads=st.integers(1, 4),
+    group=st.integers(1, 3),
+    q_lens=st.tuples(st.integers(0, 7), st.integers(0, 7)),
+    kv_lens=st.tuples(st.integers(0, 9), st.integers(0, 9)),
+    dv=st.integers(1, 8),
+)
+def test_paired_sdpa_fused_output_agrees_across_storage_layouts(
+    causal, keep_last_dim, heads, group, q_lens, kv_lens, dv
+):
+    graph = _paired_sdpa(2, heads * group, heads, 7, 9, 8, dv, causal, "float")
+    bshd = _paired_inputs(graph, q_lens, kv_lens)
+    for tensor in graph["tensors"]:
+        _, h, s, d = tensor["dims"]
+        tensor["strides"] = [h * s * d, s * d, d, 1]
+    bhsd = _paired_inputs(graph, q_lens, kv_lens)
+    with pytorch_ops.reference_sdpa_pass():
+        pytorch_ops.execute_graph(graph, bhsd)
+
+    for tensors in (bshd, bhsd):
+        output, stats = _run_paired_fused_cpu(graph, tensors, keep_last_dim)
+        torch.testing.assert_close(output, bhsd[4])
+        torch.testing.assert_close(stats, bhsd[7])
 
 
 # Varlen forward: the per-batch path also copies each batch into the output.

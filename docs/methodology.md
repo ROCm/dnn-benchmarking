@@ -791,11 +791,10 @@ without `seed` or `offset`, as hipDNN's backward references do
 (rocm-libraries #15643). A probability of 0 drops no element, so the
 gradients are those without dropout.
 
-The hipDNN backward references still decline a `dropout_probability` above
-0: the backward graph API has no `rng_dump`, so no reference can replay the
-Philox mask (rocm-libraries #14358). The FlyDSL backward engines
-(rocm-libraries #15643) serve Philox dropout in the backward, but no
-reference validates them.
+The backward graph API has no `rng_dump` output. The PyTorch reference
+cannot replay the Philox mask for a backward graph. If an engine runs this
+graph with `--validate pytorch`, validation marks the default and tuned
+plans `unchecked`.
 
 The engine makes a Philox mask, so the mask differs from row to row. A
 reference built from the dump of one row does not apply to another row.
@@ -838,6 +837,12 @@ Another engine can write a correct dump but not apply the scale `1 / (1 - p)`.
 Its outputs are then about `p` too small, relative to the reference. Such an
 engine passes when `p` is below about the relative tolerance of the output
 data type. That tolerance is 0.03 for bf16 and 0.001 for fp16.
+
+For a FLOAT log-sum-exp (`stats`) output, validation uses the Q and K data
+types to set the tolerance. If Q or K is bf16, it uses the bf16 tolerance.
+Otherwise, if Q or K is fp16, it uses the fp16 tolerance. Other inputs
+leave the FLOAT tolerance unchanged. Explicit `--rtol` and `--atol` values
+take precedence.
 
 ## Parity with other harnesses
 
@@ -1136,10 +1141,10 @@ The tool does not do these things yet:
   variable-length K/V. The PyTorch reference does not
   implement that last combination; it is a limit of this tool, not of
   hipDNN, which densifies paged and ragged dropout in its own reference.
-  With `--validate`, the engine rows of these graphs fail. Some get
-  `unchecked` instead when a CPU reference does
-  not fit in host memory (see [SDPA dropout](usage.md#sdpa-dropout)). Other
-  masks also make the reference decline the graph.
+  With `--validate`, Philox backward graphs get `unchecked`. Other
+  unsupported graphs fail validation unless a CPU reference does not fit
+  in host memory. See [SDPA dropout](usage.md#sdpa-dropout). Other masks
+  also make the reference decline the graph.
 - Per-document masking inside one sequence (`varlen_docmask`).
   Variable-length SDPA with `seq_len`, `cu_seq_len` and ragged tensors is
   supported; see

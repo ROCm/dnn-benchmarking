@@ -80,6 +80,8 @@ def tolerance_for(config: SuiteConfig, tensor_info: TensorInfo) -> Tuple[float, 
     """``--rtol/--atol`` when given, else the op and dtype default for this
     output (``OP_TOLERANCES``, then ``TOLERANCES``)."""
     name = tensor_info.dtype.name
+    if name == "float" and tensor_info.sdpa_stats_input_dtype is not None:
+        name = tensor_info.sdpa_stats_input_dtype
     return (
         config.validation.tolerance_override
         or OP_TOLERANCES.get((tensor_info.producer, name))

@@ -2386,6 +2386,41 @@ def _exit_code(graph):
     return suite_runner_cli._exit_code(SimpleNamespace(graphs=[graph]), True)
 
 
+def test_philox_backward_dropout_leaves_successful_plan_unchecked(fake_torch):
+    graph_json, _ = _philox_graph(rng_dump=False)
+    node = graph_json["nodes"][0]
+    node["type"] = "SdpaBackwardAttributes"
+    node["inputs"].update(o_tensor_uid=4, do_tensor_uid=8, stats_tensor_uid=9)
+    node["outputs"] = {"dq_tensor_uid": 10, "dk_tensor_uid": 11, "dv_tensor_uid": 12}
+    q, k, v, o, *_ = graph_json["tensors"]
+    graph_json["tensors"].extend(
+        [
+            {**o, "uid": 8, "name": "do"},
+            {
+                **o,
+                "uid": 9,
+                "name": "stats",
+                "dims": [1, 2, 4, 1],
+                "strides": [8, 4, 1, 1],
+                "data_type": "float",
+            },
+            {**q, "uid": 10, "name": "dq"},
+            {**k, "uid": 11, "name": "dk"},
+            {**v, "uid": 12, "name": "dv"},
+        ]
+    )
+    tensors = GraphLoader().extract_tensor_info(graph_json)
+    graph, _ = _validate(graph=graph_json, tensors=tensors)
+
+    engines = [row for row in graph.results if row.role == "engine"]
+    assert len(engines) == 2
+    assert all(
+        row.status == "success" and row.verdict == "unchecked" for row in engines
+    )
+    assert all(row.ootb.correctness.error_message for row in engines)
+    assert _exit_code(graph) == 0
+
+
 @pytest.mark.parametrize("layout", ["host-budget", "variable-length"])
 def test_synthetic_dump_that_cannot_be_validated_keeps_timings(
     fake_torch, monkeypatch, layout

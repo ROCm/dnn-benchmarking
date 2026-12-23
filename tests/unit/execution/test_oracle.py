@@ -396,6 +396,20 @@ def test_tuned_child_validates_zeroed_outputs_without_saving_them(fake, tmp_path
     assert row.oracle.correctness.tolerance_match
 
 
+def test_tuned_plan_remains_unchecked_without_a_reference(fake, tmp_path):
+    unchecked = CorrectnessResult(
+        tolerance_match=None,
+        rtol=1e-5,
+        atol=1e-6,
+        error_message="The reference cannot replay the Philox dropout mask.",
+    )
+    row = _run(tmp_path, row=_row(unchecked))
+
+    assert row.oracle.timing is not None
+    assert row.oracle.correctness.tolerance_match is None
+    assert row.oracle.correctness.error_message == unchecked.error_message
+
+
 @pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])
 def test_tuned_result_without_required_verdict_is_an_oracle_error(
     runtime, tmp_path, monkeypatch

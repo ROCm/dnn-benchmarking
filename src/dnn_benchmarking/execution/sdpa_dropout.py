@@ -178,3 +178,22 @@ def rng_dump_pass(make_buffers, inputs, dump_uids, execute):
         buffers.zero_outputs(nan_uids=dump_uids)
         execute(buffers)
         yield buffers
+
+
+def backward_philox_skip_reason(graph_json: Dict[str, Any]) -> Optional[str]:
+    for node in graph_json.get("nodes") or []:
+        if node.get("type") != "SdpaBackwardAttributes":
+            continue
+        dropout = read_dropout(node)
+        if (
+            dropout.probability is not None
+            and 0.0 < dropout.probability < 1.0
+            and dropout.mask_uid is None
+            and dropout.scale_uid is None
+            and dropout.scale_inv_uid is None
+        ):
+            return (
+                "SDPA Philox backward dropout cannot be validated: "
+                "the graph has no rng_dump output to replay the dropout mask."
+            )
+    return None
