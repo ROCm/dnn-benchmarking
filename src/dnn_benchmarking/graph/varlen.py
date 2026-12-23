@@ -149,6 +149,21 @@ def has_varlen_source(node: _Node, tensors_by_uid: Dict[int, Dict[str, Any]]) ->
     )
 
 
+def sdpa_varlen_alibi_skip_reason(
+    node: _Node, tensors: Dict[int, Dict[str, Any]]
+) -> Optional[str]:
+    if (
+        node.get("type") == "SdpaAttributes"
+        and node_value(
+            node, "alibi_mask", ("parameters", "attributes", "inputs", "outputs")
+        )
+        and not sdpa_operands(node).is_paged
+        and has_varlen_source(node, tensors)
+    ):
+        return "PyTorch does not support ALiBi with variable-length SDPA forward"
+    return None
+
+
 def _is_backward(node: _Node, operands: SdpaOperands) -> bool:
     return "Backward" in str(node.get("type", "")) or operands.do is not None
 

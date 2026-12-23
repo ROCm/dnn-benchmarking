@@ -37,7 +37,9 @@ from ..common.exceptions import (
     InputGenerationError,
     InvalidKnobError,
     KnobConstraintError,
+    ReferenceDeviceFault,
     UnsupportedGraphError,
+    is_gpu_context_fault,
 )
 from ..config.benchmark_config import (
     AiterRows,
@@ -74,8 +76,9 @@ from ..execution.timing import (
     _detect_flush_bytes,
     query_free_vram_bytes,
 )
+from ..graph.loader import tensors_by_uid
 from ..graph.tensor_info import TensorInfo
-from ..graph.varlen import resolve_varlen_layouts
+from ..graph.varlen import resolve_varlen_layouts, sdpa_varlen_alibi_skip_reason
 from ..metrics import GpuSmiProbe, compute_flops, compute_io_bytes, derive_throughputs
 from ..metrics.analytical import ANALYTICAL_FORMULA_VERSION
 from ..metrics._diagnostic import warn_once
@@ -139,6 +142,7 @@ class _GraphContext:
     io_bytes: Optional[int] = None
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None
     reference_error: Optional[str] = None
+    reference_fault: Optional[str] = None
     # Set when validation was skipped on purpose (rows stay unchecked).
     validation_skip_reason: Optional[str] = None
     # The rng_dump output of a Philox dropout graph: each engine row is graded
@@ -256,6 +260,10 @@ class _GraphContext:
                 if self.pytorch_worker is not None
                 else _prepare_references(self)
             )
+            if self.reference_fault is not None:
+                raise ReferenceDeviceFault(
+                    f"PyTorch reference caused a GPU context fault: {self.reference_fault}"
+                )
 
     def child_input_spec(self) -> Optional[Path]:
         if self.input_spec_path is None and isinstance(self.input_data, InputSpec):
@@ -835,6 +843,8 @@ def _time_pytorch_row(
                 ctx.graph_json
             )
         _add_pytorch_oracle(ctx, row)
+    except ReferenceDeviceFault:
+        raise
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except InputGenerationError as e:
@@ -842,7 +852,7 @@ def _time_pytorch_row(
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
-        fatal = role == "engine" or strict
+        fatal = role == "engine" or strict or is_gpu_context_fault(str(e))
         message = _failure_message(e, memory_at_start)
         return _failed_pytorch_row(row, fatal, message, role, stage), None
     return row, outputs
@@ -902,6 +912,7 @@ def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineRes
         )
     ctx.reference_outputs = reply.get("outputs")
     ctx.reference_error = reply.get("reference_error")
+    ctx.reference_fault = reply.get("reference_fault")
     ctx.validation_skip_reason = reply.get("validation_skip_reason")
     row = reply.get("row")
     if row is not None:
@@ -1055,6 +1066,8 @@ def run_single_provider_engine(
                     buf_dev,
                 ),
             )
+    except ReferenceDeviceFault:
+        raise
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except KnobConstraintError as e:
@@ -1384,7 +1397,13 @@ def _prepare_references(
         if ctx.reference_error is not None:
             warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
             return None
+    tensors = tensors_by_uid(ctx.graph_json)
     skip = backward_philox_skip_reason(ctx.graph_json)
+    if skip is None:
+        for node in ctx.graph_json.get("nodes", []):
+            skip = sdpa_varlen_alibi_skip_reason(node, tensors)
+            if skip is not None:
+                break
     if skip is not None:
         ctx.validation_skip_reason = ctx.reference_error = skip
         warn_once("validation", f"{ctx.graph_name}: {skip}")
@@ -1400,6 +1419,10 @@ def _prepare_references(
         return row
 
     row = _report_row(ctx.reporter, "pytorch reference", run)
+    reason = row.error_message or row.skip_reason
+    if is_gpu_context_fault(reason):
+        ctx.reference_fault = reason
+        return row
     float64 = (
         config.validation.precision is ReferencePrecision.FLOAT64
         and provider.supports_float64(ctx.graph_json)
@@ -1493,6 +1516,12 @@ def _use_float64_reference(
         device,
     )
     if outputs is None:
+        if device is not None and is_gpu_context_fault(error):
+            ctx.reference_fault = error
+            ctx.reference_outputs = None
+            row.status = "error"
+            row.error_message = error
+            return False
         _release_torch_cache()
         _note_native_reference(ctx, row, error or "no outputs")
         return False
@@ -1759,11 +1788,18 @@ def _run_graph(
         ctx.reference_pending = config.validation.enabled
         if ctx.reference_pending and pytorch_worker is not None:
             resources.callback(pytorch_worker.release_references)
-    for plan in plans:
-        graph.results.extend(plan.rows(ctx))
+    try:
+        for plan in plans:
+            graph.results.extend(plan.rows(ctx))
+        if ctx is not None:
+            ctx.release_inputs()
+            ctx.prepare_references()
+    except ReferenceDeviceFault as e:
+        graph.error = "; ".join([*errors, str(e)])
+        if ctx.reference_row is not None:
+            graph.results.insert(0, ctx.reference_row)
+        return graph
     if ctx is not None:
-        ctx.release_inputs()
-        ctx.prepare_references()
         if ctx.reference_row is not None:
             graph.results.insert(0, ctx.reference_row)
         if pytorch_worker is not None:
@@ -2290,6 +2326,8 @@ def _run_executor_row(
                     else None
                 ),
             )
+    except ReferenceDeviceFault:
+        raise
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:

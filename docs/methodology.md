@@ -285,6 +285,13 @@ head dimensions. The slices are views and add no kernel launches.
   to the timed backward call too. The tool binds no backward for `math`,
   `cudnn` and `overrideable`, so the row is an error.
 - The validation reference uses the manual float32 formula on both CPU and GPU.
+- For a single query row, the manual formula accumulates the key and value
+  gradients in place. It does not allocate a temporary outer product.
+- PyTorch 2.13 and 2.14 use a Triton kernel with 32-bit offsets for batched
+  matrix multiplication (`bmm`) with inner dimension 1. Large outputs can
+  overflow these offsets ([PyTorch issue 202202](https://github.com/pytorch/pytorch/issues/202202)).
+  The tool disables this override on those versions when PyTorch loads.
+  On CUDA, `bmm` then uses cuBLAS instead.
 - Backward attention sinks use the manual formula. The probabilities use
   the saved log-sum-exp, which includes the sink. The sink gradient is
   optional. It sums `-P_sink * sum(dO * O)` over batches and query rows

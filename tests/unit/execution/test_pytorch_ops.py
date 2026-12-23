@@ -1572,6 +1572,42 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(dk, dk_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dv, dv_ref, rtol=1e-4, atol=1e-4)
 
+    @settings(derandomize=True, max_examples=20, deadline=None)
+    @given(
+        batch=st.integers(1, 3),
+        repeats=st.integers(1, 3),
+        keys=st.integers(2, 8),
+        dqk=st.integers(1, 8),
+        dv=st.integers(1, 8),
+    )
+    def test_single_query_backward_matches_matmul_autograd(
+        self, batch, repeats, keys, dqk, dv
+    ):
+        rng = torch.Generator().manual_seed(4)
+        q = torch.randn(batch, 2 * repeats, 1, dqk, generator=rng)
+        k = torch.randn(batch, 2, keys, dqk, generator=rng)
+        v = torch.randn(batch, 2, keys, dv, generator=rng)
+        do = torch.randn(batch, 2 * repeats, 1, dv, generator=rng)
+        scale = dqk**-0.5
+        o, stats, *expected = self._sdpa_autograd_reference(
+            q, k, v, do, scale, False, repeats, repeats
+        )
+        matmul = torch.matmul
+
+        def reject_outer_product(a, b):
+            if a.shape[-1] == b.shape[-2] == 1 and a.shape[-2] == keys:
+                raise AssertionError(
+                    "single-query backward used an outer-product matmul"
+                )
+            return matmul(a, b)
+
+        with patch.object(torch, "matmul", reject_outer_product):
+            actual = self._run_sdpa_backward(
+                q, k, v, o, do, stats, {"attn_scale_value": scale}
+            )
+        for grad, reference in zip(actual, expected):
+            torch.testing.assert_close(grad, reference, rtol=1e-4, atol=1e-4)
+
     @pytest.mark.parametrize(
         "d_qk, d_v, flash_qk, flash_v, kv_heads, fallback",
         [
