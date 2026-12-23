@@ -583,9 +583,18 @@ To benchmark both runtimes without correctness checks, use
 `--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
 
 The translator preserves graph operations, data types and tensor layouts.
-It skips operations and attributes that it cannot map, such as resampling,
-variance-based batch normalization, or a ragged layout. The backend can
-decline additional graphs on a specific GPU or software version.
+It skips operations and attributes that it cannot map, such as resampling
+and variance-based batch normalization. The backend can decline additional
+graphs on a specific GPU or software version.
+
+For ragged scaled dot-product attention (SDPA), cuDNN binds packed buffers
+at the element offsets and strides declared in the graph. Validation reads
+the live rows into logical batch order. Ragged statistics must use packed
+token-major or head-major strides. A head-major stride must cover the packed
+query token range. A layout that fails these requirements skips without
+changing the strides or the offset table.
+The PyTorch backward reference applies diagonal bounds to each batch's live
+query and key lengths.
 
 ## PyTorch runtime
 

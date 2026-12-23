@@ -24,7 +24,7 @@ from dnn_benchmarking.config.benchmark_config import (
     ValidationConfig,
 )
 from dnn_benchmarking.execution import oracle as oracle_mod
-from dnn_benchmarking.execution import pytorch_buffer_manager, timing, tuned_validation
+from dnn_benchmarking.execution import timing, tuned_validation
 from dnn_benchmarking.execution.timing import (
     STALL_RERUN_REASON,
     Measurement,
@@ -487,8 +487,9 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
         build_time_ms = 3.0
         workspace_size = 4096
         selection = {"search_timing_mode": "staged", "candidates_timed": 2}
+        buffer_manager = Buffers
 
-        def __init__(self, graph, policy, frontend, handle):
+        def __init__(self, graph, policy, frontend, handle, tensor_infos):
             self.execution_value = 1
 
         def tune(self, load_ring, *, rotated_bytes, validate, decline_oom):
@@ -516,7 +517,6 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
         monkeypatch.setattr(cudnn_tuned_child, name, getattr(hipdnn_tuned_child, name))
     monkeypatch.setattr(cudnn_tuned_child, "require_cuda_frontend", lambda: frontend)
     monkeypatch.setattr(cudnn_tuned_child, "CudnnExecutor", Executor)
-    monkeypatch.setattr(pytorch_buffer_manager, "PyTorchCudaBufferManager", Buffers)
     monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
     if final_matches:
         _fail_reference_close(monkeypatch, "cuDNN reference close failure")
