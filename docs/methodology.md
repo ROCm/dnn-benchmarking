@@ -803,24 +803,19 @@ The tool thus builds the reference of each engine row from the dump of that
 row, and the graph has no `reference` row. It compares every output except
 the dump.
 
-Before it builds that reference, the tool checks the dump against the
-same statistical bound the hipDNN integration tests use, applied to the
-count of ones instead of their rate. In this check, `n` is the number of
-elements of the dump and `ones` is the count of ones. `keep` is `1 - p`
-in double precision, from the float32 `p`:
+Before it builds the reference, the tool checks the dump. `n` is the number
+of dump elements, and `ones` is the number of ones. The tool rounds `p` to
+float32 and calculates `keep = 1 - p` in double precision.
 
 1. Each value must be 0 or 1. -0.0 counts as 0, and NaN fails. The message
    names the first bad index.
-2. The count of ones must be in the bound
-   `|ones - keep*n| <= 6*sqrt(keep*(1-keep)*n) + 1`. The first term is 6
-   standard deviations of the count. The second term allows one element
-   off the keep rate. An empty dump passes.
-
-The two forms are algebraically identical in real arithmetic: dividing
-this bound by `n` gives the hipDNN harness's rate form. They diverge at
-floating-point rounding, so hipDNN's rate form can still reject a dump
-that this count form accepts, for example one off-keep element in an
-all-kept dump at `dropout_probability = 0`.
+2. The count of ones must satisfy
+   `|ones - keep*n| <= quantization + 6*sqrt(keep*(1-keep)*n) + 1`.
+   The last two terms allow six standard deviations and one element.
+   For `p > 0`, `quantization = n / 256` for all runtimes.
+   Some engines use an 8-bit keep threshold, which can shift the keep rate
+   by up to `1 / 256`. For `p = 0`, the quantization allowance is zero.
+   An empty dump passes.
 
 The tool fills the dump with NaN before the validation run. An engine that
 does not write the dump thus fails step 1, for all `n` and `p`. Without the

@@ -226,13 +226,13 @@ For each engine row, after the timed loop:
 
 1. The tool fills the `rng_dump` buffer with NaN, zeroes the other
    outputs and runs the engine one more time.
-2. It checks the dump: each value must be 0 or 1, and the count of ones
-   must be within 6 standard deviations of `(1 - dropout_probability) * n`,
-   plus one element of rounding allowance (`n` is the dump size). A dump
-   that the engine did not write still holds NaN, so it fails. A dump
-   that fails the check fails the row. hipDNN's own integration harness
-   checks the rate form of this bound, which can reject a dump that this
-   count form accepts at that one-element edge.
+2. The tool checks that each dump value is 0 or 1. The count of ones must
+   be within six standard deviations of `(1 - dropout_probability) * n`,
+   plus one element (`n` is the dump size). For nonzero dropout, all
+   runtimes also get an allowance of `n / 256` for 8-bit keep thresholds.
+   The quantization allowance is zero when dropout is disabled.
+   A dump that the engine did not write still holds NaN, so it fails.
+   A dump that fails the check fails the row.
 3. It builds a reference from the inputs and this dump, and compares the
    other outputs (for example `O`) with it. It does not compare the dump.
 
