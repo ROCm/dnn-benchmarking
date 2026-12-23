@@ -170,6 +170,14 @@ does not validate the graph. It prints a warning, and the engine rows of the
 graph get the verdict `unchecked` with the reason in `correctness.message`.
 These rows do not fail validation (no exit code 3).
 
+If the shared PyTorch reference reports a GPU context fault, the tool records
+a graph error and stops the suite. It does not try a CPU reference or run
+more engine plans on that graph.
+
+The PyTorch reference does not support forward variable-length attention
+with Attention with Linear Biases (ALiBi). Successful default and tuned
+plans get the verdict `unchecked`.
+
 A Philox forward graph has no `reference` row: each engine row gets its own
 reference (see [SDPA dropout](#sdpa-dropout)).
 

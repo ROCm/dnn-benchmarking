@@ -1215,6 +1215,31 @@ def test_a_failed_reference_pass_keeps_its_timings_and_names_the_right_step(
     assert engine.verdict == "passed"
 
 
+@pytest.mark.parametrize("stage", ["prepare", "outputs", "float64"])
+def test_reference_device_fault_aborts_graph_before_engine_launch(fake_torch, stage):
+    fault = RuntimeError("CUDA error: illegal memory access")
+    if stage == "prepare":
+        fake_torch.torch_error = fault
+    elif stage == "outputs":
+        fake_torch.torch_execute_error = fault
+    else:
+        fake_torch.cpu_reference.float64 = True
+        fake_torch.cpu_reference.float64_error = fault
+
+    graph, _ = _validate(oracle=True)
+
+    assert graph.status == "error"
+    assert "PyTorch reference" in graph.error
+    assert str(fault) in graph.error
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "error")
+    assert str(fault) in reference.error_message
+    assert reference.oracle is None
+    assert "cpu_reference" not in fake_torch.events
+    assert ("float64_reference", None) not in fake_torch.events
+    assert not any(event[0] == "benchmark" for event in fake_torch.calls)
+
+
 def test_reference_outputs_come_from_math_sdpa_and_timing_does_not(
     fake_torch, monkeypatch
 ):
@@ -2423,6 +2448,38 @@ def test_philox_backward_dropout_leaves_successful_plan_unchecked(fake_torch):
         ("success", "unchecked", None),
     ]
     assert all(row.ootb.correctness.error_message for row in engines)
+    assert _exit_code(graph) == 0
+
+
+def test_forward_varlen_alibi_keeps_engine_unchecked(fake_torch, monkeypatch):
+    from dnn_benchmarking.common import torch_support
+
+    fake_torch.discovered = [1]
+    monkeypatch.setattr(torch_support, "gpu_available", lambda: False)
+    graph_json = sdpa_graph(b=2, hq=2, hkv=2, s=4, d=8, alibi_mask=True)
+    node = graph_json["nodes"][0]
+    node["inputs"].update(seq_len_q_tensor_uid=8, seq_len_kv_tensor_uid=9)
+    graph_json["tensors"].extend(
+        {
+            "uid": uid,
+            "dims": [2, 1, 1, 1],
+            "strides": [1, 1, 1, 1],
+            "data_type": "int32",
+        }
+        for uid in (8, 9)
+    )
+    infos = GraphLoader().extract_tensor_info(graph_json)
+
+    graph, _ = _validate(graph=graph_json, tensors=infos)
+
+    (engine,) = graph.results
+    assert (engine.role, engine.status, engine.verdict) == (
+        "engine",
+        "success",
+        "unchecked",
+    )
+    assert engine.ootb.gpu_kernel_stats is not None
+    assert "ALiBi" in engine.ootb.correctness.error_message
     assert _exit_code(graph) == 0
 
 

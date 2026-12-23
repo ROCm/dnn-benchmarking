@@ -114,6 +114,7 @@ def _dispatch(job: dict[str, Any], references: ExitStack, kept: dict) -> dict[st
                 else None
             ),
             "reference_error": ctx.reference_error,
+            "reference_fault": ctx.reference_fault,
             "validation_skip_reason": ctx.validation_skip_reason,
         }
     if op == "philox":

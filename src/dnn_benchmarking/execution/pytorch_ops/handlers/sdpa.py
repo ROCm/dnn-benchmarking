@@ -17,6 +17,7 @@ from ....graph.varlen import (
     live_rows,
     padding_rule,
     sdpa_lengths,
+    sdpa_varlen_alibi_skip_reason,
     sdpa_operands,
 )
 from ....metrics.analytical.sdpa import alibi_slopes, sdpa_band
@@ -1663,10 +1664,9 @@ def compile_sdpa(
             for uid in operands.kv_side
         ):
             raise ValueError("Paged SDPA K/V cache must stay non-ragged")
-    if is_varlen and plan.alibi:
-        raise UnsupportedGraphError(
-            "SDPA ALiBi is not supported with variable-length attention"
-        )
+    if is_varlen:
+        if (reason := sdpa_varlen_alibi_skip_reason(node, tensors_json)) is not None:
+            raise UnsupportedGraphError(reason)
     if plan.dropout_form == _EXPLICIT_DROPOUT:
         _check_explicit_dropout(node, graph_json, plan.dropout)
     philox_dump = None
@@ -2499,10 +2499,14 @@ def _sdpa_gradients(
             _add_dbias_rows(dbias, d_scores, start, end)
         d_scores.mul_(scale)
         dq[..., start:end, :] = torch.matmul(d_scores, k_f)
-        dk += torch.matmul(d_scores.transpose(-2, -1), q_block)
         if keep_block is not None:
             probs.mul_(keep_block).mul_(keep_scale)
-        dv += torch.matmul(probs.transpose(-2, -1), do_block)
+        if end - start == 1:
+            dk.addcmul_(d_scores.transpose(-2, -1), q_block)
+            dv.addcmul_(probs.transpose(-2, -1), do_block)
+        else:
+            dk += torch.matmul(d_scores.transpose(-2, -1), q_block)
+            dv += torch.matmul(probs.transpose(-2, -1), do_block)
         del scores, probs, d_scores
     return dq, dk, dv
 
