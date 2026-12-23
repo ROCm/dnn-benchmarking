@@ -213,6 +213,37 @@ def test_frontend_declines_bfloat16_sdpa_sink(frontend):
         translate(graph, frontend)
 
 
+@given(
+    sink_dtype=st.sampled_from(("float", "half", "bfloat16")),
+    grad_dtype=st.sampled_from((None, "float", "half", "bfloat16")),
+)
+def test_frontend_backward_sink_ports_and_dtypes(sink_dtype, grad_dtype):
+    pytest.importorskip("torch")
+    fe = pytest.importorskip("cudnn")
+    graph = json.loads((GRAPHS / "sample_sdpa_backward.json").read_text())
+    node = graph["nodes"][0]
+    dims = [1, graph["tensors"][0]["dims"][1], 1, 1]
+    node["inputs"]["sink_token_tensor_uid"] = 99
+    graph["tensors"].append({"uid": 99, "dims": dims, "data_type": sink_dtype})
+    if grad_dtype is not None:
+        node["outputs"]["dsink_token_tensor_uid"] = 100
+        graph["tensors"].append({"uid": 100, "dims": dims, "data_type": grad_dtype})
+    if sink_dtype != "float":
+        with pytest.raises(UnsupportedGraphError, match=r"\bsink_token\b.*FLOAT"):
+            translate(graph, fe)
+    elif grad_dtype not in (None, "float"):
+        with pytest.raises(UnsupportedGraphError, match=r"\bdSink_token\b.*FLOAT"):
+            translate(graph, fe)
+    else:
+        (op,) = translate(graph, fe).nodes
+        (sink,) = (t for t in op.inputs.values() if t.uid == 99)
+        assert (sink.dim, sink.data_type) == (dims, fe.data_type.FLOAT)
+        grads = [t for t in op.outputs.values() if t.uid == 100]
+        assert [(t.dim, t.data_type) for t in grads] == (
+            [] if grad_dtype is None else [(dims, fe.data_type.FLOAT)]
+        )
+
+
 class _Declined(RuntimeError):
     pass
 
