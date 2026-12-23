@@ -4261,7 +4261,9 @@ class TestPyTorchSdpaVarlen:
         self.Q_LENS, self.KV_LENS = [5, 2, 5], [6, 4, 3]
         tensors = self._tensors()
         sink = torch.randn(self.HQ, dtype=torch.float64, requires_grad=True)
-        o, lse = self._loop(tensors, "bottom_right", sink=sink.detach().float(), width=2)
+        o, lse = self._loop(
+            tensors, "bottom_right", sink=sink.detach().float(), width=2
+        )
         do = torch.randn_like(o)
         tensors.update({4: o, 5: do, 6: lse, 9: sink.detach().float()})
         graph = self._backward_graph(causal_mask_bottom_right=True, left_bound=2)
