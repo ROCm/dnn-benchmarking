@@ -87,6 +87,7 @@ class TensorInfo:
     ragged_offset_multiplier: int = 1
     varlen: Optional[VarlenLayout] = field(default=None, compare=False)
     matching_infinities: bool = field(default=False, compare=False)
+    sdpa_stats_input_dtype: Optional[str] = field(default=None, compare=False)
     dtype: DType = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

@@ -17,6 +17,7 @@ from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
 from dnn_benchmarking.graph.varlen import resolve_varlen_layouts
 from dnn_benchmarking.validation import ReferenceOutput
+from tests.rocke_graphs import bshd_tensor, sdpa_graph
 
 
 def _out(uid, data_type="float"):
@@ -192,6 +193,47 @@ def test_bf16_sdpa_backward_tolerates_near_zero_rounding(node_type, actual, pass
 def test_explicit_tolerance_wins_over_the_sdpa_backward_default():
     (out,) = _graph_outputs("SdpaBackwardAttributes")
     assert tolerance_for(_config(1e-3, 1e-3), out) == (1e-3, 1e-3)
+
+
+@pytest.mark.parametrize(
+    "dtype, expected",
+    [
+        ("BFLOAT16", (3e-2, 1e-3)),
+        ("HALF", (1e-3, 1e-3)),
+        ("FLOAT", (1e-5, 1e-6)),
+    ],
+)
+@given(
+    q_low=st.booleans(),
+    k_low=st.booleans(),
+    unset=st.booleans(),
+    offset=st.floats(min_value=3.5e-5, max_value=4e-5),
+)
+def test_float_sdpa_stats_tolerance_follows_q_or_k(
+    dtype, expected, q_low, k_low, unset, offset
+):
+    graph = sdpa_graph(b=1, hq=1, hkv=1, s=4, d=8, dtype=dtype)
+    for i, low in enumerate((q_low, k_low)):
+        graph["tensors"][i]["data_type"] = (
+            ("unset" if unset else dtype) if low else "FLOAT"
+        )
+    graph["tensors"][3]["data_type"] = "FLOAT"
+    graph["tensors"].append(bshd_tensor(5, "stats", 1, 1, 4, 1, "FLOAT"))
+    graph["nodes"][0]["outputs"]["stats_tensor_uid"] = 5
+    infos = resolve_varlen_layouts(GraphLoader().extract_tensor_info(graph), graph, {})
+    output, stats = infos[-2:]
+
+    use_operand_tolerance = q_low or k_low
+    assert tolerance_for(_config(), stats) == (
+        expected if use_operand_tolerance else (1e-5, 1e-6)
+    )
+    assert tolerance_for(_config(), output) == (1e-5, 1e-6)
+    ref = {5: _ref([2.7])}
+    bm = _HostBM({5: np.array([2.7 + offset], dtype=np.float32)})
+    result = check_correctness(bm, [stats], ref, "pytorch", _config())
+    assert result.tolerance_match is (dtype != "FLOAT" and use_operand_tolerance)
+    strict = check_correctness(bm, [stats], ref, "pytorch", _config(1e-5, 1e-6))
+    assert strict.tolerance_match is False
 
 
 def test_aggregates_over_outputs_and_names_the_failing_output():

@@ -155,6 +155,8 @@ code step either way (2x or 0.5x). `--rtol` and `--atol` also apply to the
 log2 values of e8m0 outputs. fp16 outputs of an SDPA backward node use
 (4e-3, 1e-3) and bf16 outputs (3e-2, 2e-3); see
 [SDPA backward inputs](methodology.md#sdpa-backward-inputs).
+FLOAT SDPA `stats` outputs use the bf16 or fp16 default when Q or K has
+that data type. If both types occur, the bf16 default applies.
 The sources are `OP_TOLERANCES` and `TOLERANCES` in
 `src/dnn_benchmarking/execution/correctness.py`.
 
@@ -269,16 +271,15 @@ engine rows fail (exit code 3) and keep their timings:
   fail also when a CPU reference or the dump would not fit in host memory.
 - Dropout with paged, ragged or variable-length K/V in graphs that specify
   a mask or dump: the PyTorch reference does not implement that combination.
-- A Philox backward graph: a backward node with a `dropout_probability`
-  above 0, with `seed` or `offset`. hipDNN's backward graph API has no
-  `rng_dump`, so no reference can replay the Philox mask (rocm-libraries
-  #14358). The FlyDSL backward engines (rocm-libraries #15643) serve this
-  graph, but no reference validates it.
 - The other dropout combinations that the hipDNN references also decline
   (see [Dropout validation](methodology.md#dropout-validation)).
 
-The last three kinds can get `unchecked` instead when a CPU reference would
-not fit in host memory.
+The last two kinds can get `unchecked` when a CPU reference does not fit in
+host memory.
+
+The PyTorch reference cannot replay the Philox mask for a backward graph.
+The backward graph API has no `rng_dump` output. Validation marks successful
+default and tuned plans `unchecked`, with no exit code 3.
 
 Other runtimes and options:
 

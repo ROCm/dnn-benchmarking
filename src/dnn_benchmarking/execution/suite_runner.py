@@ -113,7 +113,13 @@ from .rocke_sdpa import (
     catalog_kernels,
     sdpa_problem,
 )
-from .sdpa_dropout import RngDump, RngDumpGraph, find_rng_dumps, synthesize_rng_dumps
+from .sdpa_dropout import (
+    RngDump,
+    RngDumpGraph,
+    backward_philox_skip_reason,
+    find_rng_dumps,
+    synthesize_rng_dumps,
+)
 from .sdpa_graph import DenseSdpa
 
 
@@ -1377,6 +1383,13 @@ def _prepare_references(
         ctx.reference_error = _rng_dump_type_error(ctx)
         if ctx.reference_error is not None:
             warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
+            return None
+    skip = backward_philox_skip_reason(ctx.graph_json)
+    if skip is not None:
+        ctx.validation_skip_reason = ctx.reference_error = skip
+        warn_once("validation", f"{ctx.graph_name}: {skip}")
+        return None
+    if ctx.philox:
         return None
 
     outputs: Optional[Dict[int, ReferenceOutput]] = None

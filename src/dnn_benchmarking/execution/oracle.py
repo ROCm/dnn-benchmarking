@@ -335,7 +335,7 @@ def run_hipdnn_tuned(
             )
             _set_throughputs(oracle, row)
             _set_tuned_correctness(
-                oracle, result, reference_outputs, validate_philox, out_dir, config
+                row, oracle, result, reference_outputs, validate_philox, out_dir, config
             )
             if oracle.correctness is not None and oracle.correctness.explicitly_failed:
                 warn_once(
@@ -353,7 +353,7 @@ def run_hipdnn_tuned(
 
 
 def _set_tuned_correctness(
-    oracle, result, reference_outputs, validate_philox, out_dir, config
+    row, oracle, result, reference_outputs, validate_philox, out_dir, config
 ):
     if result.get("correctness") is not None:
         oracle.correctness = CorrectnessResult(**result["correctness"])
@@ -363,6 +363,11 @@ def _set_tuned_correctness(
         oracle.correctness = unchecked(config, reason)
     elif validate_philox is not None:
         oracle.correctness = validate_philox(_SavedOutputs(out_dir))
+    elif (
+        row.ootb.correctness is not None
+        and row.ootb.correctness.tolerance_match is None
+    ):
+        oracle.correctness = row.ootb.correctness
 
 
 def _record_tuned_dispatch_warning(
@@ -494,7 +499,7 @@ def run_cudnn_tuned(
             )
             _set_throughputs(oracle, row)
             _set_tuned_correctness(
-                oracle, result, reference_outputs, validate_philox, out_dir, config
+                row, oracle, result, reference_outputs, validate_philox, out_dir, config
             )
             row.oracle = oracle
             _record_tuned_dispatch_warning(row, result)
