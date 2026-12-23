@@ -241,8 +241,9 @@ def fake(monkeypatch):
             self.cleanup()
             return False
 
-        def cleanup(self):
-            f.events.append("buffers_freed")
+        def cleanup(self, *, keep_inputs=False):
+            if not keep_inputs:
+                f.events.append("buffers_freed")
 
         def allocate_all(self):
             pass
@@ -2417,9 +2418,10 @@ def test_philox_backward_dropout_leaves_successful_plan_unchecked(fake_torch):
 
     engines = [row for row in graph.results if row.role == "engine"]
     assert len(engines) == 2
-    assert all(
-        row.status == "success" and row.verdict == "unchecked" for row in engines
-    )
+    assert [(row.status, row.verdict, row.error_message) for row in engines] == [
+        ("success", "unchecked", None),
+        ("success", "unchecked", None),
+    ]
     assert all(row.ootb.correctness.error_message for row in engines)
     assert _exit_code(graph) == 0
 
