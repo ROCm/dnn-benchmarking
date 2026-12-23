@@ -284,8 +284,11 @@ head dimensions. The slices are views and add no kernel launches.
   top-left causal graphs with `Sq != Skv`. `--pytorch-rocm-fa-library` applies
   to the timed backward call too. The tool binds no backward for `math`,
   `cudnn` and `overrideable`, so the row is an error.
-- The CPU reference (`--validate pytorch` on the host) uses the manual fp32
-  formula of hipDNN's CPU reference.
+- The validation reference uses the manual float32 formula on both CPU and GPU.
+- Backward attention sinks use the manual formula. The probabilities use
+  the saved log-sum-exp, which includes the sink. The sink gradient is
+  optional. It sums `-P_sink * sum(dO * O)` over batches and query rows
+  for each query head. A non-default PyTorch backend cannot time this graph.
 - The timed backward gets the same mask as the forward call of step 1. A
   sliding window, a bottom-right causal band with `Sq != Skv` and a bias
   reach the kernel as one additive mask tensor, as in the forward (see
@@ -950,6 +953,8 @@ gradient dO, and the forward log-sum-exp `stats`. The input recipe generates
 Q, K, V, and dO. The tool computes O and `stats` from the generated operands
 in float32. The forward uses the graph's scale, mask, bounds, additive
 bias, ALiBi, and grouped-query attention layout.
+A sink adds one logit per query head to the softmax denominator.
+It has no value vector. Its probability changes O and the saved `stats`.
 
 With PyTorch GPU support, the tool uses device buffers directly.
 Without PyTorch GPU support, the tool uses a CPU fallback.

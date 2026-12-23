@@ -1985,7 +1985,6 @@ class TestPyTorchOpsNewHandlers:
     @pytest.mark.parametrize(
         "optional_inputs,attributes,match",
         [
-            (("sink_token_tensor_uid",), {}, "sink_token_tensor_uid"),
             (("cu_seq_len_q_tensor_uid",), {}, "cu_seq_len_q_tensor_uid"),
             (("page_table_k_tensor_uid",), {}, "page_table_k_tensor_uid"),
         ],
@@ -2091,7 +2090,7 @@ class TestPyTorchOpsNewHandlers:
 
     @pytest.mark.parametrize(
         "optional_input",
-        ["sink_token_tensor_uid", "seed_tensor_uid", "page_table_k_tensor_uid"],
+        ["seed_tensor_uid", "page_table_k_tensor_uid"],
     )
     def test_sdpa_backward_refuses_optional_tensors_under_parameters(
         self, optional_input
@@ -4257,6 +4256,40 @@ class TestPyTorchSdpaVarlen:
             assert not tensors[10][b, :, lq:].any()
             assert not tensors[11][b, :, lkv:].any()
             assert not tensors[12][b, :, lkv:].any()
+
+    def test_backward_sink_grad_with_per_batch_bottom_right_window(self):
+        self.Q_LENS, self.KV_LENS = [5, 2, 5], [6, 4, 3]
+        tensors = self._tensors()
+        sink = torch.randn(self.HQ, dtype=torch.float64, requires_grad=True)
+        o, lse = self._loop(
+            tensors, "bottom_right", sink=sink.detach().float(), width=2
+        )
+        do = torch.randn_like(o)
+        tensors.update({4: o, 5: do, 6: lse, 9: sink.detach().float()})
+        graph = self._backward_graph(causal_mask_bottom_right=True, left_bound=2)
+        node = graph["nodes"][0]
+        node["inputs"]["sink_token_tensor_uid"] = 9
+        node["outputs"]["dsink_token_tensor_uid"] = 13
+
+        loss = 0.0
+        rep = self.HQ // self.HKV
+        for b, (lq, lkv) in enumerate(zip(self.Q_LENS, self.KV_LENS)):
+            q = tensors[1][b, :, :lq].double()
+            k = tensors[2][b, :, :lkv].double().repeat_interleave(rep, dim=0)
+            v = tensors[3][b, :, :lkv].double().repeat_interleave(rep, dim=0)
+            distance = torch.arange(lq)[:, None] + lkv - lq - torch.arange(lkv)
+            scores = q @ k.transpose(-2, -1) * self.SCALE
+            scores = scores.masked_fill((distance < 0) | (distance >= 2), -torch.inf)
+            logits = torch.cat((scores, sink[:, None, None].expand(-1, lq, 1)), dim=-1)
+            output = logits.softmax(dim=-1)[..., :-1] @ v
+            loss = loss + (output * do[b, :, :lq]).sum()
+        (expected,) = torch.autograd.grad(loss, sink)
+
+        pytorch_ops.execute_graph(graph, tensors)
+
+        torch.testing.assert_close(
+            tensors[13].reshape(-1), expected.float(), rtol=1e-5, atol=1e-6
+        )
 
     def test_backward_slices_an_explicit_attn_mask_per_batch(self) -> None:
         tensors = self._tensors()
