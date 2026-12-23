@@ -165,7 +165,15 @@ class _GraphContext:
         return prepare()
 
     def buffer_ring(
-        self, stack, manager, device, count=None, *, timer="hip", warnings=None
+        self,
+        stack,
+        manager,
+        device,
+        count=None,
+        *,
+        timer="hip",
+        warnings=None,
+        storage_bytes=None,
     ):
         keep_inputs = (
             not self.config.fast
@@ -179,17 +187,18 @@ class _GraphContext:
         if self._input_buffer_key != key:
             self.release_inputs()
         if count is None:
-            retained = (
-                sum(
-                    info.size_bytes
-                    for info in self.tensor_infos
-                    if not (info.is_output or info.is_virtual or info.is_pass_by_value)
+            retained = 0
+            if self._input_buffer is not None:
+                retained = buffer_set_bytes(
+                    [info for info in self.tensor_infos if not info.is_output],
+                    storage_bytes,
                 )
-                if self._input_buffer is not None
-                else 0
-            )
             count = _rotate_count(
-                self, timer=timer, retained_bytes=retained, warnings=warnings
+                self,
+                timer=timer,
+                retained_bytes=retained,
+                warnings=warnings,
+                storage_bytes=storage_bytes,
             )
         first = self._input_buffer
         reuse_first = first is not None
@@ -269,6 +278,7 @@ def _rotate_count(
     reserve_bytes: int = 0,
     retained_bytes: int = 0,
     warnings: Optional[List[str]] = None,
+    storage_bytes=None,
 ) -> int:
     """Number of independent I/O buffer sets for ``--cache-mode rotate``.
 
@@ -279,7 +289,7 @@ def _rotate_count(
     """
     if ctx.config.cache_mode != "rotate":
         return 1
-    per_set = buffer_set_bytes(ctx.tensor_infos)
+    per_set = buffer_set_bytes(ctx.tensor_infos, storage_bytes)
     free_vram = query_free_vram_bytes(timer)
     if free_vram is not None:
         free_vram += retained_bytes
@@ -2023,7 +2033,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
         def run(ctx):
             def make_executor():
                 executor = CudnnExecutor(
-                    graph_json, config.timing_policy, frontend, handle
+                    graph_json, config.timing_policy, frontend, handle, ctx.tensor_infos
                 )
                 executor.build()
                 return executor
@@ -2211,18 +2221,28 @@ def _run_executor_row(
 
         rot_warnings: List[str] = []
         executor = ctx.prepare_with_input_cache(make_executor)
+        storage_bytes = None
         if runtime == "cudnn":
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
+            if any(info.is_ragged for info in ctx.tensor_infos):
+                from .cudnn_buffer_manager import packed_storage_bytes
+
+                storage_bytes = packed_storage_bytes
         ctx.prepare_references()
         with ExitStack() as stack:
             bms = ctx.buffer_ring(
                 stack,
-                PyTorchCudaBufferManager,
+                (
+                    executor.buffer_manager
+                    if runtime == "cudnn"
+                    else PyTorchCudaBufferManager
+                ),
                 executor.device,
                 timer="torch",
                 warnings=rot_warnings,
+                storage_bytes=storage_bytes,
             )
             if rot_warnings:
                 row.warnings = (row.warnings or []) + rot_warnings
@@ -2232,7 +2252,7 @@ def _run_executor_row(
             row.ootb.cpu_build_time_ms = executor.build_time_ms
             if n_rot > 1:
                 ring = [m.get_tensors() for m in bms]
-                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos)
+                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos, storage_bytes)
                 _measure_row(
                     row,
                     ctx,

@@ -57,24 +57,25 @@ def _run(args, *, persistent=False) -> bool:
 
 
 def _measure(args, graph, infos, input_data, frontend, handle, validation, persistent):
-    from ..execution.pytorch_buffer_manager import PyTorchCudaBufferManager
-
     with ExitStack() as buffer_stack:
         dump_graph = None
-        executor = CudnnExecutor(graph, args.timing_policy, frontend, handle)
+        executor = CudnnExecutor(graph, args.timing_policy, frontend, handle, infos)
         bm = None
         ring = None
-        rotated_bytes = (
-            args.rotate_count * buffer_set_bytes(infos)
-            if args.rotate_count > 1
-            else None
-        )
+        rotated_bytes = None
+        if args.rotate_count > 1:
+            storage_bytes = None
+            if any(info.is_ragged for info in infos):
+                from ..execution.cudnn_buffer_manager import packed_storage_bytes
+
+                storage_bytes = packed_storage_bytes
+            rotated_bytes = args.rotate_count * buffer_set_bytes(infos, storage_bytes)
 
         def load_ring():
             nonlocal bm, ring
             buffers = [
                 buffer_stack.enter_context(
-                    PyTorchCudaBufferManager(infos, device=executor.device)
+                    executor.buffer_manager(infos, device=executor.device)
                 )
                 for _ in range(args.rotate_count)
             ]

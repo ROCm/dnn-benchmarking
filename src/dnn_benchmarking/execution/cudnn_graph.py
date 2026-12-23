@@ -5,6 +5,8 @@
 
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.loader import output_uids, tensor_data_type, tensors_by_uid
+from ..graph.tensor_info import ragged_fields
+from ..graph.varlen import check_ragged_shape, sdpa_operands
 
 # JSON ports (without the _tensor_uid suffix), in builder argument order.
 _OPS = {
@@ -384,7 +386,62 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
     return getattr(g, op)(*args, **common, **kwargs), output_ports
 
 
-def translate(graph_json, fe, handle=None):
+def _ragged_tensor_specs(specs, produced, graph_json):
+    ragged = {}
+    for uid, spec in specs.items():
+        offset_uid, multiplier = ragged_fields(spec)
+        if offset_uid is None:
+            if multiplier != 1:
+                raise UnsupportedGraphError(
+                    f"cuDNN tensor {uid} has a ragged multiplier without an offset table"
+                )
+            continue
+        check_ragged_shape(spec["dims"], spec.get("strides") or [], f"tensor {uid}")
+        offsets = specs.get(offset_uid)
+        if (
+            multiplier < 1
+            or offsets is None
+            or offset_uid in produced
+            or offsets.get("virtual")
+            or offsets.get("value") is not None
+            or ragged_fields(offsets) != (None, 1)
+            or offsets["dims"] != [spec["dims"][0] + 1, 1, 1, 1]
+            or (offsets.get("strides") or [1])[0] != 1
+            or tensor_data_type(offsets, graph_json) not in ("int32", "int64")
+        ):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged tensor {uid} needs a positive multiplier and a "
+                f"contiguous INT32 or INT64 input offset table (uid {offset_uid})"
+            )
+        ragged[uid] = offset_uid, multiplier
+    return ragged
+
+
+def _sdpa_packed_totals(node, specs, packed):
+    operands = sdpa_operands(node)
+    totals = {}
+    for side, uids in (("q", operands.q_side), ("kv", operands.kv_side)):
+        end = max((packed.get(uid, 0) for uid in uids), default=0)
+        if end:
+            totals[f"max_total_seq_len_{side}"] = end
+    stats = specs.get(operands.stats)
+    if stats is not None and ragged_fields(stats)[0] is not None:
+        _, heads, _, width = stats["dims"]
+        _, hs, ts, _ = stats["strides"]
+        if width != 1 or not ((hs == 1 and ts == heads) or ts == 1):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged SDPA stats tensor {operands.stats} needs packed "
+                "token-major or head-major strides"
+            )
+        if ts == 1 and heads > 1 and hs < totals.get("max_total_seq_len_q", 0):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged SDPA stats tensor {operands.stats} head stride {hs} "
+                f"does not cover {totals['max_total_seq_len_q']} packed query tokens"
+            )
+    return totals
+
+
+def translate(graph_json, fe, handle=None, tensor_infos=()):
     """Return IR with the source UIDs, layouts and types, or decline explicitly."""
     _reject_extra(
         graph_json,
@@ -410,6 +467,20 @@ def translate(graph_json, fe, handle=None):
     specs = tensors_by_uid(graph_json)
     produced = output_uids(graph_json)
     tensors = {}
+    ragged = _ragged_tensor_specs(specs, produced, graph_json)
+    packed = {
+        info.uid: info.varlen.end // info.strides[2]
+        for info in tensor_infos
+        if info.uid in ragged and info.varlen is not None
+    }
+
+    def attach_ragged(t, uid):
+        if uid in ragged:
+            offset_uid, multiplier = ragged[uid]
+            t.set_ragged_offset(tensors[offset_uid])
+            if multiplier != 1:
+                t.set_ragged_offset_multiplier(multiplier)
+        return t
 
     def stamp(t, uid):
         spec = specs[uid]
@@ -446,7 +517,8 @@ def translate(graph_json, fe, handle=None):
         t = g.tensor(
             dim=spec["dims"], uid=uid, is_pass_by_value=spec.get("value") is not None
         )
-        return stamp(t, uid)
+        t = stamp(t, uid)
+        return attach_ragged(t, uid) if uid in produced else t
 
     for uid, spec in specs.items():
         _reject_extra(
@@ -461,6 +533,8 @@ def translate(graph_json, fe, handle=None):
                 "value",
                 "value_type",
                 "alignment",
+                "ragged_offset_tensor_uid",
+                "ragged_offset_multiplier",
             },
             f"tensor {uid} attributes",
         )
@@ -485,6 +559,9 @@ def translate(graph_json, fe, handle=None):
                 raise UnsupportedGraphError(f"cuDNN graph input {uid} is virtual")
             tensors[uid] = descriptor(uid)
 
+    for uid in ragged.keys() & tensors.keys():
+        attach_ragged(tensors[uid], uid)
+
     # Some serialized graphs list consumers before their producers.
     pending = [_operation(n) + (n,) for n in graph_json["nodes"]]
     while pending:
@@ -504,6 +581,7 @@ def translate(graph_json, fe, handle=None):
             if kind == "PointwiseAttributes":
                 results, ports = _pointwise(g, ins, outs, params, tensors, common)
             elif kind in ("SdpaAttributes", "SdpaBackwardAttributes"):
+                common.update(_sdpa_packed_totals(node, specs, packed))
                 results, ports = _sdpa(
                     g,
                     fe,
@@ -528,7 +606,7 @@ def translate(graph_json, fe, handle=None):
                         raise UnsupportedGraphError(
                             f"Multiple producers for cuDNN tensor {uid}"
                         )
-                    tensors[uid] = stamp(result, uid)
+                    tensors[uid] = attach_ragged(stamp(result, uid), uid)
                 elif port in outs or result is not None:
                     raise UnsupportedGraphError(
                         f"cuDNN {kind} output {port} does not match the graph"

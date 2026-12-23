@@ -14,8 +14,6 @@ torch = pytest.importorskip("torch")
 from dnn_benchmarking.execution import pytorch_ops
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 
-_SEQ_LENS = ("seq_len_q_tensor_uid", "seq_len_kv_tensor_uid")
-
 
 class TestPyTorchOpsErrorPaths:
     """Tests for error handling in pytorch_ops."""
@@ -1987,8 +1985,6 @@ class TestPyTorchOpsNewHandlers:
     @pytest.mark.parametrize(
         "optional_inputs,attributes,match",
         [
-            (_SEQ_LENS, {"causal_mask_bottom_right": True}, "bottom-right"),
-            (_SEQ_LENS, {"left_bound": 1, "right_bound": 0}, "sliding-window"),
             (("sink_token_tensor_uid",), {}, "sink_token_tensor_uid"),
             (("cu_seq_len_q_tensor_uid",), {}, "cu_seq_len_q_tensor_uid"),
             (("page_table_k_tensor_uid",), {}, "page_table_k_tensor_uid"),
@@ -3894,6 +3890,19 @@ class TestPyTorchSdpaVarlen:
         torch.testing.assert_close(tensors[4], expected_o, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(tensors[5], expected_lse, rtol=1e-5, atol=1e-5)
 
+    def test_cpu_varlen_reference_keeps_fp32_stats(self, monkeypatch):
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        tensors = self._tensors()
+        _, expected = self._loop(tensors)
+        monkeypatch.setattr(
+            sdpa, "fused_logsumexp", lambda output, rows: output[..., :rows, :1] + 1
+        )
+
+        pytorch_ops.execute_graph(self._graph(stats=True), tensors)
+
+        torch.testing.assert_close(tensors[5], expected)
+
     @pytest.mark.parametrize("sink", [False, True], ids=["no-sink", "sink"])
     def test_bottom_right_window_with_more_queries_than_keys(self, sink) -> None:
         """Batch 2 (lq=5, lkv=3), bottom-right, width 2: rows 0 and 1 are dead,
@@ -4195,12 +4204,21 @@ class TestPyTorchSdpaVarlen:
             ]
         }
 
-    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize(
+        "mode,width,attributes",
+        [
+            (None, None, {}),
+            ("causal", None, {"causal_mask": True}),
+            ("bottom_right", None, {"causal_mask_bottom_right": True}),
+            ("bottom_right", 2, {"causal_mask_bottom_right": True, "left_bound": 2}),
+        ],
+        ids=["full", "causal", "bottom-right", "bottom-right-window"],
+    )
     def test_backward_matches_per_batch_autograd_and_is_zero_past_lengths(
-        self, causal
+        self, mode, width, attributes
     ) -> None:
         tensors = self._tensors()
-        o, lse = self._loop(tensors, "causal" if causal else None)
+        o, lse = self._loop(tensors, mode, width=width)
         do = torch.randn(self.B, self.HQ, self.SQ, self.D)
         tensors.update({4: o, 5: do, 6: lse})
         rep = self.HQ // self.HKV
@@ -4212,7 +4230,12 @@ class TestPyTorchSdpaVarlen:
             q_g = tensors[1][b : b + 1, :, :lq].clone().requires_grad_()
             k_g = tensors[2][b : b + 1, :, :lkv].clone().requires_grad_()
             v_g = tensors[3][b : b + 1, :, :lkv].clone().requires_grad_()
-            keep = torch.ones(lq, lkv, dtype=torch.bool).tril() if causal else None
+            keep = None
+            if mode is not None:
+                shift = lkv - lq if mode == "bottom_right" else 0
+                keep = torch.ones(lq, lkv, dtype=torch.bool).tril(shift)
+                if width is not None:
+                    keep &= torch.ones_like(keep).triu(shift - width + 1)
             out = torch.nn.functional.scaled_dot_product_attention(
                 q_g,
                 k_g.repeat_interleave(rep, dim=1),
@@ -4225,7 +4248,7 @@ class TestPyTorchSdpaVarlen:
             dk_ref[b : b + 1, :, :lkv] = k_g.grad
             dv_ref[b : b + 1, :, :lkv] = v_g.grad
 
-        pytorch_ops.execute_graph(self._backward_graph(causal_mask=causal), tensors)
+        pytorch_ops.execute_graph(self._backward_graph(**attributes), tensors)
 
         torch.testing.assert_close(tensors[10], dq_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(tensors[11], dk_ref, rtol=1e-4, atol=1e-4)
