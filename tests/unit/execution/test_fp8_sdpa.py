@@ -7,6 +7,7 @@ from hypothesis import given, settings, strategies as st
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.execution.buffer_manager import generate_input_data
 from dnn_benchmarking.execution.cudnn_graph import translate
+from dnn_benchmarking.execution.sdpa_dropout import synthesize_rng_dumps
 from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
 from dnn_benchmarking.validation.providers.pytorch_provider import (
@@ -16,7 +17,7 @@ from dnn_benchmarking.validation.providers.pytorch_provider import (
 torch = pytest.importorskip("torch")
 
 from dnn_benchmarking.execution.cudnn_buffer_manager import CudnnPackedBufferManager
-from dnn_benchmarking.execution.pytorch_ops import execute_graph
+from dnn_benchmarking.execution.pytorch_ops import execute_graph, use_philox_dumps
 
 
 def _graph(dtype="fp8_e4m3", mixed=False, paged=False, out="bfloat16"):
@@ -237,17 +238,30 @@ def test_reciprocal_fp8_scales_preserve_attention(
         assert 0 <= amax_o <= 1.125 * baseline[3].float().abs().amax().item()
 
 
-def test_fp8_dropout_amax_is_before_probability_scaling():
+@pytest.mark.parametrize("philox", [False, True], ids=["explicit", "philox"])
+def test_fp8_dropout_amax_is_before_probability_scaling(philox):
     graph, node, port = _graph()
-    port("dropout_mask", (1, 1, 2, 3))
-    port("dropout_scale")
+    dumps = {}
+    if philox:
+        node["attributes"]["dropout_probability"] = 0.5
+        port("seed", dtype="int32")
+        port("offset", dtype="int32")
+        replay = synthesize_rng_dumps(graph)
+        graph, (dump,) = replay.graph, replay.outputs
+    else:
+        port("dropout_mask", (1, 1, 2, 3))
+        port("dropout_scale")
     values = _values(graph, node, scale_s=4.0, descale_s=0.25, dropout_scale=2.0)
     q, k = (values[i].float() for i in (1, 2))
     mask = torch.tensor([[[[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]]])
-    values[node["inputs"]["dropout_mask_tensor_uid"]] = mask
+    if philox:
+        dumps[dump.uid] = mask.expand(1, 2, 2, 3)
+    else:
+        values[node["inputs"]["dropout_mask_tensor_uid"]] = mask
     p, stats = _score_reference(q, k)
     dropped = p * mask * 2
-    execute_graph(graph, values)
+    with use_philox_dumps(dumps):
+        execute_graph(graph, values)
     torch.testing.assert_close(
         values[node["outputs"]["amax_s_tensor_uid"]].reshape(()), dropped.amax()
     )

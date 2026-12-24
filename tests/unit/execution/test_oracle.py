@@ -481,7 +481,7 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
     buffer = None
 
     class Buffers(hipdnn_tuned_child.BufferManager):
-        def __init__(self, infos, device, **kwargs):
+        def __init__(self, infos, device):
             nonlocal buffer
             super().__init__(infos, device)
             self.output = np.empty(2, np.float32)

@@ -506,7 +506,7 @@ def executor(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: stream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(cudnn_executor, "translate", lambda *args: _Plans())
+    monkeypatch.setattr(cudnn_executor, "translate", lambda *args, **kwargs: _Plans())
     frontend = SimpleNamespace(
         set_stream=lambda *args: None,
         cudnnGraphNotSupportedError=_Declined,
@@ -590,7 +590,7 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
     monkeypatch.setattr(pytorch_dispatch, "preload_torch", lambda: None)
 
     class Buffers(nullcontext):
-        def __init__(self, infos, device, **kwargs):
+        def __init__(self, infos, device):
             super().__init__(self)
 
         def allocate_all(self):

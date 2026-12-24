@@ -127,7 +127,7 @@ def plans(monkeypatch, tmp_path):
         _plan_index = 0
         selected_engine = None
 
-        def __init__(self, graph, frontend, handle, tensor_infos):
+        def __init__(self, graph, frontend, handle, tensor_infos, *, fp8_defaults):
             self.source = graph
             self.plans = []
 
