@@ -188,6 +188,81 @@ def test_frontend_preserves_numeric_norm_phase_and_inferred_axes(
     assert op.params["norm_forward_phase"] == frontend.norm_forward_phase[member]
 
 
+def _layernorm_backward_graph(epsilon=True):
+    shapes = {
+        1: [2, 3, 4],
+        2: [2, 3, 4],
+        3: [1, 1, 4],
+        4: [2, 3, 1],
+        5: [2, 3, 1],
+        6: [1, 1, 1],
+        7: [2, 3, 4],
+        8: [1, 1, 4],
+        9: [1, 1, 4],
+    }
+    inputs = {
+        "dy_tensor_uid": 1,
+        "x_tensor_uid": 2,
+        "scale_tensor_uid": 3,
+        "mean_tensor_uid": 4,
+        "inv_variance_tensor_uid": 5,
+    }
+    if epsilon:
+        inputs["epsilon_tensor_uid"] = 6
+    return {
+        "io_data_type": "float",
+        "compute_data_type": "float",
+        "tensors": [
+            {"uid": uid, "dims": shape, "data_type": "float"}
+            for uid, shape in shapes.items()
+            if epsilon or uid != 6
+        ],
+        "nodes": [
+            {
+                "type": "LayernormBackwardAttributes",
+                "normalized_dim_count": 1,
+                "inputs": inputs,
+                "outputs": {
+                    "dx_tensor_uid": 7,
+                    "dscale_tensor_uid": 8,
+                    "dbias_tensor_uid": 9,
+                },
+            }
+        ],
+    }
+
+
+@pytest.mark.parametrize("epsilon", [False, True])
+def test_frontend_layernorm_backward_uses_saved_statistics(frontend, epsilon):
+    graph = _layernorm_backward_graph(epsilon)
+    (op,) = translate(graph, frontend).nodes
+    assert {tensor.uid for tensor in op.inputs.values()} == {1, 2, 3, 4, 5}
+    assert {tensor.uid for tensor in op.outputs.values()} == {7, 8, 9}
+
+
+@pytest.mark.parametrize("missing", ["mean_tensor_uid", "inv_variance_tensor_uid"])
+def test_frontend_layernorm_backward_declines_missing_statistics(frontend, missing):
+    graph = _layernorm_backward_graph()
+    graph["nodes"][0]["inputs"].pop(missing)
+    with pytest.raises(UnsupportedGraphError):
+        translate(graph, frontend)
+
+
+def test_frontend_layernorm_backward_declines_recomputed_statistics(frontend):
+    graph = _layernorm_backward_graph()
+    graph["nodes"][0]["inputs"].pop("mean_tensor_uid")
+    graph["nodes"][0]["inputs"].pop("inv_variance_tensor_uid")
+    with pytest.raises(UnsupportedGraphError):
+        translate(graph, frontend)
+
+
+def test_frontend_layernorm_backward_declines_mismatched_geometry(frontend):
+    graph = _layernorm_backward_graph()
+    graph["tensors"][2]["dims"] = [1, 4, 1]
+    with pytest.raises(UnsupportedGraphError):
+        translate(graph, frontend)
+
+
 class _Declined(RuntimeError):
     pass
 
