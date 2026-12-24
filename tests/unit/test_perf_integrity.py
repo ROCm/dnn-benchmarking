@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import signal
 import types
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -370,21 +371,26 @@ def _sdpa(**kw) -> DenseSdpa:
     return DenseSdpa(**defaults)
 
 
-def test_aiter_opus_excludes_nonpositive_scale(monkeypatch) -> None:
+@pytest.mark.parametrize("head_size_qk", [128, 192])
+def test_aiter_opus_excludes_nonpositive_scale(head_size_qk) -> None:
+    """OPUS ignores a scale <= 0, and auto can select OPUS above 128 queries."""
     dev = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
-    zero_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.0
-    )
-    names = [b.name for b in aiter_sdpa.backend_rows(zero_128, dev)]
-    assert "opus" not in names
-    assert "auto" not in names
 
-    pos_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.125
-    )
-    pos_names = [b.name for b in aiter_sdpa.backend_rows(pos_128, dev)]
-    assert "opus" in pos_names and "auto" in pos_names
+    def names(seqlen, scale, head_size_v=128):
+        problem = _sdpa(
+            seqlen_q=seqlen,
+            seqlen_kv=seqlen,
+            head_size_qk=head_size_qk,
+            head_size_v=head_size_v,
+            scale=scale,
+        )
+        return {b.name for b in aiter_sdpa.backend_rows(problem, dev)}
+
+    assert {"auto", "opus"} <= names(2048, 0.125)
+    assert names(2048, 0.0).isdisjoint({"auto", "opus"})
+    # At 128 queries, and for other head sizes, auto runs FlyDSL.
+    for problem in (names(128, 0.0), names(2048, 0.0, head_size_v=64)):
+        assert "auto" in problem and "opus" not in problem
 
 
 def test_aiter_asymmetric_gqa_decode_excluded_from_ck_and_asm_v3() -> None:
@@ -395,11 +401,13 @@ def test_aiter_asymmetric_gqa_decode_excluded_from_ck_and_asm_v3() -> None:
     names942 = [b.name for b in aiter_sdpa.backend_rows(asym, dev942)]
     assert "ck" not in names942 and "asm_v3" not in names942 and "auto" not in names942
 
-    # On gfx950 BF16 192/128, OPUS handles it cleanly; CK and ASM v3 remain excluded.
+    # On gfx950, auto runs FlyDSL, which has no such bug, also for fp16.
     dev950 = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
     names950 = [b.name for b in aiter_sdpa.backend_rows(asym, dev950)]
-    assert "ck" not in names950 and "asm_v3" not in names950
-    assert "opus" in names950 and "auto" in names950
+    assert names950 == ["auto", "flydsl", "opus", "triton"]
+    asym_fp16 = replace(asym, data_type="half")
+    names950 = [b.name for b in aiter_sdpa.backend_rows(asym_fp16, dev950)]
+    assert names950 == ["auto", "flydsl", "triton"]
 
     # Symmetric width or Sq=2 remains enabled.
     sym = _sdpa(seqlen_q=1, head_size_qk=128, head_size_v=128)
@@ -1359,29 +1367,6 @@ def test_setup_env_sets_dvc_global_config_dir(tmp_path, monkeypatch) -> None:
     cfg_dir = Path(captured["env"]["DVC_GLOBAL_CONFIG_DIR"])
     assert (cfg_dir / "config").is_file()
     assert str(setup.workspace / "dvc-cache") in (cfg_dir / "config").read_text()
-
-
-def test_aiter_opus_env_flags_scope_and_int_parsing(monkeypatch) -> None:
-    """AITER_DISABLE_FMHA_OPUS gates 192/128 only; 128/128 follows AITER_ENABLE_FMHA_OPUS != 0."""
-    dev = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
-    p_192 = _sdpa(seqlen_q=128, seqlen_kv=128, head_size_qk=192, head_size_v=128)
-    p_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.0
-    )
-    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
-    monkeypatch.delenv("AITER_ENABLE_FMHA_OPUS", raising=False)
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is True
-    # Non-zero integers other than "1" also disable 192/128 OPUS (int(...) != 0).
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "2")
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is False
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is True
-    # 128/128 depends only on AITER_ENABLE_FMHA_OPUS, even if DISABLE is set.
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "1")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "2")
-    assert aiter_sdpa._auto_routes_to_opus(p_128, dev) is True
-    names = [b.name for b in aiter_sdpa.backend_rows(p_128, dev)]
-    assert "auto" not in names and "opus" not in names
 
 
 @pytest.mark.parametrize("opt_out_kind", [None, "not_advertised", "query_failed"])

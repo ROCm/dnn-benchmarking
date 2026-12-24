@@ -102,7 +102,7 @@ def fake_aiter(monkeypatch):
     mha = types.ModuleType("aiter.ops.mha")
     for name in (
         "flash_attn_func",
-        "mha_fwd",
+        "_mha_fwd_ck",
         "fmha_v3_fwd",
         "fmha_fwd_bf16_opus_fwd",
         "mha_fwd_native_splitkv",
@@ -110,12 +110,16 @@ def fake_aiter(monkeypatch):
         setattr(mha, name, entry(name))
     triton_mha = types.ModuleType("aiter.ops.triton.attention.mha")
     triton_mha.flash_attn_func = entry("triton.flash_attn_func")
+    flydsl = types.ModuleType("aiter.ops.flydsl.fmha_kernels")
+    flydsl.flydsl_mha_fwd = entry("flydsl_mha_fwd")
     ops = types.ModuleType("aiter.ops")
     ops.mha = mha
     for name, module in (
         ("aiter", types.ModuleType("aiter")),
         ("aiter.ops", ops),
         ("aiter.ops.mha", mha),
+        ("aiter.ops.flydsl", types.ModuleType("aiter.ops.flydsl")),
+        ("aiter.ops.flydsl.fmha_kernels", flydsl),
         ("aiter.ops.triton", types.ModuleType("aiter.ops.triton")),
         ("aiter.ops.triton.attention", types.ModuleType("aiter.ops.triton.attention")),
         ("aiter.ops.triton.attention.mha", triton_mha),
@@ -148,7 +152,8 @@ def _problem(causal, bottom_right):
 #: and whether it writes the graph's output tensor.
 _ENTRY_POINTS = {
     "auto": ("flash_attn_func", "causal", False),
-    "ck": ("mha_fwd", "is_causal", True),
+    "ck": ("_mha_fwd_ck", "is_causal", True),
+    "flydsl": ("flydsl_mha_fwd", "causal", True),
     "asm_v3": ("fmha_v3_fwd", "is_causal", True),
     "opus": ("fmha_fwd_bf16_opus_fwd", "causal", True),
     "native_splitkv": ("mha_fwd_native_splitkv", "causal", True),
