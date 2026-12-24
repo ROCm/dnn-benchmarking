@@ -24,6 +24,7 @@ from dnn_benchmarking.execution.buffer_manager import (
 from dnn_benchmarking.execution.pytorch_buffer_manager import PyTorchCudaBufferManager
 from dnn_benchmarking.execution.timing import Measurement
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
+from dnn_benchmarking.metrics import gpu_smi
 from dnn_benchmarking.reporting.reporter import Reporter
 
 torch = pytest.importorskip("torch")
@@ -203,9 +204,21 @@ def test_zero_outputs_rejects_a_listed_output_that_is_not_float() -> None:
         bm.zero_outputs(nan_uids={dump.uid})
 
 
-@pytest.mark.parametrize("backend", ["hip", "raw-torch", "logical-torch"])
+@pytest.fixture
+def hip_copy_cache():
+    buffer_manager._hip_device_copy.cache_clear()
+    yield
+    buffer_manager._hip_device_copy.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "backend", ["hip", "hip-no-runtime", "raw-torch", "logical-torch"]
+)
 @pytest.mark.parametrize("size", [1, 3])
-def test_ring_loads_once_and_copies_bit_identical_inputs(backend, size, monkeypatch):
+@pytest.mark.parametrize("reuse_first", [False, True])
+def test_ring_populates_bit_identical_inputs(
+    backend, size, reuse_first, monkeypatch, hip_copy_cache
+):
     class DeviceBuffer:
         def __init__(self, nbytes):
             self.data = ctypes.create_string_buffer(bytes([0xFF]) * nbytes, nbytes)
@@ -227,7 +240,9 @@ def test_ring_loads_once_and_copies_bit_identical_inputs(backend, size, monkeypa
     monkeypatch.setitem(
         sys.modules, "hipdnn_frontend", SimpleNamespace(DeviceBuffer=DeviceBuffer)
     )
-    monkeypatch.setattr(buffer_manager, "_hip_device_copy", lambda: device_copy)
+    copy = MagicMock(side_effect=device_copy)
+    runtime = None if backend == "hip-no-runtime" else SimpleNamespace(hipMemcpy=copy)
+    monkeypatch.setattr(gpu_smi, "_loaded_hip_runtime", lambda: runtime)
     logical = backend == "logical-torch"
     manager = PyTorchCudaBufferManager if logical else BufferManager
     load = manager.load_input_data
@@ -260,10 +275,14 @@ def test_ring_loads_once_and_copies_bit_identical_inputs(backend, size, monkeypa
         4: np.array([2.0], dtype=np.float32),
         6: np.arange(ragged.num_elements, dtype=np.float16).reshape(ragged.dims),
     }
-    device = None if backend == "hip" else "cpu"
+    device = None if backend.startswith("hip") else "cpu"
     ring = [manager(infos, device=device) for _ in range(size)]
-    initialize_buffer_ring(ring, inputs)
-    assert loaded == ring[:1]
+    if reuse_first:
+        ring[0].allocate_all()
+        ring[0].load_input_data(inputs)
+    initialize_buffer_ring(ring, inputs, reuse_first=reuse_first)
+    assert loaded == (ring if backend == "hip-no-runtime" else ring[:1])
+    assert copy.call_count == (2 * (size - 1) if backend == "hip" else 0)
     for bm in ring:
         if logical:
             values = bm.get_tensors()
