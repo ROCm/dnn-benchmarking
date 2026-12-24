@@ -67,7 +67,7 @@ class PyTorchCudaBufferManager:
             UnsupportedGraphError: If torch has no dtype for a tensor.
         """
         for tensor_info in self._tensor_infos:
-            if tensor_info.is_virtual:
+            if tensor_info.is_virtual or tensor_info.uid in self._tensors:
                 continue
 
             dtype = tensor_info.dtype.torch_dtype()
@@ -129,15 +129,23 @@ class PyTorchCudaBufferManager:
             for index in iter_blocks(tuple(source.shape)):
                 tensor[index].copy_(source[index])
 
+    def copy_inputs_from(self, source: "PyTorchCudaBufferManager") -> None:
+        """Copy inputs from another buffer set with the same storage layout."""
+        for info in self._tensor_infos:
+            if info.is_output or info.is_virtual:
+                continue
+            dst, src = self._tensors[info.uid], source._tensors[info.uid]
+            if dst.numel():
+                words = dst.untyped_storage().nbytes() // dst.element_size()
+                dst.as_strided((words,), (1,)).view(torch.uint8).copy_(
+                    src.as_strided((words,), (1,)).view(torch.uint8)
+                )
+
     def _load_spec(self, spec: InputSpec) -> None:
         def write(info, words):
             tensor = self._tensors[info.uid]
             storage = tensor.as_strided((words.size,), (1,)).view(torch.uint8)
             storage.copy_(torch.frombuffer(words, dtype=torch.uint8))
-
-        def view(uid, batch=None, length=None):
-            tensor = self._tensors[uid]
-            return tensor if batch is None else tensor[batch, :, :length]
 
         gpu = self._device.type == "cuda"
         backend = ("hiprtc" if torch.version.hip else "nvrtc") if gpu else None
@@ -151,7 +159,7 @@ class PyTorchCudaBufferManager:
                 write,
                 lambda uid: self._tensors[uid].data_ptr(),
                 logical=True,
-                view=view,
+                view=self._tensors.__getitem__,
                 stream=stream,
             )
 
@@ -210,9 +218,14 @@ class PyTorchCudaBufferManager:
         """
         return [ti for ti in self._tensor_infos if ti.is_output]
 
-    def cleanup(self) -> None:
-        """Free all tensors."""
-        self._tensors.clear()
+    def cleanup(self, *, keep_inputs: bool = False) -> None:
+        """Free tensors, optionally retaining the read-only inputs."""
+        if keep_inputs:
+            for info in self._tensor_infos:
+                if info.is_output:
+                    self._tensors.pop(info.uid, None)
+        else:
+            self._tensors.clear()
         # Let PyTorch handle CUDA memory cleanup via garbage collection.
         # CPU-only torch installs expose the torch package but not a usable
         # CUDA/ROCm backend; cleanup must remain a no-op there.

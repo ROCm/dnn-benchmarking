@@ -12,7 +12,11 @@ from pathlib import Path
 import numpy as np
 
 from ..config.benchmark_config import TimingPolicy
-from ..execution.buffer_manager import buffer_set_bytes, load_input_spec
+from ..execution.buffer_manager import (
+    buffer_set_bytes,
+    initialize_buffer_ring,
+    load_input_spec,
+)
 from ..execution.cudnn_executor import CudnnExecutor, require_cuda_frontend
 from ..execution.oracle import FAILURE_FILE, RESULT_FILE, output_file
 from ..execution.pytorch_dispatch import try_capture_dispatch
@@ -60,10 +64,7 @@ def _run(args):
                 )
                 for _ in range(args.rotate_count)
             ]
-            for buf in buffers:
-                buf.allocate_all()
-                buf.load_input_data(input_data)
-                buf.zero_outputs()
+            initialize_buffer_ring(buffers, input_data)
             bm = buffers[0]
             ring = [buf.get_tensors() for buf in buffers]
             return ring
