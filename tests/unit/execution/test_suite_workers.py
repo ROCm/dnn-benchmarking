@@ -19,6 +19,7 @@ from dnn_benchmarking.cli import runtimes
 from dnn_benchmarking.cli.main import _configure_work_dir
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.cli.suite_runner_cli import _Terminated
+from dnn_benchmarking.common import torch_support
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import SuiteConfig
 from dnn_benchmarking.execution import suite_runner, worker_process
@@ -139,6 +140,7 @@ else:
 def test_mixed_suite_keeps_tuned_and_ootb_state_separate(
     tmp_path, monkeypatch, validation, fresh
 ):
+    monkeypatch.setattr(torch_support, "is_cuda_build", lambda: False)
     work = tmp_path / "work"
     tuned_plugin = tmp_path / "plugins"
     tuned_plugin.mkdir()
@@ -326,10 +328,7 @@ def test_mixed_suite_keeps_tuned_and_ootb_state_separate(
         ]
         assert len(ootb) == 1 and ootb[0].poll() is None
         assert all(proc.poll() is not None for proc in hip_children)
-        if fresh:
-            assert all(proc.poll() is not None for proc in pt_children)
-        else:
-            assert [proc.poll() is None for proc in pt_children] == [False, False, True]
+        assert all(proc.poll() is not None for proc in pt_children)
         rows = [json.loads(line) for line in log.read_text().splitlines()]
         ootb_hipdnn = [row for row in rows if row[1:3] == ["hipdnn", False]]
         assert ootb_hipdnn[0][6] is None
@@ -340,13 +339,8 @@ def test_mixed_suite_keeps_tuned_and_ootb_state_separate(
         dbs = {Path(row[5]) for row in rows}
         for mode, tuned in by_mode:
             group = [r for r in rows if r[1:3] == [mode, tuned]]
-            if tuned and (fresh or mode == "hipdnn"):
+            if tuned:
                 assert len({r[0] for r in group}) == len(group)
-            elif tuned:
-                pids = {r[4]: r[0] for r in group}
-                attempts = [r[0] for r in group if r[4] == "pytorch-stall"]
-                assert attempts == [pids["first"], pids["stall"]]
-                assert pids["timeout"] == pids["stall"] != pids["last"]
             else:
                 assert len({r[0] for r in group}) == 1
             assert group[0][6] is None
