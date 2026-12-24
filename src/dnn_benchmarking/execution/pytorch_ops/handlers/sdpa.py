@@ -1384,8 +1384,11 @@ def _plan_varlen_sdpa(
             mask = None
             if band is not None:
                 mask = band[start:stop] if (start or stop < lq) else band
-        if mask is None:
-            mask = _batch_attn_mask(attn_mask, b, start, stop, lkv)
+        bias = _batch_attn_mask(attn_mask, b, start, stop, lkv)
+        if mask is None and bias is not None:
+            mask, causal = _attention_bounds(rows, lkv, None, False, bias, causal, q)
+        elif bias is not None:
+            mask = bias + mask
         q_rows = slice(start, stop)
         o_rows = o[b : b + 1, :, q_rows]
         stats_rows = None if stats is None else stats[b : b + 1, :, q_rows]

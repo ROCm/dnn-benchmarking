@@ -661,8 +661,10 @@ row and the `--validate pytorch` reference row) also gets a tuned run: MIOpen
 exhaustive conv search (`torch.backends.cudnn.benchmark=True`) and TunableOp
 GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 
-- With kept state, the suite reuses a tuned PyTorch process. Its convolution
+- With kept state, CUDA PyTorch reuses a tuned process. Its convolution
   algorithm cache and TunableOp results stay separate from the OOTB process.
+- ROCm PyTorch starts a fresh tuned process for each graph. Consecutive
+  MIOpen searches in one process can deadlock.
 - Each process uses a temporary TunableOp file. MIOpen can reuse its own
   records under `<work>/tuned/pytorch`, separate from tuned hipDNN.
 - With `--fresh-state`, every tuned PyTorch row starts in a fresh process.
@@ -1229,10 +1231,14 @@ After Ctrl-C or SIGTERM the file holds every completed graph and has
 30 seconds after SIGTERM (for example, blocked in a hung GPU kernel) exits
 with code 143 without it. The file then holds the last periodic write.
 
-If a graph reports an unrecoverable GPU context fault, the tool stops the
-suite. The final file includes that graph and has `run.complete = false`.
-The diagnostic names the graph and fault. Start a new process to run the
-remaining graphs.
+If a graph reports an unrecoverable fault in the suite's GPU context, the
+tool stops the suite. The final file includes that graph and has
+`run.complete = false`. The diagnostic names the graph and fault.
+Start a new process to run the remaining graphs.
+
+A tuned child fault alone does not stop the suite. The tool records
+`oracle_error` and stops only if the parent context check also finds an
+unrecoverable fault.
 
 ## Exit codes
 

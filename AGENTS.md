@@ -180,9 +180,9 @@ Rules that keep the design intact:
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
   OOTB build.
-- Tuned hipDNN rows get fresh children. Two MIOpen tuning searches in one
-  process can deadlock (seen on MI210). cuDNN and kept-state PyTorch reuse
-  separate tuned workers. `--oracle-timeout` limits a hang to one request.
+- Tuned hipDNN and ROCm PyTorch rows use fresh processes. Two MIOpen tuning
+  searches in one process can deadlock. cuDNN and kept-state CUDA PyTorch
+  reuse separate tuned workers. `--oracle-timeout` limits a hang to one request.
 - `common/work_dir.py` owns the work-directory layout. `cli.main` sets
   `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` before GPU startup. The kept
   `ootb/` and `tuned/` states are separate by runtime and MIOpen Find policy.

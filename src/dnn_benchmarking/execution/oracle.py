@@ -3,9 +3,10 @@
 
 """Oracle pass: time a tuned run next to a row's OOTB run.
 
-cuDNN and kept-state PyTorch can reuse a suite worker. hipDNN always uses a
-fresh process because consecutive MIOpen searches can deadlock. No tuned
-child writes the OOTB selection state. Failures leave OOTB results intact.
+cuDNN and kept-state CUDA PyTorch can reuse a suite worker. Tuned hipDNN
+and ROCm PyTorch use fresh processes because consecutive MIOpen searches
+can deadlock. No tuned child writes the OOTB selection state.
+Failures leave OOTB results intact.
 """
 
 import json
@@ -20,6 +21,7 @@ from typing import Any, Callable, Collection, Dict, List, Optional
 
 import numpy as np
 
+from ..common import torch_support
 from ..common.rocm_runtime import profiler_child_env
 from ..common.work_dir import SelectionRuntime, SelectionState, kept_state, work_dir
 from ..config.benchmark_config import SuiteConfig
@@ -137,7 +139,7 @@ class TunedWorkerPool:
 def _tuned_run(pool, argv, timeout_s, config, root, env=None):
     pytorch = argv[2].endswith(".pytorch_tuned_child")
     if pool is not None:
-        if not (pytorch and config.fresh_state):
+        if not pytorch or (not config.fresh_state and torch_support.is_cuda_build()):
             with pool.run(argv, timeout_s, config, root, profiler_child_env()) as proc:
                 yield proc
             return

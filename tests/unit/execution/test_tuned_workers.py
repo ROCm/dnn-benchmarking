@@ -8,6 +8,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from hypothesis import example, given, settings, strategies as st
 import numpy as np
@@ -186,6 +187,65 @@ def test_framing_and_worker_key(name, change_device, fresh):
                 [pid2, "cache-released"],
             ]
         assert processes[-1].returncode == 0
+
+
+@pytest.mark.parametrize(
+    "cuda,hip,fresh,reuse",
+    [
+        ("13.0", None, False, True),
+        (None, "7.0", False, False),
+        ("13.0", None, True, False),
+    ],
+    ids=["cuda", "rocm", "cuda-fresh-state"],
+)
+def test_pytorch_tuned_process_reuse(tmp_path, monkeypatch, cuda, hip, fresh, reuse):
+    version = SimpleNamespace(cuda=cuda, hip=hip)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(version=version))
+    module = "dnn_benchmarking.cli.pytorch_tuned_child"
+    popen = subprocess.Popen
+    script = """
+import json, sys
+from pathlib import Path
+
+def record(path):
+    Path(path).write_text(sys.argv[1], encoding="utf-8")
+
+if len(sys.argv) > 2:
+    record(sys.argv[2])
+else:
+    for line in sys.stdin:
+        request = json.loads(line)
+        (path,) = json.loads(Path(request["argv_file"]).read_text(encoding="utf-8"))
+        record(path)
+        print('{"returncode": 0}', flush=True)
+"""
+    launches = []
+
+    def launch(argv, **kwargs):
+        worker = [sys.executable, "-m", "dnn_benchmarking.worker_entry", module]
+        child = [sys.executable, "-m", module]
+        if argv[:4] == worker or argv[:3] == child:
+            launches.append(len(launches))
+            args = [] if argv[:4] == worker else argv[3:]
+            return popen(
+                [sys.executable, "-c", script, str(launches[-1]), *args], **kwargs
+            )
+        return popen(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    config = SuiteConfig(fresh_state=fresh, benchmark_work_dir=str(tmp_path / "work"))
+    pool = oracle.TunedWorkerPool()
+    identities = []
+    try:
+        for index in range(2):
+            output = tmp_path / f"graph-{index}"
+            argv = [sys.executable, "-m", module, str(output)]
+            with oracle._tuned_run(pool, argv, 10, config, tmp_path) as proc:
+                assert proc.returncode == 0
+            identities.append(output.read_text(encoding="utf-8"))
+    finally:
+        pool.close()
+    assert identities == (["0", "0"] if reuse else ["0", "1"])
 
 
 _STICKY = st.sampled_from(

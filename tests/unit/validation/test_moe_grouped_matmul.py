@@ -77,6 +77,14 @@ def test_data_gradient_uses_transposed_expert_weights():
     )
 
 
+def test_single_expert_routes_both_groups_through_the_last_row():
+    token = np.array([[[1], [2], [3], [4]]], dtype=np.float32)
+    weight = np.array([[[2]]], dtype=np.float32)
+    graph, data = _graph(token, weight, [0, 2], (1, 4, 1), mode="NONE")
+
+    np.testing.assert_array_equal(_reference(graph, data), [[[2], [4], [6], [8]]])
+
+
 @pytest.mark.parametrize("offset_count", [2, 3])
 def test_generated_data_gradient_routes_rows_across_experts(offset_count):
     dy = np.empty((1, 5, 2), dtype=np.float32)
@@ -134,7 +142,8 @@ def test_weight_gradient_accumulates_groups_before_rounding_to_bfloat16():
 def test_weight_gradient_sums_token_outer_products(
     experts, capacity, hidden, width, explicit, cases
 ):
-    group_count = experts * cases.draw(st.integers(1, 3)) if experts > 1 else 1
+    explicit = explicit and experts > 1
+    group_count = experts * cases.draw(st.integers(1, 3))
     active_rows = cases.draw(st.integers(0, capacity)) if explicit else capacity
     owners = sorted(
         cases.draw(

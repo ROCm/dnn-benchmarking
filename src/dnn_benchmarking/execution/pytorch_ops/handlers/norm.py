@@ -129,13 +129,12 @@ def _rmsnorm_layout_from_shapes(
     trailing_stat = (
         (*x[: -len(stripped)], *([1] * len(stripped))) if trailing_matches else None
     )
-    channel_stat = (*x[:2], *([1] * (len(x) - 2)))
-    use_trailing_stat = (
+    if (
         inv_shape is not None
-        and tuple(inv_shape) == trailing_stat
-        and trailing_stat != channel_stat
-    )
-    if _shape_is_channel_affine(scale, x) and not use_trailing_stat:
+        and tuple(inv_shape) == (*x[:2], *([1] * (len(x) - 2)))
+        and tuple(inv_shape) != trailing_stat
+        and _shape_is_channel_affine(scale, x)
+    ):
         broadcast_shape = (1, x[1], *([1] * (len(x) - 2)))
         reduce_dims = tuple(range(2, len(x)))
         return "channel", reduce_dims, broadcast_shape, None

@@ -14,10 +14,10 @@ def routing_mode(value):
 
 def offset_groups(count, experts):
     if experts > 0 and count >= experts:
-        if count > experts and (count - 1) % experts == 0:
-            return count - 1
         if count % experts == 0:
             return count
+        if count > experts and (count - 1) % experts == 0:
+            return count - 1
     raise ValueError("Grouped matmul needs one offset per group and an optional end")
 
 

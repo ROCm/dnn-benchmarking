@@ -26,9 +26,10 @@ from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
 from dnn_benchmarking.common.engine_ids import engine_name_id
+from dnn_benchmarking.common.exceptions import is_gpu_context_fault
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
 from dnn_benchmarking.config import SuiteConfig
-from dnn_benchmarking.execution import suite_runner
+from dnn_benchmarking.execution import suite_runner, tuned_cleanup
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.suite_results import (
@@ -186,7 +187,7 @@ _DEVICE_FAULTS = [
 
 @given(fault=st.sampled_from(_DEVICE_FAULTS), prefix=st.text(max_size=30))
 def test_sticky_fault_classification(fault, prefix):
-    assert suite_runner_cli._sticky_message(f"{prefix}\n{fault}")
+    assert is_gpu_context_fault(f"{prefix}\n{fault}")
 
 
 @given(
@@ -195,7 +196,7 @@ def test_sticky_fault_classification(fault, prefix):
     )
 )
 def test_other_cuda_status_codes_are_not_sticky(code):
-    assert not suite_runner_cli._sticky_message(f"CUDA error: {code}")
+    assert not is_gpu_context_fault(f"CUDA error: {code}")
 
 
 @given(n=st.integers(min_value=1, max_value=10), data=st.data())
@@ -236,7 +237,7 @@ def test_sticky_fault_preserves_graph_prefix(n, data):
     assert doc["graphs"][-1]["results"][1]["status"] == "error"
 
 
-@pytest.mark.parametrize("kind", ["graph", "row", "oracle", "correctness"])
+@pytest.mark.parametrize("kind", ["graph", "row", "correctness"])
 def test_recorded_device_fault_stops_suite(tmp_path, runtime, kind):
     paths = _graphs(tmp_path, 3)
     output = tmp_path / "results.json"
@@ -252,8 +253,6 @@ def test_recorded_device_fault_stops_suite(tmp_path, runtime, kind):
             result.error = fault
         elif kind == "row":
             result.results.append(ProviderEngineResult.error_row("cudnn", None, fault))
-        elif kind == "oracle":
-            result.results[0].oracle_error = fault
         else:
             result.results[0].ootb.correctness.error_message = fault
         return result
@@ -266,6 +265,51 @@ def test_recorded_device_fault_stops_suite(tmp_path, runtime, kind):
     assert [graph["graph_name"] for graph in doc["graphs"]] == ["g0", "g1"]
     assert doc["run"]["complete"] is False
     assert "g1" in text and fault in text
+
+
+@pytest.mark.parametrize(
+    "parent_fault",
+    [
+        None,
+        "CUDA error: unspecified launch failure",
+        "CUDA error: an illegal instruction was encountered",
+        "CUDA error: hardware stack error",
+        "CUDA error: the launch timed out and was terminated",
+    ],
+)
+def test_oracle_fault_stops_suite_only_if_parent_probe_fails(
+    tmp_path, runtime, monkeypatch, parent_fault
+):
+    paths = _graphs(tmp_path, 3)
+    output = tmp_path / "results.json"
+    child_fault = "CUDA error: an illegal memory access was encountered"
+
+    def synchronize():
+        if parent_fault:
+            raise RuntimeError(parent_fault)
+
+    cuda = types.SimpleNamespace(is_initialized=lambda: True, synchronize=synchronize)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(suite_runner_cli, "_loaded_hip_runtime", lambda: None)
+
+    def run(path):
+        row = _passed()
+        if path == paths[1]:
+            row.oracle_error = child_fault
+        return _graph(path, [row])
+
+    runtime(run)
+    code, text = _run(_args("-o", str(output)), paths)
+    doc = json.loads(output.read_text())
+    assert doc["graphs"][1]["results"][0]["oracle_error"] == child_fault
+    assert doc["run"]["complete"] is (parent_fault is None)
+    assert len(doc["graphs"]) == (3 if parent_fault is None else 2)
+    assert code == (0 if parent_fault is None else 1)
+    if parent_fault:
+        assert parent_fault in text
+        assert (
+            tuned_cleanup.dispatch_failure(f"dispatch: {parent_fault}") == parent_fault
+        )
 
 
 @pytest.mark.parametrize(

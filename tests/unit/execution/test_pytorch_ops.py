@@ -986,6 +986,40 @@ class TestPyTorchOpsNewHandlers:
         inv = torch.rsqrt(x.square().mean(dim=2, keepdim=True) + 1e-5)
         torch.testing.assert_close(tensors[4], x * inv * scale.reshape(1, 1, 4))
 
+    @pytest.mark.parametrize("inv_shape", [None, [1, 1, 1, 1], [1, 2, 1, 1]])
+    def test_rmsnorm_ambiguous_scale_defaults_to_trailing_layout(self, inv_shape):
+        shape = [1, 2, 1, 1]
+        outputs = {"y_tensor_uid": 4}
+        specs = [{"uid": 4, "dims": shape}]
+        if inv_shape is not None:
+            outputs["inv_rms_tensor_uid"] = 5
+            specs.append({"uid": 5, "dims": inv_shape})
+        graph = {
+            "tensors": specs,
+            "nodes": [
+                {
+                    "type": "RMSNormAttributes",
+                    "inputs": {
+                        "x_tensor_uid": 1,
+                        "scale_tensor_uid": 2,
+                        "epsilon_tensor_uid": 3,
+                    },
+                    "outputs": outputs,
+                }
+            ],
+        }
+        x = torch.tensor([1.0, 3.0]).reshape(shape)
+        tensors = {1: x, 2: torch.ones(shape), 3: torch.tensor([0.0])}
+        pytorch_ops.execute_graph(graph, tensors)
+
+        if inv_shape == shape:
+            torch.testing.assert_close(tensors[4], torch.ones_like(x))
+            torch.testing.assert_close(tensors[5], x.reciprocal())
+        else:
+            torch.testing.assert_close(tensors[4], x / 5**0.5)
+            if inv_shape is not None:
+                torch.testing.assert_close(tensors[5], torch.full(inv_shape, 5**-0.5))
+
     def test_rmsnorm_channel_bias_and_inv_outputs(self) -> None:
         x = torch.arange(1, 17, dtype=torch.float32).reshape(1, 2, 2, 4)
         scale = torch.tensor([[[[2.0]], [[0.5]]]])
@@ -3861,14 +3895,9 @@ class TestPyTorchSdpaVarlen:
             if keep is not None:
                 scores = scores.masked_fill(~keep, float("-inf"))
             row_lse = torch.logsumexp(scores, dim=-1, keepdim=True)
-            if sink is None:
-                attn = keep if mask is None else mask[b : b + 1, :, dead:lq, :lkv]
-                o_b = torch.nn.functional.scaled_dot_product_attention(
-                    q_b, k_b, v_b, attn_mask=attn, scale=self.SCALE
-                )
-            else:
+            if sink is not None:
                 row_lse = torch.logaddexp(row_lse, sink.reshape(1, -1, 1, 1))
-                o_b = torch.exp(scores - row_lse) @ v_b
+            o_b = torch.exp(scores - row_lse) @ v_b
             o[b : b + 1, :, dead:lq] = o_b
             lse[b : b + 1, :, dead:lq] = row_lse
         return o, lse
@@ -4066,13 +4095,22 @@ class TestPyTorchSdpaVarlen:
         [(3, 1, 5, 6), (1, 1, 5, 6), (3, 1, 1, 6)],
         ids=["per-batch", "broadcast-batch", "broadcast-rows"],
     )
-    def test_explicit_attn_mask_is_sliced_per_batch(self, shape) -> None:
+    @pytest.mark.parametrize(
+        "attributes,mode",
+        [
+            ({}, None),
+            ({"causal_mask": True}, "causal"),
+            ({"causal_mask_bottom_right": True}, "bottom_right"),
+        ],
+    )
+    def test_explicit_attn_mask_is_sliced_per_batch(self, shape, attributes, mode):
+        self.Q_LENS, self.KV_LENS = [5, 2, 5], [6, 4, 3]
         tensors = self._tensors()
         mask = torch.randn(*shape)
         tensors[10] = mask
         mask = mask.expand(self.B, 1, self.SQ, self.SKV)
-        expected_o, expected_lse = self._loop(tensors, mask=mask)
-        graph = self._graph(stats=True)
+        expected_o, expected_lse = self._loop(tensors, mode=mode, mask=mask)
+        graph = self._graph(stats=True, **attributes)
         graph["nodes"][0]["inputs"]["attn_mask_tensor_uid"] = 10
 
         pytorch_ops.execute_graph(graph, tensors)

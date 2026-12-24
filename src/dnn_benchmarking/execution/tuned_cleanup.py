@@ -7,20 +7,20 @@ import re
 import sys
 from pathlib import Path
 
+from ..common.exceptions import is_gpu_context_fault
 from .timing import release_flush_buffers
 from .worker_process import serve
 
 
-_GPU_FAILURE = re.compile(
-    r"out[ _-]?of[ _-]?memory|(?:cudnn|cublas)_status_alloc_failed|"
-    r"illegal[ _-]?address|illegal memory access|misaligned[ _-]?address|"
-    r"(?:cuda|hip)(?:[ _-]error)?[^\n]*\b(?:700|716)\b",
-    re.IGNORECASE,
+_GPU_ALLOCATION_FAILURE = re.compile(
+    r"out[ _-]?of[ _-]?memory|(?:cudnn|cublas)_status_alloc_failed", re.IGNORECASE
 )
 
 
 def is_gpu_failure(message: str) -> bool:
-    return _GPU_FAILURE.search(message) is not None
+    return is_gpu_context_fault(message) or bool(
+        _GPU_ALLOCATION_FAILURE.search(message)
+    )
 
 
 def dispatch_failure(warning: str | None) -> str | None:

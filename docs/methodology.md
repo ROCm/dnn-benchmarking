@@ -712,10 +712,11 @@ and for each set of MIOpen Find settings. See
 [Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
 When hipDNN and PyTorch are co-scheduled, the suite runs PyTorch in a separate
 worker. hipDNN can reuse its own records, but never uses the PyTorch Find database.
-Each tuned hipDNN row runs in a fresh process. Consecutive MIOpen searches
-in one process can deadlock. With kept state, PyTorch can reuse in-memory
-tuning results within a suite. cuDNN reuses its process but searches candidate
-plans for each row. First-call time includes search only when the runtime needs it.
+Tuned hipDNN and ROCm PyTorch rows use a fresh process for each graph.
+Consecutive MIOpen searches in one process can deadlock.
+With kept state, CUDA PyTorch can reuse in-memory tuning results within a suite.
+cuDNN reuses its process but searches candidate plans for each row.
+First-call time includes search only when the runtime needs it.
 
 When a mode reuses state, the Find results and rankings of earlier commands
 can skip setup work. In such a warm run:
