@@ -323,7 +323,7 @@ def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
     monkeypatch.setattr(pytorch_dispatch, "preload_torch", lambda: None)
 
     class Buffers(nullcontext):
-        def __init__(self, infos, device):
+        def __init__(self, infos, device, **kwargs):
             super().__init__(self)
 
         def allocate_all(self):

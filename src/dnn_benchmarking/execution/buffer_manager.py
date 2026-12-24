@@ -42,6 +42,7 @@ from .sdpa_backward_inputs import (
     set_sdpa_backward_inputs,
 )
 from .sdpa_dropout import read_dropout
+from .sdpa_graph import FP8_SDPA_INPUTS
 from .varlen_inputs import generate_varlen_inputs
 
 # fp8 formats as (exponent bits, mantissa bits); E8M0 is a special case.
@@ -960,6 +961,30 @@ class InputSpec:
         }
 
 
+def _sdpa_fp8_scales(graph_json):
+    scales = {}
+    for node in (graph_json or {}).get("nodes", ()):
+        if node.get("type") != "SdpaAttributes":
+            continue
+        inputs = node.get("inputs") or {}
+        paired = all(
+            inputs.get(f"{port}_tensor_uid") is not None
+            for port in ("scale_s", "descale_s")
+        )
+        for port in FP8_SDPA_INPUTS:
+            uid = inputs.get(f"{port}_tensor_uid")
+            if uid is not None:
+                value = (
+                    {"scale_s": 256.0, "descale_s": 1.0 / 256.0}.get(port, 1.0)
+                    if paired
+                    else 1.0
+                )
+                scales.setdefault(int(uid), set()).add(value)
+    return {
+        uid: values.pop() if len(values) == 1 else 1.0 for uid, values in scales.items()
+    }
+
+
 def make_input_spec(
     tensor_infos, seed, graph_json=None, *, recipe="centered", payload=None
 ):
@@ -980,6 +1005,7 @@ def make_input_spec(
     signed = _signed_input_uids(graph_json)
     fp32 = _fp32_conv_input_uids(graph_json)
     roles = _tensor_roles(graph_json)
+    fp8_scales = _sdpa_fp8_scales(graph_json)
     if payload is None:
         controls = generate_varlen_inputs(graph_json, tensor_infos, seed)
     else:
@@ -999,6 +1025,8 @@ def make_input_spec(
         role = roles.get(uid, "activation")
         if info.is_pass_by_value:
             controls[uid] = np.asarray([info.value], dtype=info.dtype.numpy)
+        elif uid in fp8_scales and info.num_elements == 1:
+            controls[uid] = np.full(info.dims, fp8_scales[uid], dtype=info.dtype.numpy)
         elif uid in page_tables:
             controls[uid] = _generate_paged_input(info, num_pages)
         elif dropout_role == "mask":

@@ -1,10 +1,12 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-"""Translate hipDNN graph JSON to cuDNN Frontend IR without rewriting ops."""
+"""Translate hipDNN graph JSON to cuDNN Frontend IR."""
 
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.loader import output_uids, tensor_data_type, tensors_by_uid
+from ..graph.tensor_info import ragged_fields
+from .sdpa_graph import FP8_SDPA_DTYPES, FP8_SDPA_INPUTS, FP8_SDPA_OUTPUTS
 
 # JSON ports (without the _tensor_uid suffix), in builder argument order.
 _OPS = {
@@ -183,7 +185,29 @@ def _pointwise(g, ins, outs, p, tensors, common):
     return getattr(g, op)(*args, **common, **kwargs), "out_0"
 
 
-def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
+def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, scale_descriptor, common):
+    dtype = {
+        port: getattr(tensors[ins[port]].data_type, "name", "").lower()
+        for port in ("q", "k", "v")
+    }
+    fp8_inputs = set(dtype.values()) & FP8_SDPA_DTYPES
+    fp8_ports = set(ins) & set(FP8_SDPA_INPUTS)
+    fp8_outputs = set(outs) & set(FP8_SDPA_OUTPUTS)
+    mma = p.get("mma_core_mode")
+    fp8 = bool(
+        fp8_inputs or fp8_ports or fp8_outputs or str(mma).lower() in FP8_SDPA_DTYPES
+    )
+    if backward and fp8:
+        raise UnsupportedGraphError(
+            "cuDNN FP8 SDPA backward requires scale and descale ports absent from "
+            "SdpaBackwardAttributes"
+        )
+    mixed_kv = (
+        dtype["q"] in ("half", "bfloat16")
+        and dtype["k"] in FP8_SDPA_DTYPES
+        and dtype["v"] in FP8_SDPA_DTYPES
+    )
+    full_fp8 = fp8 and not mixed_kv
     args = {}
     ports = dict(
         q="q",
@@ -218,14 +242,57 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
             args["generate_stats"] = "stats" in outs
         if (implementation := p.pop("implementation", None)) is not None:
             args["implementation"] = _enum(fe.attention_implementation, implementation)
+        if full_fp8:
+            ports.update((port, port) for port in FP8_SDPA_INPUTS)
+            result_ports += " " + " ".join(FP8_SDPA_OUTPUTS)
+            if mma is None or str(mma).lower() in ("unset", dtype["q"]):
+                p.pop("mma_core_mode", None)
+            if "block_mask" in ins:
+                raise UnsupportedGraphError("cuDNN sdpa_fp8 has no block_mask port")
+        if mixed_kv:
+            _reject_extra(
+                dict.fromkeys(fp8_ports | fp8_outputs, True),
+                ("descale_k", "descale_v"),
+                "mixed FP8 KV attention ports",
+            )
         # No per-matmul compute override in the ordinary SDPA Python builder.
         if p.get("mma_core_mode") in (None, "UNSET", "unset"):
             p.pop("mma_core_mode", None)
         if (limit := p.pop("max_seq_len_kv", None)) is not None:
             args["paged_attention_max_seq_len_kv"] = limit
+        for key in ("max_total_seq_len_q", "max_total_seq_len_kv"):
+            if (total := p.pop(key, None)) is not None:
+                args[key] = total
     for src, dst in ports.items():
         if src in ins:
             args[dst] = tensors[ins.pop(src)]
+    if mixed_kv and fp8_ports:
+        for port in ("k", "v"):
+            descale = ins.pop(f"descale_{port}", None)
+            storage = args[port]
+            if storage.ragged_offset is not None:
+                raise UnsupportedGraphError("cuDNN cannot descale a ragged FP8 KV pool")
+            options = dict(
+                compute_data_type=fe.data_type.FLOAT,
+                name=f"{common['name']}::descale_{port}",
+            )
+            dequantized = (
+                g.identity(storage, **options)
+                if descale is None
+                else g.mul(storage, tensors[descale], **options)
+            )
+            args[port] = (
+                dequantized.set_dim(storage.dim)
+                .set_stride(storage.stride)
+                .set_data_type(args["q"].data_type)
+            )
+    if full_fp8:
+        defaults = dict.fromkeys(FP8_SDPA_INPUTS, 1.0)
+        if "scale_s" not in args and "descale_s" not in args:
+            defaults.update(scale_s=256.0, descale_s=1.0 / 256.0)
+        for port, value in defaults.items():
+            if port not in args:
+                args[port] = scale_descriptor(port, value)
     scale = p.pop("attn_scale_value", None)
     if scale is not None and "attn_scale" in args:
         raise UnsupportedGraphError(
@@ -253,7 +320,7 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
         if bound in (-1, None) and side == "right" and (causal or bottom):
             bound = 0
         if bound not in (-1, None):
-            args[f"diagonal_band_{side}_bound"] = bound
+            args[f"{side}_bound" if full_fp8 else f"diagonal_band_{side}_bound"] = bound
     probability = p.pop("dropout_probability", None)
     if probability is not None:
         if not {"seed", "offset"} <= ins.keys():
@@ -280,6 +347,15 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
                     f"Multiple producers for cuDNN tensor {uid}"
                 )
             args[dst] = tensors[uid] = descriptor(uid)
+    if full_fp8:
+        result = g.sdpa_fp8(**args, **common)
+        return (
+            tuple(
+                tensor if port in outs or port not in FP8_SDPA_OUTPUTS else None
+                for port, tensor in zip(result_ports.split(), result, strict=True)
+            ),
+            result_ports,
+        )
     fn = g.sdpa_backward if backward else g.sdpa
     return fn(**args, **common), result_ports
 
@@ -378,8 +454,8 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
     return getattr(g, op)(*args, **common, **kwargs), output_ports
 
 
-def translate(graph_json, fe, handle=None):
-    """Return IR with the source UIDs, layouts and types, or decline explicitly."""
+def translate(graph_json, fe, handle=None, fp8_defaults=None):
+    """Return IR and, when requested, record added device scalars by UID."""
     _reject_extra(
         graph_json,
         {
@@ -404,6 +480,21 @@ def translate(graph_json, fe, handle=None):
     specs = tensors_by_uid(graph_json)
     produced = output_uids(graph_json)
     tensors = {}
+    next_uid = max(specs, default=-1) + 1
+
+    def scale_descriptor(port, value):
+        nonlocal next_uid
+        uid = next_uid
+        next_uid += 1
+        if fp8_defaults is not None:
+            fp8_defaults[uid] = value
+        return g.tensor(
+            uid=uid,
+            name=port,
+            dim=[1] * 4,
+            stride=[1] * 4,
+            data_type=fe.data_type.FLOAT,
+        )
 
     def stamp(t, uid):
         spec = specs[uid]
@@ -455,6 +546,8 @@ def translate(graph_json, fe, handle=None):
                 "value",
                 "value_type",
                 "alignment",
+                "ragged_offset_tensor_uid",
+                "ragged_offset_multiplier",
             },
             f"tensor {uid} attributes",
         )
@@ -479,7 +572,15 @@ def translate(graph_json, fe, handle=None):
                 raise UnsupportedGraphError(f"cuDNN graph input {uid} is virtual")
             tensors[uid] = descriptor(uid)
 
-    # Some serialized graphs list consumers before their producers.
+    def bind_ragged(uid):
+        offset, multiplier = ragged_fields(specs[uid])
+        if offset is None:
+            return
+        if offset not in tensors or multiplier <= 0:
+            raise UnsupportedGraphError(f"Invalid cuDNN ragged offset for tensor {uid}")
+        tensors[uid].set_ragged_offset(tensors[offset])
+        tensors[uid].set_ragged_offset_multiplier(multiplier)
+
     pending = [_operation(n) + (n,) for n in graph_json["nodes"]]
     while pending:
         deferred = []
@@ -487,9 +588,16 @@ def translate(graph_json, fe, handle=None):
             dependencies = {
                 u for v in ins.values() for u in (v if isinstance(v, list) else [v])
             }
+            dependencies.update(
+                offset
+                for uid in (*dependencies, *outs.values())
+                if (offset := ragged_fields(specs[uid])[0]) is not None
+            )
             if not dependencies <= tensors.keys():
                 deferred.append((ins, outs, params, node))
                 continue
+            for uid in dependencies:
+                bind_ragged(uid)
             kind = node["type"]
             cdt = node.get("compute_data_type")
             common = {"name": node.get("name") or ""}
@@ -507,6 +615,7 @@ def translate(graph_json, fe, handle=None):
                     params,
                     tensors,
                     descriptor,
+                    scale_descriptor,
                     common,
                 )
             else:
@@ -523,6 +632,7 @@ def translate(graph_json, fe, handle=None):
                             f"Multiple producers for cuDNN tensor {uid}"
                         )
                     tensors[uid] = stamp(result, uid)
+                    bind_ragged(uid)
                 elif port in outs or result is not None:
                     raise UnsupportedGraphError(
                         f"cuDNN {kind} output {port} does not match the graph"

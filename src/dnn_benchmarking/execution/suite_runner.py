@@ -2061,7 +2061,9 @@ def _run_executor_row(
         if rot_warnings:
             row.warnings = (row.warnings or []) + rot_warnings
         executor = make_executor()
+        buffer_options = {}
         if runtime == "cudnn":
+            buffer_options["physical_ragged"] = True
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
@@ -2069,7 +2071,11 @@ def _run_executor_row(
         with ExitStack() as stack:
             bms = [
                 stack.enter_context(
-                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
+                    PyTorchCudaBufferManager(
+                        ctx.tensor_infos,
+                        device=executor.device,
+                        **buffer_options,
+                    )
                 )
                 for _ in range(n_rot)
             ]

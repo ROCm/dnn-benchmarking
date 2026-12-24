@@ -92,6 +92,11 @@ def _sdpa_scratch_bytes(
         _sdpa_bool,
         _sdpa_derive_mask,
     )
+    from ...execution.sdpa_graph import (
+        FP8_SDPA_DTYPES,
+        FP8_SDPA_INPUTS,
+        FP8_SDPA_OUTPUTS,
+    )
 
     inputs = node.get("inputs") or {}
     q = _dims(_uid_tensor(inputs, "q_tensor_uid", tensors))
@@ -111,7 +116,21 @@ def _sdpa_scratch_bytes(
         dropout.mask_uid is not None
         or (dropout.rng_dump_uid is not None and dropout.probability is not None)
     )
-    manual = has_sink or has_dropout  # a manual fp32 forward
+    outputs = node.get("outputs") or {}
+    fp8 = not backward and (
+        any(inputs.get(f"{port}_tensor_uid") is not None for port in FP8_SDPA_INPUTS)
+        or any(
+            outputs.get(f"{port}_tensor_uid") is not None for port in FP8_SDPA_OUTPUTS
+        )
+        or any(
+            tensor_data_type(
+                _uid_tensor(inputs, f"{port}_tensor_uid", tensors) or {}, graph_json
+            )
+            in FP8_SDPA_DTYPES
+            for port in ("q", "k", "v")
+        )
+    )
+    manual = has_sink or has_dropout or fp8
     alibi = _sdpa_bool(node, "alibi_mask")
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)

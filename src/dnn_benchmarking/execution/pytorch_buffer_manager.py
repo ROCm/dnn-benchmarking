@@ -12,7 +12,7 @@ import torch
 from ..common import torch_support
 from ..common.blocks import iter_blocks
 from ..graph.tensor_info import TensorInfo
-from .buffer_manager import InputSpec
+from .buffer_manager import InputSpec, _encode_to_storage
 
 # Floating dtypes NumPy can hold; the rest (bfloat16, fp8) go to host as float32.
 _NUMPY_FLOATS = (torch.float16, torch.float32, torch.float64)
@@ -49,15 +49,24 @@ class PyTorchCudaBufferManager:
         self,
         tensor_infos: List[TensorInfo],
         device: Union[str, torch.device] = "cuda:0",
+        *,
+        physical_ragged: bool = False,
     ) -> None:
         """Initialize buffer manager with tensor metadata.
 
         Args:
             tensor_infos: List of TensorInfo objects describing tensors.
             device: CUDA device to use (e.g., "cuda:0").
+            physical_ragged: Store ragged tensors at their graph offsets.
         """
         self._tensor_infos = tensor_infos
         self._device = torch.device(device)
+        self._physical_ragged = physical_ragged
+        self._ragged = {
+            info.uid: info
+            for info in tensor_infos
+            if physical_ragged and info.is_ragged
+        }
         self._tensors: Dict[int, torch.Tensor] = {}
 
     def allocate_all(self) -> None:
@@ -77,7 +86,11 @@ class PyTorchCudaBufferManager:
                 )
                 continue
 
-            if tensor_info.logical_strides:
+            if tensor_info.uid in self._ragged:
+                tensor = torch.empty(
+                    tensor_info.storage_elements, dtype=dtype, device=self._device
+                )
+            elif tensor_info.logical_strides:
                 tensor = torch.empty_strided(
                     tensor_info.dims,
                     tensor_info.logical_strides,
@@ -119,6 +132,9 @@ class PyTorchCudaBufferManager:
             tensor = self._tensors.get(tensor_info.uid)
             if tensor is None:
                 continue
+            if tensor_info.uid in self._ragged:
+                self._write_storage(tensor_info, _encode_to_storage(data, tensor_info))
+                continue
             source = torch.from_numpy(np.asarray(data))
             if tuple(source.shape) != tuple(tensor.shape):
                 tensor.copy_(source)  # broadcast copy
@@ -129,14 +145,17 @@ class PyTorchCudaBufferManager:
             for index in iter_blocks(tuple(source.shape)):
                 tensor[index].copy_(source[index])
 
-    def _load_spec(self, spec: InputSpec) -> None:
-        def write(info, words):
-            tensor = self._tensors[info.uid]
+    def _write_storage(self, info, words):
+        tensor = self._tensors[info.uid]
+        if words.size:
             storage = tensor.as_strided((words.size,), (1,)).view(torch.uint8)
             storage.copy_(torch.frombuffer(words, dtype=torch.uint8))
 
+    def _load_spec(self, spec: InputSpec) -> None:
         def view(uid, batch=None, length=None):
             tensor = self._tensors[uid]
+            if batch is not None and uid in self._ragged:
+                return self._ragged_view(tensor, self._ragged[uid], batch, length)
             return tensor if batch is None else tensor[batch, :, :length]
 
         gpu = self._device.type == "cuda"
@@ -148,9 +167,9 @@ class PyTorchCudaBufferManager:
             spec.fill_storage(
                 self._tensor_infos,
                 backend,
-                write,
+                self._write_storage,
                 lambda uid: self._tensors[uid].data_ptr(),
-                logical=True,
+                logical=not self._physical_ragged,
                 view=view,
                 stream=stream,
             )
@@ -176,6 +195,14 @@ class PyTorchCudaBufferManager:
         """
         return self._tensors
 
+    @staticmethod
+    def _ragged_view(tensor, info, batch, length):
+        return tensor.as_strided(
+            (info.dims[1], length, info.dims[3]),
+            info.strides[1:],
+            info.varlen.starts[batch],
+        )
+
     def get_output_data(self, uid: int) -> Optional[np.ndarray]:
         """Copy output tensor data from CUDA to numpy array.
 
@@ -189,6 +216,15 @@ class PyTorchCudaBufferManager:
         if tensor is None:
             return None
 
+        if uid in self._ragged:
+            info = self._ragged[uid]
+            data = np.zeros(info.dims, dtype=info.dtype.numpy)
+            for batch, length in enumerate(info.varlen.lengths):
+                if length:
+                    data[batch, :, :length] = host_numpy(
+                        self._ragged_view(tensor, info, batch, length)
+                    )
+            return data
         return host_numpy(tensor)
 
     def get_output_tensor(self, uid: int) -> Optional[torch.Tensor]:
@@ -200,6 +236,8 @@ class PyTorchCudaBufferManager:
         Returns:
             The typed, strided CUDA tensor, or None if tensor not found.
         """
+        if uid in self._ragged:
+            return None
         return self._tensors.get(uid)
 
     def get_output_tensors(self) -> List[TensorInfo]:

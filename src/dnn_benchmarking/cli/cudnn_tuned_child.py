@@ -56,7 +56,9 @@ def _run(args):
             nonlocal bm, ring
             buffers = [
                 stack.enter_context(
-                    PyTorchCudaBufferManager(infos, device=executor.device)
+                    PyTorchCudaBufferManager(
+                        infos, device=executor.device, physical_ragged=True
+                    )
                 )
                 for _ in range(args.rotate_count)
             ]
