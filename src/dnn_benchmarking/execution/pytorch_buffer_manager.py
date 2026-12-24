@@ -136,12 +136,13 @@ class PyTorchCudaBufferManager:
                     src.as_strided((words,), (1,)).view(torch.uint8)
                 )
 
-    def _load_spec(self, spec: InputSpec) -> None:
-        def write(info, words):
-            tensor = self._tensors[info.uid]
+    def _write_storage(self, info, words):
+        tensor = self._tensors[info.uid]
+        if words.size:
             storage = tensor.as_strided((words.size,), (1,)).view(torch.uint8)
             storage.copy_(torch.frombuffer(words, dtype=torch.uint8))
 
+    def _load_spec(self, spec: InputSpec) -> None:
         gpu = self._device.type == "cuda"
         backend = ("hiprtc" if torch.version.hip else "nvrtc") if gpu else None
         with torch.cuda.device(self._device) if gpu else nullcontext():
@@ -151,7 +152,7 @@ class PyTorchCudaBufferManager:
             spec.fill_storage(
                 self._tensor_infos,
                 backend,
-                write,
+                self._write_storage,
                 lambda uid: self._tensors[uid].data_ptr(),
                 logical=self._logical_storage,
                 view=self._tensors.__getitem__,

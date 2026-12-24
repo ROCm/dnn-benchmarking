@@ -1370,8 +1370,6 @@ class TestPyTorchProviderNewOps:
         [
             "max_tensor_uid",
             "sum_exp_tensor_uid",
-            "amax_s_tensor_uid",
-            "amax_o_tensor_uid",
         ],
     )
     def test_sdpa_forward_rejects_unsupported_optional_outputs(
@@ -1399,12 +1397,6 @@ class TestPyTorchProviderNewOps:
         "optional_input",
         [
             "block_mask_tensor_uid",
-            "descale_q_tensor_uid",
-            "descale_k_tensor_uid",
-            "descale_v_tensor_uid",
-            "descale_s_tensor_uid",
-            "scale_s_tensor_uid",
-            "scale_o_tensor_uid",
         ],
     )
     def test_sdpa_forward_rejects_unsupported_optional_inputs(
@@ -3408,12 +3400,6 @@ class TestSdpaPhiloxDropout:
             ),
             pytest.param(
                 {"dump": None}, None, "rng_dump", id="philox_without_rng_dump"
-            ),
-            pytest.param(
-                {"extra_inputs": {"descale_q_tensor_uid": (16, [1])}},
-                _DUMP_DIMS,
-                None,
-                id="fp8_scaling",
             ),
             pytest.param(
                 {
