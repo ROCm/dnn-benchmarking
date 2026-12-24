@@ -20,6 +20,19 @@ from ..graph.tensor_info import TensorInfo
 #: hipDNN data types that the direct runtimes launch.
 DENSE_DTYPES = ("half", "bfloat16")
 
+FP8_SDPA_INPUTS = (
+    "descale_q",
+    "descale_k",
+    "descale_v",
+    "descale_s",
+    "scale_s",
+    "scale_o",
+)
+FP8_SDPA_OUTPUTS = ("amax_s", "amax_o")
+FP8_SDPA_DTYPES = frozenset({"fp8_e4m3", "fp8_e5m2", "fp8_e4m3_fnuz", "fp8_e5m2_fnuz"})
+FP8_SDPA_PROBABILITY_SCALE = 128.0
+
+
 _UNSUPPORTED_INPUTS = (
     "attn_mask_tensor_uid",
     "scale_tensor_uid",
@@ -35,12 +48,7 @@ _UNSUPPORTED_INPUTS = (
     "page_table_v_tensor_uid",
     "block_mask_tensor_uid",
     "sink_token_tensor_uid",
-    "descale_q_tensor_uid",
-    "descale_k_tensor_uid",
-    "descale_v_tensor_uid",
-    "descale_s_tensor_uid",
-    "scale_s_tensor_uid",
-    "scale_o_tensor_uid",
+    *(f"{port}_tensor_uid" for port in FP8_SDPA_INPUTS),
 )
 _UNSUPPORTED_OUTPUTS = (
     "stats_tensor_uid",

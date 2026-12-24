@@ -44,6 +44,7 @@ from .sdpa_backward_inputs import (
     set_sdpa_backward_inputs,
 )
 from .sdpa_dropout import read_dropout
+from .sdpa_graph import FP8_SDPA_INPUTS, FP8_SDPA_PROBABILITY_SCALE
 from .varlen_inputs import generate_varlen_inputs
 
 # fp8 formats as (exponent bits, mantissa bits); E8M0 is a special case.
@@ -978,6 +979,36 @@ class InputSpec:
         }
 
 
+def _sdpa_fp8_scales(graph_json):
+    scales = {}
+    descales = (0.5, 4.0, 2.0, 0.25)
+    patterns = {
+        f"descale_{operand}": descales[i:] + descales[:i]
+        for i, operand in enumerate(("q", "k", "v"))
+    }
+    for node in (graph_json or {}).get("nodes", ()):
+        if node.get("type") != "SdpaAttributes":
+            continue
+        inputs = node.get("inputs") or {}
+        paired = all(
+            inputs.get(f"{port}_tensor_uid") is not None
+            for port in ("scale_s", "descale_s")
+        )
+        for port in FP8_SDPA_INPUTS:
+            uid = inputs.get(f"{port}_tensor_uid")
+            if uid is not None:
+                pattern = patterns.get(port, (1.0,))
+                if paired and port == "scale_s":
+                    pattern = (FP8_SDPA_PROBABILITY_SCALE,)
+                elif paired and port == "descale_s":
+                    pattern = (1.0 / FP8_SDPA_PROBABILITY_SCALE,)
+                scales.setdefault(int(uid), set()).add(pattern)
+    return {
+        uid: choices.pop() if len(choices) == 1 else (1.0,)
+        for uid, choices in scales.items()
+    }
+
+
 def make_input_spec(
     tensor_infos, seed, graph_json=None, *, recipe="centered", payload=None
 ):
@@ -998,6 +1029,7 @@ def make_input_spec(
     signed = _signed_input_uids(graph_json)
     fp32 = _fp32_conv_input_uids(graph_json)
     roles = _tensor_roles(graph_json)
+    fp8_scales = _sdpa_fp8_scales(graph_json)
     if payload is None:
         controls = generate_varlen_inputs(graph_json, tensor_infos, seed)
         controls.update(generate_moe_routing(graph_json, tensor_infos))
@@ -1018,6 +1050,13 @@ def make_input_spec(
         role = roles.get(uid, "activation")
         if info.is_pass_by_value:
             controls[uid] = np.asarray([info.value], dtype=info.dtype.numpy)
+        elif uid in fp8_scales:
+            pattern = fp8_scales[uid]
+            data = np.empty(info.dims, dtype=info.dtype.numpy)
+            flat = data.reshape(-1)
+            for i, value in enumerate(pattern):
+                flat[i :: len(pattern)] = value
+            controls[uid] = data
         elif uid in page_tables:
             controls[uid] = _generate_paged_input(info, num_pages)
         elif dropout_role == "mask":
