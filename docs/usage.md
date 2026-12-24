@@ -560,6 +560,7 @@ Rules:
   - Faster beyond the band: `faster`.
 - Different `run.config` value: stderr warning. Different `cache_mode`, `timing_block`, or `input_recipe`: comparison stops unless `--allow-mismatch`. The error names the keys.
 - No pair enters the geometric mean: stderr `warning: no timings were compared`.
+- Exit codes: 0 no regression. 1 regression beyond the band, or lost coverage with `--strict-coverage`. 2 usage error, or unreadable or incompatible input.
 
 ```bash
 dnn-benchmark -g 'graphs/*.json' -o base.json

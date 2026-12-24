@@ -807,7 +807,7 @@ ends. The tool measures one isolated launch.
 - **Large fp16 SDPA backward.** Correct gradients can fail validation on the fp16
   `aotriton_test_perf` graphs (B4, H48, D128, S 1024 to 4096). dK reaches about 440, and a
   few cancelled elements round to opposite fp16 neighbors. Against float64, the engines and
-  the reference have the same error.
+  the reference have the same error. A norm-based tolerance would decide these rows.
 - **Sliding-window SDPA backward timing.** PyTorch has no fused window backward. Its row
   uses an explicit mask and can be 140 times slower. Do not use it as a speed baseline.
 - **SDPA mask coverage.** The PyTorch reference supports:
