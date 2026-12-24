@@ -139,7 +139,8 @@ def _launch_for(
             q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal
         )
     if name == "ck":
-        return lambda: mha.mha_fwd(
+        # The public mha.mha_fwd runs FlyDSL instead of CK on gfx950.
+        return lambda: mha._mha_fwd_ck(
             q,
             k,
             v,
@@ -152,6 +153,12 @@ def _launch_for(
             return_softmax_lse=False,
             return_dropout_randval=False,
             out=o,
+        )
+    if name == "flydsl":
+        from aiter.ops.flydsl.fmha_kernels import flydsl_mha_fwd
+
+        return lambda: flydsl_mha_fwd(
+            q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal, out=o
         )
     if name == "asm_v3":
         return lambda: mha.fmha_v3_fwd(
@@ -282,7 +289,7 @@ class AiterExecutor:
         p = self._problem
         if name in _ALLOCATES_OUTPUT:
             notes.append("output_allocated")
-        if name in ("auto", "triton", "gluon") and (
+        if name in ("auto", "flydsl", "triton", "gluon") and (
             p.head_size_qk % 8 != 0 or p.head_size_v % 8 != 0
         ):
             notes.append("head_padding")
