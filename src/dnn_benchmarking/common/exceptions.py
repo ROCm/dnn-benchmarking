@@ -45,6 +45,10 @@ class ExecutionError(Exception):
     pass
 
 
+class ReferenceDeviceFault(ExecutionError):
+    pass
+
+
 class InputGenerationError(ExecutionError):
     pass
 

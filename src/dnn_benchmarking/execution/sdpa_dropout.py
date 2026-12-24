@@ -8,9 +8,13 @@ it must stay importable on the hipDNN path. The PyTorch handler reads dropout
 through the same functions.
 """
 
-from typing import Any, Dict, Iterator, NamedTuple, Optional, Tuple
+from contextlib import contextmanager
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
-from ..graph.varlen import node_value
+from ..common.exceptions import UnsupportedGraphError
+from ..graph.loader import tensors_by_uid
+from ..graph.tensor_info import TensorInfo
+from ..graph.varlen import has_varlen_source, node_value, sdpa_operands
 
 
 class SdpaDropout(NamedTuple):
@@ -37,6 +41,12 @@ class RngDump(NamedTuple):
     probability: float
 
 
+class RngDumpGraph(NamedTuple):
+    graph: Dict[str, Any]
+    outputs: Tuple[TensorInfo, ...]
+
+
+_DUMP_PORT = "rng_dump_tensor_uid"
 _FORWARD = "SdpaAttributes"
 
 # The lookup order of pytorch_ops/_common.py (_node_param, _optional_uid). A
@@ -68,46 +78,124 @@ def read_dropout(node: Dict[str, Any]) -> SdpaDropout:
     )
 
 
-def _forward_dropouts(
-    graph_json: Dict[str, Any],
-) -> Iterator[Tuple[str, SdpaDropout]]:
-    for node in graph_json.get("nodes", []):
+def find_rng_dumps(graph_json: Dict[str, Any]) -> Tuple[RngDump, ...]:
+    dumps = []
+    for node in graph_json.get("nodes") or []:
         if node.get("type") == _FORWARD:
-            yield str(node.get("name") or _FORWARD), read_dropout(node)
+            dropout = read_dropout(node)
+            if dropout.rng_dump_uid is not None and dropout.probability is not None:
+                dumps.append(RngDump(dropout.rng_dump_uid, dropout.probability))
+    return tuple(dumps)
 
 
-def find_rng_dump(graph_json: Dict[str, Any]) -> Optional[RngDump]:
-    """The first forward SDPA node with an ``rng_dump`` and a probability.
-
-    hipDNN writes the dump only when the probability is not null
-    (RngDumpHandoff.hpp, rocm-libraries #14358, which the pinned submodule
-    includes). Backward nodes have no dump.
-    """
-    for _, dropout in _forward_dropouts(graph_json):
-        if dropout.rng_dump_uid is not None and dropout.probability is not None:
-            return RngDump(dropout.rng_dump_uid, dropout.probability)
-    return None
-
-
-def philox_without_dump(graph_json: Dict[str, Any]) -> Optional[str]:
-    """A message when a forward SDPA node has Philox dropout and no ``rng_dump``.
-
-    Philox dropout is a probability above 0 with no explicit mask or scale.
-    The PyTorch reference cannot make the Philox random stream again, so it
-    needs the mask that the engine writes to ``rng_dump``.
-    """
-    for name, dropout in _forward_dropouts(graph_json):
+def _dense_dump_dims(node, tensors):
+    operands = sdpa_operands(node)
+    if not operands.is_paged and not has_varlen_source(node, tensors):
+        q = (tensors.get(operands.q) or {}).get("dims") or ()
+        k = (tensors.get(operands.k) or {}).get("dims") or ()
         if (
+            len(q) == len(k) == 4
+            and all(type(dim) is int and dim > 0 for dim in (*q, *k))
+            and q[0] == k[0]
+            and q[1] % k[1] == 0
+            and q[3] == k[3]
+        ):
+            return [q[0], q[1], q[2], k[2]]
+    name = node.get("name") or _FORWARD
+    raise UnsupportedGraphError(f"SDPA node '{name}' has no dense rng_dump layout")
+
+
+def synthesize_rng_dumps(graph_json: Dict[str, Any]) -> Optional[RngDumpGraph]:
+    nodes = graph_json.get("nodes") or []
+    added = []
+    for index, node in enumerate(nodes):
+        if node.get("type") != _FORWARD:
+            continue
+        dropout = read_dropout(node)
+        if not (
             dropout.probability is not None
-            and dropout.probability > 0.0
-            and dropout.rng_dump_uid is None
+            and 0 < dropout.probability < 1
+            and dropout.seed_uid is not None
+            and dropout.offset_uid is not None
             and dropout.mask_uid is None
             and dropout.scale_uid is None
+            and dropout.rng_dump_uid is None
+        ):
+            continue
+        if not added:
+            tensors = tensors_by_uid(graph_json)
+            used = set(_tensor_uids(graph_json.get("tensors", []))) | tensors.keys()
+            used.update(_tensor_uids(nodes))
+            new_nodes = list(nodes)
+            uid = 1
+        dims = _dense_dump_dims(node, tensors)
+        while uid in used:
+            uid += 1
+        _, h, sq, skv = dims
+        descriptor = {
+            "uid": uid,
+            "name": "rng_dump",
+            "dims": dims,
+            "strides": [h * sq * skv, sq * skv, skv, 1],
+            "data_type": "float",
+            "virtual": False,
+        }
+        info = TensorInfo.from_json(descriptor)
+        info.is_output = True
+        info.producer = _FORWARD
+        added.append((descriptor, info))
+        new_nodes[index] = {
+            **node,
+            "outputs": {**(node.get("outputs") or {}), _DUMP_PORT: uid},
+        }
+        uid += 1
+    if not added:
+        return None
+    return RngDumpGraph(
+        {
+            **graph_json,
+            "nodes": new_nodes,
+            "tensors": [*graph_json["tensors"], *(spec for spec, _ in added)],
+        },
+        tuple(info for _, info in added),
+    )
+
+
+def _tensor_uids(entries):
+    for entry in entries:
+        for key, value in entry.items():
+            if isinstance(value, dict):
+                yield from _tensor_uids((value,))
+            elif key.endswith(("_tensor_uid", "_tensor_uids")) and value is not None:
+                yield from map(int, value if isinstance(value, list) else (value,))
+
+
+@contextmanager
+def rng_dump_pass(make_buffers, inputs, dump_uids, execute, *, prepare=None):
+    with make_buffers() as buffers:
+        buffers.allocate_all()
+        buffers.load_input_data(inputs)
+        if prepare is not None:
+            prepare(buffers)
+        buffers.zero_outputs(nan_uids=dump_uids)
+        execute(buffers)
+        yield buffers
+
+
+def backward_philox_skip_reason(graph_json: Dict[str, Any]) -> Optional[str]:
+    for node in graph_json.get("nodes") or []:
+        if node.get("type") != "SdpaBackwardAttributes":
+            continue
+        dropout = read_dropout(node)
+        if (
+            dropout.probability is not None
+            and 0.0 < dropout.probability < 1.0
+            and dropout.mask_uid is None
+            and dropout.scale_uid is None
+            and dropout.scale_inv_uid is None
         ):
             return (
-                f"SDPA node '{name}' has Philox dropout "
-                f"(dropout_probability={dropout.probability}) and no rng_dump "
-                "output. The PyTorch reference cannot make the Philox random "
-                "stream again. Add an rng_dump output to validate this graph."
+                "SDPA Philox backward dropout cannot be validated: "
+                "the graph has no rng_dump output to replay the dropout mask."
             )
     return None

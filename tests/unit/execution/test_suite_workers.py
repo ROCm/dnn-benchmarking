@@ -549,7 +549,8 @@ from dnn_benchmarking.reporting.statistics import BenchmarkStats
 from dnn_benchmarking.reporting.suite_results import CorrectnessResult, ProviderEngineResult
 from dnn_benchmarking.validation import ReferenceOutput
 
-def philox(ctx, provider, dump):
+def philox(ctx, provider, dumps):
+    dump = dumps[7] - dumps[8]
     if dump.size == 0:
         return None, CorrectnessResult(False, 0.01, 0.001, error_message='Empty dump')
     return {3: ReferenceOutput(dump + 2, 3, precision='native')}, None
@@ -673,12 +674,17 @@ def test_pytorch_worker_philox_transfers_dump_and_result(tmp_path, pytorch_rpc):
     path = tmp_path / "forward.json"
     path.write_text("{}", encoding="utf-8")
 
-    reply = worker.run("philox", path, config, dump=np.array([0.5, -0.25]))
+    reply = worker.run(
+        "philox",
+        path,
+        config,
+        dumps={7: np.array([1.0, 0.0]), 8: np.array([0.5, 0.25])},
+    )
     assert reply["failure"] is None
     assert reply["outputs"][3].precision == "native"
     np.testing.assert_array_equal(reply["outputs"][3].host_data(), [2.5, 1.75])
 
-    reply = worker.run("philox", path, config, dump=np.array([]))
+    reply = worker.run("philox", path, config, dumps={7: np.array([]), 8: np.array([])})
     assert reply["failure"].explicitly_failed
     assert "outputs" not in reply
 

@@ -7,6 +7,8 @@ import builtins
 import sys
 from types import SimpleNamespace
 
+from hypothesis import given, strategies as st
+
 from dnn_benchmarking.common import torch_support
 
 
@@ -96,3 +98,32 @@ def test_build_detection_false_for_cpu_torch(monkeypatch) -> None:
 
     assert torch_support.is_cuda_build() is False
     assert torch_support.is_rocm_build() is False
+
+
+@given(
+    major=st.sampled_from([1, 2, 3]),
+    minor=st.sampled_from([12, 13, 14, 15, 130, 140]),
+    patch=st.integers(0, 9),
+    suffix=st.sampled_from(["", "+cu130", "+rocm7.2", ".dev20261201", "rc1"]),
+    api=st.sampled_from(["available", "missing", "rejects"]),
+)
+def test_bmm_workaround_only_disables_affected_versions(
+    major, minor, patch, suffix, api
+):
+    calls = []
+
+    def deregister(*, disable_op_symbols):
+        calls.append(disable_op_symbols)
+        if api == "rejects":
+            raise RuntimeError("private API unavailable")
+
+    torch = SimpleNamespace(__version__=f"{major}.{minor}.{patch}{suffix}")
+    if api != "missing":
+        torch._native = SimpleNamespace(
+            registry=SimpleNamespace(deregister_op_overrides=deregister)
+        )
+
+    torch_support._disable_affected_bmm_override(torch)
+
+    affected = major == 2 and 13 <= minor <= 14 and api != "missing"
+    assert calls == (["bmm"] if affected else [])
