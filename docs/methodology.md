@@ -235,6 +235,40 @@ includes a workaround, and the row gets a reference warning:
   bottom-right alignment: the tool adds the bias first and applies the band
   second. The kernel reads the sum as one additive mask tensor.
 
+### FP8 scaled dot-product attention forward
+
+The PyTorch reference and timed row convert Q, K, and V to FP32.
+They apply each supplied descale before the attention calculation.
+The paged path gathers only the live keys and values before conversion.
+The variable-length path uses only the live rows of each sequence.
+
+If the graph supplies `scale_s` or `descale_s`, the tool scales the
+probabilities, casts them to the FP8 operand format, and applies the descale.
+An omitted scale or descale has value 1. `amax_s` measures the probabilities
+after dropout, if present, and before `scale_s`. `amax_o` measures the FP32
+output before `scale_o` and the output cast. Neither scale changes the
+log-sum-exp in `stats`.
+
+The input generator uses unit scalar descales for Q, K, and V.
+For a generated probability scale pair it uses `scale_s = 256` and
+`descale_s = 1/256`. Embedded scalar values take precedence.
+FP8 E4M3 output validation uses `rtol = 0.125` and `atol = 2^-9`.
+FP8 E5M2 output validation uses `rtol = 0.25` and `atol = 2^-16`.
+The FNUZ formats use half the corresponding absolute tolerance.
+FP32 `amax_s` and `amax_o` use `rtol = 1e-5` and `atol = 1e-6`.
+BF16 or FP16 output uses its ordinary dtype tolerance.
+
+cuDNN Frontend 1.33 uses `sdpa_fp8` for full FP8 graphs.
+The tool supplies a reciprocal probability scale pair when both ports
+are absent because the cuDNN binding requires both arguments.
+The cuDNN runtime stores ragged tensors at the graph's element offsets.
+Validation copies only the valid rows of each ragged output.
+The half-precision `sdpa` builder can read FP8 K and V but has no descale
+ports. When the graph supplies KV descales, the cuDNN runtime includes
+pointwise conversions before `sdpa` in the timed graph.
+`SdpaBackwardAttributes` does not provide the FP8 backward scale ports.
+The cuDNN and PyTorch runtimes decline FP8 backward graphs.
+
 ### PyTorch SDPA backward
 
 A timed SDPA backward iteration calls the fused backward kernel that a
@@ -790,8 +824,7 @@ references, the reference declines these combinations:
 - an `rng_dump` with a `dropout_probability` but without `seed` or `offset`;
 - a `dropout_probability` that is NaN, less than 0, or 1 or more;
 - an `rng_dump` that is not FLOAT, or that does not have the dimensions
-  `[B, Hq, Sq, Skv]`;
-- dropout with fp8 scaling.
+  `[B, Hq, Sq, Skv]`.
 
 For a backward node, the tool takes a `dropout_probability` of 0 without a
 dropout mask, `dropout_scale` or `dropout_scale_inv` as no dropout, with or
