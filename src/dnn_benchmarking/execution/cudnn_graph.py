@@ -444,6 +444,43 @@ def _sdpa_packed_totals(node, specs, packed):
     return totals
 
 
+def _port_uids(ports):
+    for value in ports.values():
+        yield from value if isinstance(value, list) else (value,)
+
+
+def _reject_chained_moe(pending, fe):
+    grouped = [
+        (ins, outs)
+        for ins, outs, _, node in pending
+        if node["type"] == "MoeGroupedMatmulAttributes"
+    ]
+    if len(grouped) < 2:
+        return
+    backend_version = getattr(fe, "backend_version", None)
+    version = backend_version() if callable(backend_version) else None
+    if type(version) is not int or not 0 < version <= 92400:
+        return
+
+    grouped_inputs = {uid for ins, _ in grouped for uid in _port_uids(ins)}
+    derived = {uid for _, outs in grouped for uid in _port_uids(outs)}
+    while True:
+        if not derived.isdisjoint(grouped_inputs):
+            raise UnsupportedGraphError(
+                "cuDNN <= 9.24.0 can crash with SIGSEGV in heuristics engine 7 "
+                "on chained MoeGroupedMatmul operations. "
+                "Skip cuDNN before lowering so reference rows can still run."
+            )
+        count = len(derived)
+        for ins, outs, _, node in pending:
+            if node["type"] != "MoeGroupedMatmulAttributes" and not derived.isdisjoint(
+                _port_uids(ins)
+            ):
+                derived.update(_port_uids(outs))
+        if len(derived) == count:
+            return
+
+
 def translate(graph_json, fe, handle=None, tensor_infos=()):
     """Return IR with the source UIDs, layouts and types, or decline explicitly."""
     _reject_extra(
@@ -459,6 +496,8 @@ def translate(graph_json, fe, handle=None, tensor_infos=()):
         },
         "graph attributes",
     )
+    pending = [_operation(node) + (node,) for node in graph_json["nodes"]]
+    _reject_chained_moe(pending, fe)
     g = fe.pygraph(
         name=graph_json.get("name") or "",
         handle=handle,
@@ -566,13 +605,10 @@ def translate(graph_json, fe, handle=None, tensor_infos=()):
         attach_ragged(tensors[uid], uid)
 
     # Some serialized graphs list consumers before their producers.
-    pending = [_operation(n) + (n,) for n in graph_json["nodes"]]
     while pending:
         deferred = []
         for ins, outs, params, node in pending:
-            dependencies = {
-                u for v in ins.values() for u in (v if isinstance(v, list) else [v])
-            }
+            dependencies = set(_port_uids(ins))
             if not dependencies <= tensors.keys():
                 deferred.append((ins, outs, params, node))
                 continue

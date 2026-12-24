@@ -597,6 +597,12 @@ It skips operations and attributes that it cannot map, such as resampling
 and variance-based batch normalization. The backend can decline additional
 graphs on a specific GPU or software version.
 
+With cuDNN 9.24.0 or earlier, the tool skips graphs that chain
+`MoeGroupedMatmul` operations. The cuDNN heuristics query can crash if
+one grouped matmul uses an output of another, directly or through other
+operations. The PyTorch reference can still run. The tool does not apply
+this limit to single or parallel grouped matmuls.
+
 For ragged scaled dot-product attention (SDPA), cuDNN binds packed buffers
 at the element offsets and strides declared in the graph. Validation reads
 the live rows into logical batch order. Ragged statistics must use packed
