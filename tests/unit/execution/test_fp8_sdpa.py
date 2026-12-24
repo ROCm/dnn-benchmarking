@@ -15,8 +15,8 @@ from dnn_benchmarking.validation.providers.pytorch_provider import (
 
 torch = pytest.importorskip("torch")
 
+from dnn_benchmarking.execution.cudnn_buffer_manager import CudnnPackedBufferManager
 from dnn_benchmarking.execution.pytorch_ops import execute_graph
-from dnn_benchmarking.execution.pytorch_buffer_manager import PyTorchCudaBufferManager
 
 
 def _graph(
@@ -404,6 +404,23 @@ def test_generated_fp8_operands_and_scales_are_finite(dtype):
         np.testing.assert_array_equal(reference[uid].data, values[uid].float().numpy())
 
 
+@pytest.mark.parametrize("heads", [1, 4])
+def test_generated_fp8_descales_distinguish_operands_and_heads(heads):
+    graph, node, _ = _graph(q_shape=(1, 2 * heads, 2, 16), kv_shape=(1, heads, 3, 16))
+    uids = [node["inputs"][f"descale_{operand}_tensor_uid"] for operand in "qkv"]
+    for uid in uids:
+        graph["tensors"][uid - 1].update(
+            dims=[1, heads, 1, 1], strides=[heads, 1, 1, 1]
+        )
+    infos = GraphLoader().extract_tensor_info(graph)
+    data = generate_input_data(infos, seed=5, graph_json=graph)
+    descales = np.stack([data[uid].reshape(heads) for uid in uids])
+    assert np.all((descales >= 0.25) & (descales <= 4) & (descales != 1))
+    assert np.all(np.frexp(descales)[0] == 0.5)
+    assert all(np.unique(row).size == heads for row in descales)
+    assert all(np.unique(column).size == len(uids) for column in descales.T)
+
+
 def test_cudnn_buffer_keeps_fp8_batches_at_physical_offsets():
     layout = VarlenLayout((2, 1), (0, 7), 11)
     x, y = (
@@ -421,14 +438,16 @@ def test_cudnn_buffer_keeps_fp8_batches_at_physical_offsets():
         for uid in (1, 2)
     )
     data = np.arange(12, dtype=np.float32).reshape(x.dims)
-    with PyTorchCudaBufferManager([x, y], "cpu", physical_ragged=True) as buffers:
+    with CudnnPackedBufferManager([x, y], "cpu") as buffers:
         buffers.allocate_all()
         buffers.load_input_data({x.uid: data})
         packed = buffers.get_tensors()
-        torch.testing.assert_close(packed[x.uid][0:4].float(), torch.arange(4.0))
-        torch.testing.assert_close(packed[x.uid][7:9].float(), torch.tensor([6.0, 7.0]))
+        x_storage = packed[x.uid].as_strided((11,), (1,))
+        torch.testing.assert_close(x_storage[:4].float(), torch.arange(4.0))
+        torch.testing.assert_close(x_storage[7:9].float(), torch.tensor([6.0, 7.0]))
         buffers.zero_outputs()
-        packed[y.uid][7:9] = torch.tensor([3.0, 4.0]).to(packed[y.uid].dtype)
+        y_storage = packed[y.uid].as_strided((11,), (1,))
+        y_storage[7:9] = torch.tensor([3.0, 4.0]).to(y_storage.dtype)
         expected = np.zeros(y.dims, dtype=np.float32)
         expected[1, 0, 0] = [3.0, 4.0]
         np.testing.assert_array_equal(buffers.get_output_data(y.uid), expected)

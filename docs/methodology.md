@@ -256,7 +256,8 @@ Neither scale changes the log-sum-exp in `stats`.
 PyTorch declines active dropout with weight or output scaling or absolute maximum outputs.
 cuDNN declines active dropout on the full FP8 path.
 
-The input generator uses unit scalar descales for Q, K, and V.
+The input generator uses different non-unit powers of two for Q, K, and V
+descales. For per-head descales, it cycles through four values.
 For a generated weight scale pair, it uses `scale_s = 128` and
 `descale_s = 1/128`. Embedded scalar values take precedence.
 FP8 E4M3 output validation uses `rtol = 0.125` and `atol = 2^-9`.

@@ -506,7 +506,7 @@ def executor(monkeypatch):
     monkeypatch.setattr(torch.cuda, "Stream", lambda **kw: stream)
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(cudnn_executor, "translate", lambda *args: _Plans())
+    monkeypatch.setattr(cudnn_executor, "translate", lambda *args, **kwargs: _Plans())
     frontend = SimpleNamespace(
         set_stream=lambda *args: None,
         cudnnGraphNotSupportedError=_Declined,

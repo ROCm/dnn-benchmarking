@@ -1688,9 +1688,7 @@ def compile_sdpa(
         or amax_s_uid is not None
         or amax_o_uid is not None
     )
-    plan = _plan_sdpa_common(
-        node, allow_paged=True, fp8_scaling=fp8_scaling
-    )
+    plan = _plan_sdpa_common(node, allow_paged=True, fp8_scaling=fp8_scaling)
     is_causal = plan.is_causal
     if fp8:
         output_name = dtypes.get(o_uid) or dtypes[q_uid]
