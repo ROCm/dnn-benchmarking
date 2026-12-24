@@ -162,6 +162,142 @@ def test_frontend_declines_integer_moe_mode(frontend):
         translate(graph, frontend)
 
 
+def _moe_graph(shape):
+    def grouped(name, token, out, *, scatter=False):
+        return {
+            "name": name,
+            "type": "MoeGroupedMatmulAttributes",
+            "inputs": {
+                "token_tensor_uid": token,
+                "weight_tensor_uid": 2,
+                "first_token_offset_tensor_uid": 3,
+                "token_index_tensor_uid": 4,
+                **({"token_ks_tensor_uid": 5} if scatter else {}),
+            },
+            "outputs": {"output_tensor_uid": out},
+            "mode": "SCATTER" if scatter else "GATHER",
+            **({"top_k": 1} if scatter else {}),
+        }
+
+    def pointwise(op, out, *inputs):
+        return {
+            "name": op,
+            "type": "PointwiseAttributes",
+            "inputs": {f"in_{i}_tensor_uid": uid for i, uid in enumerate(inputs)},
+            "outputs": {"out_0_tensor_uid": out},
+            "operation": op,
+        }
+
+    gate = grouped("gate", 1, 6)
+    up = grouped("up", 1, 7)
+    swish = pointwise("swish", 8, 6)
+    mul = pointwise("mul", 9, 8, 7)
+    nodes = {
+        "single": [gate],
+        "parallel": [gate, up, swish, mul],
+        "direct": [grouped("down", 6, 10, scatter=True), gate],
+        "transitive": [grouped("down", 9, 10, scatter=True), mul, swish, gate, up],
+    }[shape]
+    output = {"single": 6, "parallel": 9, "direct": 10, "transitive": 10}[shape]
+    return {
+        "tensors": [
+            {
+                "uid": uid,
+                "dims": dims,
+                "data_type": "int32" if 3 <= uid <= 5 else "bfloat16",
+                "virtual": uid > 5 and uid != output,
+            }
+            for uid, dims in enumerate(
+                [[1, 4, 8], [2, 8, 8], [2, 1, 1], [1, 4, 1], [1, 4, 1]]
+                + [[1, 4, 8]] * 5,
+                start=1,
+            )
+            if uid <= 5 or any(uid in n["outputs"].values() for n in nodes)
+        ],
+        "nodes": nodes,
+    }
+
+
+class _MoeTensor:
+    def __getattr__(self, name):
+        if not name.startswith("set_"):
+            raise AttributeError(name)
+
+        def set_attr(value):
+            setattr(self, name.removeprefix("set_"), value)
+            return self
+
+        return set_attr
+
+
+class _MoeGraph:
+    def __init__(self, **kwargs):
+        self.ops = {}
+
+    def tensor(self, **kwargs):
+        return _MoeTensor()
+
+    def moe_grouped_matmul(
+        self, token, weight, offsets, index, slots, *, name, **kwargs
+    ):
+        return self._emit(name, token, weight, offsets, index, slots)
+
+    def swish(self, x, *, name):
+        return self._emit(name, x)
+
+    def mul(self, x, y, *, name):
+        return self._emit(name, x, y)
+
+    def _emit(self, name, *inputs):
+        out = _MoeTensor()
+        self.ops[name] = (tuple(t.uid for t in inputs if t is not None), out)
+        return out
+
+
+def _moe_frontend(version):
+    fe = SimpleNamespace(
+        pygraph=_MoeGraph,
+        data_type=SimpleNamespace(
+            __members__={k: k for k in ("NOT_SET", "BFLOAT16", "INT32")}
+        ),
+        moe_grouped_matmul_mode=SimpleNamespace(
+            __members__={"GATHER": "GATHER", "SCATTER": "SCATTER"}
+        ),
+    )
+    if version is not None:
+        fe.backend_version = lambda: version
+    return fe
+
+
+@pytest.mark.parametrize(
+    "shape,version", [("direct", 92400), ("transitive", 92400), ("direct", 92300)]
+)
+def test_frontend_declines_chained_moe_on_affected_backend(shape, version):
+    fe = SimpleNamespace(backend_version=lambda: version)
+    with pytest.raises(UnsupportedGraphError):
+        translate(_moe_graph(shape), fe)
+
+
+@pytest.mark.parametrize(
+    "shape,version,final_op,inputs,output",
+    [
+        ("single", 92400, "gate", (1, 2, 3, 4), 6),
+        ("parallel", 92400, "mul", (8, 7), 9),
+        ("direct", 92500, "down", (6, 2, 3, 4, 5), 10),
+        ("transitive", 92500, "down", (9, 2, 3, 4, 5), 10),
+        ("direct", None, "down", (6, 2, 3, 4, 5), 10),
+        ("direct", "mock", "down", (6, 2, 3, 4, 5), 10),
+    ],
+)
+def test_frontend_translates_moe_outside_guard(
+    shape, version, final_op, inputs, output
+):
+    graph = translate(_moe_graph(shape), _moe_frontend(version))
+    actual_inputs, tensor = graph.ops[final_op]
+    assert actual_inputs == inputs
+    assert (tensor.uid, tensor.is_virtual) == (output, False)
+
+
 @pytest.mark.parametrize("count", [-1, 4, 1.5])
 def test_frontend_declines_layernorm_axes_outside_rank(frontend, count):
     graph = json.loads((GRAPHS / "sample_layernorm.json").read_text())
