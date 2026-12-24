@@ -44,7 +44,7 @@ from .sdpa_backward_inputs import (
     set_sdpa_backward_inputs,
 )
 from .sdpa_dropout import read_dropout
-from .sdpa_graph import FP8_SDPA_INPUTS
+from .sdpa_graph import FP8_SDPA_INPUTS, FP8_SDPA_PROBABILITY_SCALE
 from .varlen_inputs import generate_varlen_inputs
 
 # fp8 formats as (exponent bits, mantissa bits); E8M0 is a special case.
@@ -993,7 +993,10 @@ def _sdpa_fp8_scales(graph_json):
             uid = inputs.get(f"{port}_tensor_uid")
             if uid is not None:
                 value = (
-                    {"scale_s": 256.0, "descale_s": 1.0 / 256.0}.get(port, 1.0)
+                    {
+                        "scale_s": FP8_SDPA_PROBABILITY_SCALE,
+                        "descale_s": 1.0 / FP8_SDPA_PROBABILITY_SCALE,
+                    }.get(port, 1.0)
                     if paired
                     else 1.0
                 )
@@ -1044,7 +1047,7 @@ def make_input_spec(
         role = roles.get(uid, "activation")
         if info.is_pass_by_value:
             controls[uid] = np.asarray([info.value], dtype=info.dtype.numpy)
-        elif uid in fp8_scales and info.num_elements == 1:
+        elif uid in fp8_scales:
             controls[uid] = np.full(info.dims, fp8_scales[uid], dtype=info.dtype.numpy)
         elif uid in page_tables:
             controls[uid] = _generate_paged_input(info, num_pages)

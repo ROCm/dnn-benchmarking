@@ -7,7 +7,12 @@ from ..common.exceptions import UnsupportedGraphError
 from ..graph.loader import output_uids, tensor_data_type, tensors_by_uid
 from ..graph.tensor_info import ragged_fields
 from ..graph.varlen import check_ragged_shape, sdpa_operands
-from .sdpa_graph import FP8_SDPA_DTYPES, FP8_SDPA_INPUTS, FP8_SDPA_OUTPUTS
+from .sdpa_graph import (
+    FP8_SDPA_DTYPES,
+    FP8_SDPA_INPUTS,
+    FP8_SDPA_OUTPUTS,
+    FP8_SDPA_PROBABILITY_SCALE,
+)
 
 # JSON ports (without the _tensor_uid suffix), in builder argument order.
 _OPS = {
@@ -279,6 +284,16 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, scale_descriptor, 
             storage = args[port]
             if storage.ragged_offset is not None:
                 raise UnsupportedGraphError("cuDNN cannot descale a ragged FP8 KV pool")
+            if descale is not None:
+                shape = tuple(tensors[descale].dim)
+                if any(dim != 1 for dim in shape) and (
+                    f"paged_attention_{port}_table" in args
+                    or shape != (*storage.dim[:2], 1, 1)
+                ):
+                    raise UnsupportedGraphError(
+                        f"cuDNN SDPA descale_{port} needs a scalar for paged KV "
+                        "or a scalar or [B, Hkv, 1, 1] for dense KV"
+                    )
             options = dict(
                 compute_data_type=fe.data_type.FLOAT,
                 name=f"{common['name']}::descale_{port}",
@@ -294,9 +309,15 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, scale_descriptor, 
                 .set_data_type(args["q"].data_type)
             )
     if full_fp8:
+        for port in fp8_ports:
+            if any(dim != 1 for dim in args[port].dim):
+                raise UnsupportedGraphError(f"cuDNN sdpa_fp8 {port} must be scalar")
         defaults = dict.fromkeys(FP8_SDPA_INPUTS, 1.0)
         if "scale_s" not in args and "descale_s" not in args:
-            defaults.update(scale_s=256.0, descale_s=1.0 / 256.0)
+            defaults.update(
+                scale_s=FP8_SDPA_PROBABILITY_SCALE,
+                descale_s=1.0 / FP8_SDPA_PROBABILITY_SCALE,
+            )
         for port, value in defaults.items():
             if port not in args:
                 args[port] = scale_descriptor(port, value)
@@ -329,6 +350,17 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, scale_descriptor, 
         if bound not in (-1, None):
             args[f"{side}_bound" if full_fp8 else f"diagonal_band_{side}_bound"] = bound
     probability = p.pop("dropout_probability", None)
+    if full_fp8:
+        if (
+            probability not in (None, 0.0)
+            or {"dropout_mask", "dropout_scale"} & ins.keys()
+            or "rng_dump" in outs
+        ):
+            raise UnsupportedGraphError("FP8 SDPA does not support dropout")
+        if probability == 0.0:
+            ins.pop("seed", None)
+            ins.pop("offset", None)
+            probability = None
     if probability is not None:
         if not {"seed", "offset"} <= ins.keys():
             raise UnsupportedGraphError(

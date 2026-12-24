@@ -19,9 +19,17 @@ from dnn_benchmarking.execution.pytorch_ops import execute_graph
 from dnn_benchmarking.execution.pytorch_buffer_manager import PyTorchCudaBufferManager
 
 
-def _graph(dtype="fp8_e4m3", mixed=False, paged=False, out="bfloat16"):
-    q_shape = (2, 2, 2, 16) if paged else (1, 2, 2, 16)
-    kv_shape = (3, 1, 2, 16) if paged else (1, 1, 3, 16)
+def _graph(
+    dtype="fp8_e4m3",
+    mixed=False,
+    paged=False,
+    out="bfloat16",
+    *,
+    q_shape=None,
+    kv_shape=None,
+):
+    q_shape = q_shape or ((2, 2, 2, 16) if paged else (1, 2, 2, 16))
+    kv_shape = kv_shape or ((3, 1, 2, 16) if paged else (1, 1, 3, 16))
     node = {
         "type": "SdpaAttributes",
         "attributes": {"attn_scale_value": 0.25},
@@ -94,18 +102,6 @@ def _values(graph, node, **scales):
     return values
 
 
-def _score_reference(q, k, *, keep=None, sink=None, bias=None):
-    scores = q @ k.transpose(-2, -1) * 0.25
-    if bias is not None:
-        scores = scores + bias
-    if keep is not None:
-        scores = scores.masked_fill(~keep, -torch.inf)
-    if sink is not None:
-        scores = torch.cat((scores, sink.expand(*scores.shape[:-1], 1)), dim=-1)
-    probs = torch.softmax(scores, dim=-1).nan_to_num()[..., : k.shape[-2]]
-    return probs, torch.logsumexp(scores, dim=-1, keepdim=True)
-
-
 @pytest.mark.parametrize("dtype", ["fp8_e4m3", "fp8_e5m2"])
 def test_full_fp8_preserves_band_sink_bias_and_output_scales(dtype):
     graph, node, port = _graph(dtype=dtype, out=dtype)
@@ -114,41 +110,118 @@ def test_full_fp8_preserves_band_sink_bias_and_output_scales(dtype):
     )
     port("sink_token", (1, 2, 1, 1))
     port("attn_mask", (1, 1, 2, 3))
-    values = _values(
-        graph,
-        node,
-        descale_q=2.0,
-        descale_k=0.5,
-        descale_v=3.0,
-        scale_s=7.0,
-        descale_s=0.25,
-        scale_o=2.0,
+    values = _values(graph, node, scale_s=8.0, descale_s=0.25, scale_o=2.0)
+    q = values[1]
+    values[1] = torch.zeros(q.shape).to(q.dtype)
+    values[3] = (
+        torch.tensor([1.0, 3.0, 5.0])
+        .reshape(1, 1, 3, 1)
+        .expand_as(values[3])
+        .to(q.dtype)
     )
-    q, k, v = (values[i] for i in (1, 2, 3))
-    bias = torch.tensor([[[[0.0, 0.125, 0.25], [-0.125, 0.0, 0.125]]]])
-    sink = torch.tensor([[[[0.25]], [[-0.25]]]])
-    values[node["inputs"]["attn_mask_tensor_uid"]] = bias
+    bias = torch.tensor(
+        [[0.0, -math.log(2), math.log(8)], [math.log(8), 0.0, -math.log(2)]]
+    )
+    sink = torch.tensor([-math.log(2), math.log(2)]).reshape(1, 2, 1, 1)
+    values[node["inputs"]["attn_mask_tensor_uid"]] = bias.reshape(1, 1, 2, 3)
     values[node["inputs"]["sink_token_tensor_uid"]] = sink
-    probs, stats = _score_reference(
-        q.float() * 2,
-        k.float() * 0.5,
-        keep=torch.tensor([[True, True, False], [False, True, True]]),
-        sink=sink,
-        bias=bias,
-    )
-    result = ((probs * 7).to(q.dtype).float() * 0.25) @ (v.float() * 3)
     execute_graph(graph, values)
     output = {
         name.removesuffix("_tensor_uid"): values[uid]
         for name, uid in node["outputs"].items()
     }
-    torch.testing.assert_close(output["stats"], stats)
-    torch.testing.assert_close(output["amax_s"].reshape(()), probs.amax())
-    torch.testing.assert_close(output["amax_o"].reshape(()), result.abs().amax())
-    assert output["o"].dtype == q.dtype
+    expected_stats = torch.tensor([math.log(2), math.log(3.5)]).reshape(1, 2, 1, 1)
     torch.testing.assert_close(
-        output["o"].float(), (result * 2).to(q.dtype).float(), atol=0, rtol=0
+        output["stats"], expected_stats.expand_as(output["stats"])
     )
+    assert output["amax_s"].item() == 1.0
+    assert output["amax_o"].item() == 5.5
+    assert output["o"].dtype == q.dtype
+    expected = torch.tensor([[5.0, 11.0], [20 / 7, 44 / 7]]).reshape(1, 2, 2, 1)
+    torch.testing.assert_close(
+        output["o"].float(), expected.expand_as(q).to(q.dtype).float(), atol=0, rtol=0
+    )
+
+
+@pytest.mark.parametrize(("keys", "scale_s"), [(3, 1.0), (262144, 256.0)])
+def test_equal_logits_keep_unit_output_and_amaxes(keys, scale_s):
+    graph, node, port = _graph(
+        out="float", q_shape=(1, 1, 1, 1), kv_shape=(1, 1, keys, 1)
+    )
+    node["attributes"]["dropout_probability"] = 0.0
+    port("seed", dtype="int32")
+    port("offset", dtype="int32")
+    values = _values(graph, node, scale_s=scale_s, descale_s=1.0 / scale_s)
+    values[1] = torch.zeros(values[1].shape).to(values[1].dtype)
+    values[3] = torch.ones(values[3].shape).to(values[3].dtype)
+    execute_graph(graph, values)
+    assert values[4].item() == 1.0
+    assert values[5].item() == pytest.approx(math.log(keys))
+    for name in ("amax_s", "amax_o"):
+        assert values[node["outputs"][f"{name}_tensor_uid"]].item() == 1.0
+
+
+def test_fp8_numerator_rounds_but_denominator_does_not():
+    graph, node, port = _graph(out="float", q_shape=(1, 1, 1, 1), kv_shape=(1, 1, 2, 1))
+    port("attn_mask", (1, 1, 1, 2))
+    values = _values(graph, node)
+    values[1] = torch.zeros(values[1].shape).to(values[1].dtype)
+    values[3] = torch.tensor([0.0, 1.0]).reshape(1, 1, 2, 1).to(values[3].dtype)
+    values[node["inputs"]["attn_mask_tensor_uid"]] = torch.tensor(
+        [[[[0.0, math.log(0.7)]]]]
+    )
+    execute_graph(graph, values)
+    assert values[4].item() == pytest.approx(0.6875 / 1.7)
+    assert values[5].item() == pytest.approx(math.log(1.7))
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_fp8_sink_contributes_only_to_normalizer(masked):
+    graph, node, port = _graph(out="float", q_shape=(1, 1, 1, 1), kv_shape=(1, 1, 1, 1))
+    port("sink_token")
+    port("attn_mask")
+    values = _values(graph, node)
+    values[1] = torch.zeros(values[1].shape).to(values[1].dtype)
+    values[3] = torch.ones(values[3].shape).to(values[3].dtype)
+    values[node["inputs"]["sink_token_tensor_uid"]] = torch.full(
+        (1, 1, 1, 1), math.log(2)
+    )
+    values[node["inputs"]["attn_mask_tensor_uid"]] = torch.full(
+        (1, 1, 1, 1), -torch.inf if masked else 0.0
+    )
+    execute_graph(graph, values)
+    assert values[4].item() == pytest.approx(0.0 if masked else 1.0 / 3)
+    assert values[5].item() == pytest.approx(math.log(2 if masked else 3))
+    assert values[node["outputs"]["amax_s_tensor_uid"]].item() == pytest.approx(
+        0.0 if masked else 0.5
+    )
+
+
+@pytest.mark.parametrize("port", ["descale_q", "descale_k", "descale_v"])
+def test_fp8_grouped_attention_applies_descales_by_batch_and_head(port):
+    graph, node, _ = _graph(out="float", q_shape=(2, 4, 1, 1), kv_shape=(2, 2, 2, 1))
+    node["attributes"]["attn_scale_value"] = math.log(2)
+    uid = node["inputs"][f"{port}_tensor_uid"]
+    graph["tensors"][uid - 1].update(dims=[2, 2, 1, 1], strides=[2, 1, 1, 1])
+    values = _values(graph, node)
+    values[1] = torch.ones(values[1].shape).to(values[1].dtype)
+    key_pattern = torch.tensor([0.0, 1.0]).reshape(1, 1, 2, 1)
+    values[2] = key_pattern.expand_as(values[2]).to(values[2].dtype)
+    factors = (1, 4, 2, 8)
+    values[uid] = torch.tensor(factors, dtype=torch.float32).reshape(2, 2, 1, 1)
+    if port == "descale_v":
+        values[3] = torch.ones(values[3].shape).to(values[3].dtype)
+        expected = factors
+    else:
+        values[3] = key_pattern.expand_as(values[3]).to(values[3].dtype)
+        expected = tuple((2**n) / (1 + 2**n) for n in factors)
+    execute_graph(graph, values)
+    expected = (
+        torch.tensor(expected, dtype=torch.float32)
+        .reshape(2, 2)
+        .repeat_interleave(2, dim=1)
+    )
+    torch.testing.assert_close(values[4].reshape(2, 4), expected)
 
 
 def test_mixed_paged_fp8_gathers_k_and_v_from_independent_tables():
@@ -167,9 +240,9 @@ def test_mixed_paged_fp8_gathers_k_and_v_from_independent_tables():
     for b, (lq, lkv) in enumerate(((2, 3), (1, 1))):
         k_live = k[ids_k[b]].reshape(1, 4, 16)[..., :lkv, :] * 1.75
         v_live = v[ids_v[b]].reshape(1, 4, 16)[..., :lkv, :] * 2.5
-        probs, stats = _score_reference(q[b, :, :lq], k_live)
-        expected[b, :, :lq] = probs @ v_live
-        expected_stats[b, :, :lq] = stats
+        scores = q[b, :, :lq] @ k_live.transpose(-2, -1) * 0.25
+        expected[b, :, :lq] = scores.softmax(dim=-1) @ v_live
+        expected_stats[b, :, :lq] = scores.logsumexp(dim=-1, keepdim=True)
     execute_graph(graph, values)
     torch.testing.assert_close(
         values[4].float(), expected.bfloat16().float(), atol=0, rtol=0
@@ -188,22 +261,20 @@ def test_ragged_fp8_excludes_padding_from_output_stats_and_amaxes():
         values[uid] = torch.tensor([0, length], dtype=torch.int32).reshape(2, 1, 1, 1)
         for payload in payloads:
             graph["tensors"][payload - 1].update(ragged_offset_tensor_uid=uid)
-    q, k, v = (values[i].float() for i in (1, 2, 3))
-    p, stats = _score_reference(q[..., :1, :], k[..., :2, :])
-    expected = ((p * 8).to(values[1].dtype).float() * 0.125) @ v[..., :2, :]
+    values[1] = torch.zeros(values[1].shape).to(values[1].dtype)
+    values[3] = (
+        torch.tensor([1.0, 3.0, 8.0])
+        .reshape(1, 1, 3, 1)
+        .expand_as(values[3])
+        .to(values[3].dtype)
+    )
     execute_graph(graph, values)
-    torch.testing.assert_close(
-        values[4][..., :1, :].float(), expected.bfloat16().float()
-    )
+    assert torch.all(values[4][..., :1, :] == 2)
     assert not torch.any(values[4][..., 1:, :])
-    torch.testing.assert_close(values[5][..., :1, :], stats)
+    assert torch.allclose(values[5][..., :1, :], torch.tensor(math.log(2)))
     assert torch.isneginf(values[5][..., 1:, :]).all()
-    torch.testing.assert_close(
-        values[node["outputs"]["amax_s_tensor_uid"]].reshape(()), p.amax()
-    )
-    torch.testing.assert_close(
-        values[node["outputs"]["amax_o_tensor_uid"]].reshape(()), expected.abs().amax()
-    )
+    assert values[node["outputs"]["amax_s_tensor_uid"]].item() == 1.0
+    assert values[node["outputs"]["amax_o_tensor_uid"]].item() == 2.0
 
 
 @settings(max_examples=25, deadline=None, derandomize=True)
@@ -233,28 +304,83 @@ def test_reciprocal_fp8_scales_preserve_attention(
     if not mixed:
         amax_s = actual[node["outputs"]["amax_s_tensor_uid"]].item()
         amax_o = actual[node["outputs"]["amax_o_tensor_uid"]].item()
-        assert 1 / 3 <= amax_s <= 1
+        assert amax_s == 1.0
         assert 0 <= amax_o <= 1.125 * baseline[3].float().abs().amax().item()
 
 
-def test_fp8_dropout_amax_is_before_probability_scaling():
+@pytest.mark.parametrize("runtime", ["pytorch", "reference", "cudnn"])
+@pytest.mark.parametrize("form", ["explicit", "philox", "zero_with_dump"])
+def test_fp8_scaling_declines_active_dropout(form, runtime):
     graph, node, port = _graph()
+    if form == "explicit":
+        port("dropout_mask", (1, 1, 2, 3))
+        port("dropout_scale")
+    else:
+        node["attributes"]["dropout_probability"] = 0.5 if form == "philox" else 0.0
+        port("seed", dtype="int32")
+        port("offset", dtype="int32")
+        port("rng_dump", (1, 2, 2, 3), output=True)
+    values = _values(graph, node)
+    if runtime == "cudnn":
+        fe = pytest.importorskip("cudnn")
+        with pytest.raises(UnsupportedGraphError, match="FP8 SDPA.*dropout"):
+            translate(graph, fe)
+    elif runtime == "reference":
+        inputs = {uid: tensor.float().numpy() for uid, tensor in values.items()}
+        with pytest.raises(UnsupportedGraphError, match="FP8 SDPA.*dropout"):
+            PyTorchReferenceProvider().compute_reference(graph, inputs)
+    else:
+        with pytest.raises(UnsupportedGraphError, match="FP8 SDPA.*dropout"):
+            execute_graph(graph, values)
+
+
+def test_mixed_fp8_kv_descales_preserve_dense_dropout():
+    graph, node, port = _graph(mixed=True)
     port("dropout_mask", (1, 1, 2, 3))
     port("dropout_scale")
-    values = _values(graph, node, scale_s=4.0, descale_s=0.25, dropout_scale=2.0)
-    q, k = (values[i].float() for i in (1, 2))
-    mask = torch.tensor([[[[1.0, 0.0, 1.0], [0.0, 1.0, 1.0]]]])
-    values[node["inputs"]["dropout_mask_tensor_uid"]] = mask
-    p, stats = _score_reference(q, k)
-    dropped = p * mask * 2
-    execute_graph(graph, values)
-    torch.testing.assert_close(
-        values[node["outputs"]["amax_s_tensor_uid"]].reshape(()), dropped.amax()
+    values = _values(graph, node, descale_v=2.0, dropout_scale=3.0)
+    values[1] = torch.zeros_like(values[1])
+    values[3] = (
+        torch.tensor([1.0, 2.0, 4.0])
+        .reshape(1, 1, 3, 1)
+        .expand_as(values[3])
+        .to(values[3].dtype)
     )
-    torch.testing.assert_close(values[5], stats)
+    values[node["inputs"]["dropout_mask_tensor_uid"]] = torch.tensor(
+        [[[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]]]
+    )
+    execute_graph(graph, values)
+    expected = torch.tensor([4.0, 8.0], dtype=torch.bfloat16).reshape(1, 1, 2, 1)
+    torch.testing.assert_close(values[4], expected.expand_as(values[4]), rtol=0, atol=0)
+    torch.testing.assert_close(values[5], torch.full_like(values[5], math.log(3)))
 
 
-@pytest.mark.parametrize("dtype", ["fp8_e4m3", "fp8_e5m2"])
+@pytest.mark.parametrize("port", ["descale_k", "descale_v"])
+def test_paged_fp8_declines_per_sequence_kv_descales(port):
+    graph, node, _ = _graph(mixed=True, paged=True)
+    values = _values(graph, node)
+    uid = node["inputs"][f"{port}_tensor_uid"]
+    graph["tensors"][uid - 1].update(dims=[2, 1, 1, 1], strides=[1, 1, 1, 1])
+    values[uid] = torch.tensor([1.0, 4.0]).reshape(2, 1, 1, 1)
+    for name, data in dict(
+        page_table_k=[[0, 1], [1, 2]],
+        page_table_v=[[0, 1], [1, 2]],
+        seq_len_q=[2, 1],
+        seq_len_kv=[3, 1],
+    ).items():
+        values[node["inputs"][f"{name}_tensor_uid"]] = torch.tensor(
+            data, dtype=torch.int32
+        ).reshape(2, 1, -1, 1)
+    with pytest.raises(UnsupportedGraphError, match=port):
+        execute_graph(graph, values)
+    fe = pytest.importorskip("cudnn")
+    with pytest.raises(UnsupportedGraphError, match=port):
+        translate(graph, fe)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["fp8_e4m3", "fp8_e5m2", "fp8_e4m3_fnuz", "fp8_e5m2_fnuz"]
+)
 def test_generated_fp8_operands_and_scales_are_finite(dtype):
     graph, node, _ = _graph(dtype=dtype, out=dtype)
     infos = GraphLoader().extract_tensor_info(graph)
@@ -269,7 +395,7 @@ def test_generated_fp8_operands_and_scales_are_finite(dtype):
         values[node["inputs"][f"{key}_tensor_uid"]].item()
         for key in ("scale_s", "descale_s")
     )
-    assert s > 1 and s * ds == 1
+    assert 1 < s <= torch.finfo(values[1].dtype).max and s * ds == 1
     execute_graph(graph, values)
     for uid in node["outputs"].values():
         assert torch.isfinite(values[uid].float()).all()
@@ -381,14 +507,23 @@ def test_cudnn_binds_only_declared_amaxes_with_optional_scales_absent():
     assert op.outputs["Amax_S"].is_virtual
     assert not op.outputs["Amax_O"].is_virtual
     assert defaults == {
-        op.inputs["scale_s"].uid: 256.0,
-        op.inputs["descale_s"].uid: 1.0 / 256.0,
+        op.inputs["scale_s"].uid: 128.0,
+        op.inputs["descale_s"].uid: 1.0 / 128.0,
         op.inputs["scale_o"].uid: 1.0,
     }
     assert all(
         not op.inputs[name].is_pass_by_value
         for name in ("scale_s", "descale_s", "scale_o")
     )
+
+
+def test_cudnn_full_fp8_declines_non_scalar_descale():
+    fe = pytest.importorskip("cudnn")
+    graph, node, _ = _graph(q_shape=(1, 2, 2, 16), kv_shape=(1, 2, 3, 16))
+    uid = node["inputs"]["descale_v_tensor_uid"]
+    graph["tensors"][uid - 1].update(dims=[1, 2, 1, 1], strides=[2, 1, 1, 1])
+    with pytest.raises(UnsupportedGraphError, match="descale_v"):
+        translate(graph, fe)
 
 
 def test_fp8_backward_does_not_silently_run_a_nonquantized_graph():

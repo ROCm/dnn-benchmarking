@@ -30,6 +30,7 @@ FP8_SDPA_INPUTS = (
 )
 FP8_SDPA_OUTPUTS = ("amax_s", "amax_o")
 FP8_SDPA_DTYPES = frozenset({"fp8_e4m3", "fp8_e5m2", "fp8_e4m3_fnuz", "fp8_e5m2_fnuz"})
+FP8_SDPA_PROBABILITY_SCALE = 128.0
 
 
 _UNSUPPORTED_INPUTS = (

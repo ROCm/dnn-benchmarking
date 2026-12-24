@@ -239,19 +239,26 @@ includes a workaround, and the row gets a reference warning:
 
 The PyTorch reference and timed row convert Q, K, and V to FP32.
 They apply each supplied descale before the attention calculation.
+The PyTorch path accepts scalar or per-batch, per-KV-head descales.
+For paged K and V, the descales must be scalar.
 The paged path gathers only the live keys and values before conversion.
 The variable-length path uses only the live rows of each sequence.
 
-If the graph supplies `scale_s` or `descale_s`, the tool scales the
-probabilities, casts them to the FP8 operand format, and applies the descale.
-An omitted scale or descale has value 1. `amax_s` measures the probabilities
-after dropout, if present, and before `scale_s`. `amax_o` measures the FP32
-output before `scale_o` and the output cast. Neither scale changes the
-log-sum-exp in `stats`.
+The tool subtracts the row maximum from the logits before exponentiation.
+If the graph supplies `scale_s` or `descale_s`, the tool quantizes these
+unnormalized weights in the query's FP8 format.
+The tool divides the product with V by the sum of the unquantized weights.
+The sink contributes to the row maximum and the sum, not to the product.
+An omitted scale or descale has value 1.
+`amax_s` measures the largest key weight before `scale_s`.
+`amax_o` measures the FP32 output before `scale_o` and the output cast.
+Neither scale changes the log-sum-exp in `stats`.
+PyTorch declines active dropout with weight or output scaling or absolute maximum outputs.
+cuDNN declines active dropout on the full FP8 path.
 
 The input generator uses unit scalar descales for Q, K, and V.
-For a generated probability scale pair it uses `scale_s = 256` and
-`descale_s = 1/256`. Embedded scalar values take precedence.
+For a generated weight scale pair, it uses `scale_s = 128` and
+`descale_s = 1/128`. Embedded scalar values take precedence.
 FP8 E4M3 output validation uses `rtol = 0.125` and `atol = 2^-9`.
 FP8 E5M2 output validation uses `rtol = 0.25` and `atol = 2^-16`.
 The FNUZ formats use half the corresponding absolute tolerance.
@@ -261,6 +268,10 @@ BF16 or FP16 output uses its ordinary dtype tolerance.
 cuDNN Frontend 1.33 uses `sdpa_fp8` for full FP8 graphs.
 The tool supplies a reciprocal probability scale pair when both ports
 are absent because the cuDNN binding requires both arguments.
+Full FP8 cuDNN graphs require scalar descales.
+The PyTorch path uses the final row maximum.
+cuDNN can use a running maximum across key tiles.
+For multiple tiles, the two paths can round weights to different FP8 values.
 The cuDNN runtime stores ragged tensors at the graph's element offsets.
 Validation copies only the valid rows of each ragged output.
 The half-precision `sdpa` builder can read FP8 K and V but has no descale

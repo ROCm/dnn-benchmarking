@@ -274,6 +274,7 @@ def _forward_dropout_form(dropout: SdpaDropout) -> Optional[str]:
 def _plan_sdpa_common(
     node: Dict[str, Any],
     allow_paged: bool = False,
+    fp8_scaling: bool = False,
 ) -> _SdpaPlan:
     _sdpa_unsupported_if_present(node, ("block_mask_tensor_uid",))
     operands = sdpa_operands(node)
@@ -298,6 +299,13 @@ def _plan_sdpa_common(
         raise ValueError(f"SDPA padding_mask rule: {e}") from e
 
     dropout = read_dropout(node)
+    if fp8_scaling and (
+        dropout.probability not in (None, 0.0)
+        or dropout.mask_uid is not None
+        or dropout.scale_uid is not None
+        or dropout.rng_dump_uid is not None
+    ):
+        raise UnsupportedGraphError("FP8 SDPA does not support dropout")
     dropout_form = _forward_dropout_form(dropout)
 
     mask_uid = _optional_uid(node, "attn_mask_tensor_uid")
@@ -1254,27 +1262,31 @@ def _fp8_attention(
     probability_dtype,
     scale_s,
     descale_s,
-    keep,
-    keep_scale,
     want_amax_s,
 ):
     outputs, stats, maxima = [], [], []
     row_bytes = q.shape[:-2].numel() * k_t.shape[-1] * 4
     for start, end in _row_blocks(int(q.shape[-2]), row_bytes):
         scores = _scores(q[..., start:end, :], k_t, mask_rows(start, end), scale)
-        lse = torch.logsumexp(scores, dim=-1, keepdim=True)
+        max_score = (
+            scores.amax(dim=-1, keepdim=True)
+            if scores.shape[-1]
+            else scores.new_full((*scores.shape[:-1], 1), -torch.inf)
+        )
         if sink is not None:
-            lse = torch.logaddexp(lse, sink)
-        probs = scores.sub_(lse.clamp(min=torch.finfo(torch.float32).min)).exp_()
-        if keep is not None:
-            probs.mul_(_rows(keep, start, end)).mul_(keep_scale)
-        if want_amax_s and probs.numel():
-            maxima.append(probs.abs().amax())
+            max_score = torch.maximum(max_score, sink)
+        shift = max_score.clamp(min=torch.finfo(scores.dtype).min)
+        weights = scores.sub_(shift).exp_()
+        normalizer = weights.sum(dim=-1, keepdim=True)
+        if sink is not None:
+            normalizer.add_((sink - shift).exp_())
+        if want_amax_s and weights.numel():
+            maxima.append(weights.amax())
         if probability_dtype is not None:
-            probs = _cast_fp8(probs.mul_(scale_s), probability_dtype).float()
-            probs.mul_(descale_s)
-        outputs.append(torch.matmul(probs, v))
-        stats.append(lse)
+            weights = _cast_fp8(weights.mul_(scale_s), probability_dtype).float()
+            weights.mul_(descale_s)
+        outputs.append(torch.matmul(weights, v).div_(normalizer.clamp_min(1)))
+        stats.append(max_score + normalizer.log())
     o, lse = (
         (outputs[0], stats[0])
         if len(outputs) == 1
@@ -1649,8 +1661,6 @@ def compile_sdpa(
     k_uid = _required_input_uid(node, "k_tensor_uid")
     v_uid = _required_input_uid(node, "v_tensor_uid")
     o_uid = _required_output_uid(node, "o_tensor_uid")
-    plan = _plan_sdpa_common(node, allow_paged=True)
-    is_causal = plan.is_causal
     operands = sdpa_operands(node)
     stats_uid = operands.stats
     tensors_json = tensors_by_uid(graph_json)
@@ -1673,24 +1683,25 @@ def compile_sdpa(
         or amax_o_uid is not None
         or bool(set(dtypes.values()) & FP8_SDPA_DTYPES)
     )
+    fp8_scaling = (
+        bool({"scale_s", "descale_s", "scale_o"} & fp8_inputs.keys())
+        or amax_s_uid is not None
+        or amax_o_uid is not None
+    )
+    plan = _plan_sdpa_common(
+        node, allow_paged=True, fp8_scaling=fp8_scaling
+    )
+    is_causal = plan.is_causal
     if fp8:
         output_name = dtypes.get(o_uid) or dtypes[q_uid]
         output_dtype = get_dtype(output_name).torch_dtype()
         probability_dtype = None
         if "scale_s" in fp8_inputs or "descale_s" in fp8_inputs:
-            probability_dtype = next(
-                (
-                    dtypes[uid]
-                    for uid in (q_uid, k_uid, v_uid)
-                    if dtypes[uid] in FP8_SDPA_DTYPES
-                ),
-                None,
-            )
-            if probability_dtype is None:
+            if dtypes.get(q_uid) not in FP8_SDPA_DTYPES:
                 raise UnsupportedGraphError(
-                    "FP8 SDPA probability scaling needs an FP8 operand"
+                    "FP8 SDPA probability scaling needs an FP8 query"
                 )
-            probability_dtype = get_dtype(probability_dtype).torch_dtype()
+            probability_dtype = get_dtype(dtypes[q_uid]).torch_dtype()
 
     is_paged = operands.is_paged
     is_varlen = not is_paged and has_varlen_source(node, tensors_json)
@@ -2072,15 +2083,35 @@ def compile_sdpa(
             _store_tensor(tensors, stats_uid, stats)
 
     def prepare_fp8(tensors, q, k, v):
-        scales = {
-            port: _scalar_value(tensors, uid, node) for port, uid in fp8_inputs.items()
-        }
+        scales = {}
+        for port in ("scale_s", "descale_s", "scale_o"):
+            if port in fp8_inputs:
+                factor = _tensor(tensors, fp8_inputs[port], node)
+                if factor.numel() != 1:
+                    raise UnsupportedGraphError(f"FP8 SDPA {port} must be scalar")
+                scales[port] = float(factor.item())
 
-        def descale(t, port):
-            t = t.float()
-            return t * scales[port] if port in scales else t
+        def descale(t, port, kv_heads=None):
+            data = t.float()
+            if port not in fp8_inputs:
+                return data
+            factor = _tensor(tensors, fp8_inputs[port], node).float()
+            if factor.numel() == 1:
+                factor = factor.reshape(())
+            else:
+                if is_paged and port != "descale_q":
+                    raise UnsupportedGraphError(f"Paged FP8 SDPA {port} must be scalar")
+                heads = t.shape[-3] if kv_heads is None else kv_heads
+                if t.ndim != 4 or factor.shape != (t.shape[0], heads, 1, 1):
+                    raise UnsupportedGraphError(
+                        f"FP8 SDPA {port} needs a scalar or [B, Hkv, 1, 1]"
+                    )
+                repeat = _sdpa_head_repeat(t.shape[1], heads, port)
+                if repeat != 1:
+                    factor = factor.repeat_interleave(repeat, dim=1)
+            return data * factor if data is t else data.mul_(factor)
 
-        q = descale(q, "descale_q")
+        q = descale(q, "descale_q", k.shape[-3])
         if is_paged:
             attention = prepare_paged(
                 tensors,
@@ -2120,6 +2151,19 @@ def compile_sdpa(
         maxima = []
 
         def attend(q_rows, k_t, vals, mask_rows, sink, scale):
+            if keep is not None:
+                row_bytes = q_rows.shape[:-2].numel() * k_t.shape[-1] * 4
+                return _dropout_attention(
+                    q_rows,
+                    k_t,
+                    vals,
+                    mask_rows,
+                    sink,
+                    scale,
+                    keep,
+                    keep_scale,
+                    _row_blocks(int(q_rows.shape[-2]), row_bytes),
+                )
             out, stats, amax = _fp8_attention(
                 q_rows,
                 k_t,
@@ -2130,8 +2174,6 @@ def compile_sdpa(
                 probability_dtype,
                 scales.get("scale_s", 1.0),
                 scales.get("descale_s", 1.0),
-                keep,
-                keep_scale,
                 amax_s_uid is not None,
             )
             maxima.extend(amax)
