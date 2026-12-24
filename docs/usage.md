@@ -612,11 +612,20 @@ changing the strides or the offset table.
 The PyTorch backward reference applies diagonal bounds to each batch's live
 query and key lengths.
 
+For layer normalization backward, cuDNN requires saved mean and inverse
+variance tensors. When both are present, epsilon does not affect the
+backward calculation. Graphs without saved statistics are not translated.
+The tensor shapes must agree with `normalized_dim_count`.
+
 ## PyTorch runtime
 
 `--runtime pytorch` runs each graph through PyTorch and gives one
 `runtime = "pytorch"` row per graph. It uses the same timed loop, output
 format and result schema as the hipDNN backend. It runs on ROCm and on CUDA.
+
+Layer normalization backward uses saved mean and inverse variance when both
+are present. Otherwise, it recomputes both statistics from the input and
+epsilon. When epsilon is absent, it uses `1e-5`.
 
 These options are hipDNN-only. With `--runtime pytorch` alone they stop the
 run with exit code 2: `--engine`, `--plugin-path`, `--validate pytorch`,

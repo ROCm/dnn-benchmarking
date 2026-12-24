@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
+from ....common.exceptions import UnsupportedGraphError
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
 
@@ -242,6 +243,102 @@ def compile_layernorm(
             _store_planned(tensors, int(mean_uid), mean.reshape(stat_shape), mean_shape)
         if inv_uid is not None:
             _store_planned(tensors, int(inv_uid), rstd.reshape(stat_shape), inv_shape)
+
+    return run
+
+
+@register_handler("LayernormBackwardAttributes")
+def compile_layernorm_backward(
+    node: Dict[str, Any],
+    graph_json: Dict[str, Any],
+) -> CompiledOp:
+    dy_uid = _required_input_uid(node, "dy_tensor_uid")
+    x_uid = _required_input_uid(node, "x_tensor_uid")
+    scale_uid = _required_input_uid(node, "scale_tensor_uid")
+    mean_uid = _optional_uid(node, "mean_tensor_uid")
+    inv_uid = _optional_uid(node, "inv_variance_tensor_uid")
+    epsilon_uid = _optional_uid(node, "epsilon_tensor_uid")
+    dx_uid = _required_output_uid(node, "dx_tensor_uid")
+    dscale_uid = _required_output_uid(node, "dscale_tensor_uid")
+    dbias_uid = _required_output_uid(node, "dbias_tensor_uid")
+    if (mean_uid is None) != (inv_uid is None):
+        raise UnsupportedGraphError("LayerNorm backward requires both saved statistics")
+
+    count = _node_param(node, "normalized_dim_count", 0)
+    if type(count) is not int or count < 0:
+        raise UnsupportedGraphError("Invalid LayerNorm normalized_dim_count")
+    dx_shape = _tensor_shape(graph_json, dx_uid)
+    dscale_shape = _tensor_shape(graph_json, dscale_uid)
+    dbias_shape = _tensor_shape(graph_json, dbias_uid)
+
+    def run(tensors: Dict[int, torch.Tensor]) -> None:
+        x = _tensor(tensors, x_uid, node)
+        dy = _tensor(tensors, dy_uid, node)
+        scale = _tensor(tensors, scale_uid, node)
+        normalized_count = count or _infer_trailing_normalized_count(x, scale)
+        if normalized_count > x.ndim or dy.shape != x.shape:
+            raise UnsupportedGraphError("Invalid LayerNorm backward input shapes")
+        normalized_shape = tuple(x.shape[-normalized_count:])
+        batch_shape = tuple(x.shape[:-normalized_count])
+        stat_shape = batch_shape + (1,) * normalized_count
+        padded_scale_shape = (1,) * len(batch_shape) + normalized_shape
+        if tuple(scale.shape) not in (normalized_shape, padded_scale_shape):
+            raise UnsupportedGraphError("Invalid LayerNorm backward scale shape")
+        if dx_shape is not None and dx_shape != tuple(x.shape):
+            raise UnsupportedGraphError("Invalid LayerNorm backward dx shape")
+        if any(
+            shape is not None and shape != tuple(scale.shape)
+            for shape in (dscale_shape, dbias_shape)
+        ):
+            raise UnsupportedGraphError(
+                "Invalid LayerNorm backward affine output shape"
+            )
+        x_float = x.to(dtype=torch.float32)
+        dy_float = dy.to(dtype=torch.float32)
+        axes = tuple(range(x.ndim - normalized_count, x.ndim))
+        if mean_uid is not None:
+            mean = _require_fp32_stat(
+                _tensor(tensors, mean_uid, node), "LayerNorm mean"
+            )
+            inv = _require_fp32_stat(
+                _tensor(tensors, inv_uid, node), "LayerNorm inverse variance"
+            )
+            if (
+                tuple(mean.shape) not in (batch_shape, stat_shape)
+                or mean.shape != inv.shape
+            ):
+                raise UnsupportedGraphError(
+                    "Invalid LayerNorm backward statistic shapes"
+                )
+            mean = mean.reshape(stat_shape)
+            inv = inv.reshape(stat_shape)
+        else:
+            epsilon = (
+                _scalar_value(tensors, epsilon_uid, node)
+                if epsilon_uid is not None
+                else 1e-5
+            )
+            variance, mean = torch.var_mean(
+                x_float, dim=axes, unbiased=False, keepdim=True
+            )
+            inv = torch.rsqrt(variance + epsilon)
+        normalized = (x_float - mean) * inv
+        weighted = dy_float * scale.reshape(padded_scale_shape).to(dtype=torch.float32)
+        dx = inv * (
+            weighted
+            - weighted.mean(dim=axes, keepdim=True)
+            - normalized * (weighted * normalized).mean(dim=axes, keepdim=True)
+        )
+        batch_axes = tuple(range(len(batch_shape)))
+        dscale = (
+            (dy_float * normalized).sum(dim=batch_axes)
+            if batch_axes
+            else dy_float * normalized
+        )
+        dbias = dy_float.sum(dim=batch_axes) if batch_axes else dy_float
+        _store_planned(tensors, dx_uid, dx.to(dtype=x.dtype), dx_shape)
+        _store_planned(tensors, dscale_uid, dscale.to(dtype=scale.dtype), dscale_shape)
+        _store_planned(tensors, dbias_uid, dbias.to(dtype=scale.dtype), dbias_shape)
 
     return run
 

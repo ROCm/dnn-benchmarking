@@ -302,6 +302,12 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
         raise UnsupportedGraphError(
             f"cuDNN cannot translate operation {kind}"
         ) from None
+    if op == "layernorm_backward":
+        if ins.get("mean") is None or ins.get("inv_variance") is None:
+            raise UnsupportedGraphError(
+                "cuDNN LayerNorm backward requires saved mean and inverse variance"
+            )
+        ins.pop("epsilon", None)
     args = _args(ins, input_ports, tensors, kind)
     kwargs = {}
     if input_ports.endswith(" peer_stats"):
@@ -345,6 +351,8 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
         # the scale has the same rank and describes exactly those axes.
         count = p.pop("normalized_dim_count", None)
         x, scale = args[:2] if op == "layernorm" else args[1:3]
+        if x is None:
+            raise UnsupportedGraphError("cuDNN LayerNorm requires an input tensor")
         # FlatBuffers defaults to zero when the axes are inferred.
         if count is not None and (
             type(count) is not int or not 0 <= count <= len(x.dim)
@@ -358,6 +366,18 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
                 raise UnsupportedGraphError(
                     "cuDNN LayerNorm cannot express the requested normalized axes without changing tensor layout"
                 )
+        if op == "layernorm_backward":
+            dy, _, _, mean, inv = args
+            if dy is None or x is None or scale is None or list(dy.dim) != list(x.dim):
+                raise UnsupportedGraphError(
+                    "Invalid cuDNN LayerNorm backward input shapes"
+                )
+            if count:
+                stat_shape = list(x.dim[:-count]) + [1] * count
+                if list(mean.dim) != stat_shape or list(inv.dim) != stat_shape:
+                    raise UnsupportedGraphError(
+                        "Invalid cuDNN LayerNorm backward statistic shapes"
+                    )
     if op in ("rmsnorm", "layernorm"):
         phase = p.pop("forward_phase", None)
         if type(phase) is int:
