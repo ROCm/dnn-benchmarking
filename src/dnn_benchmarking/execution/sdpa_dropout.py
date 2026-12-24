@@ -171,10 +171,12 @@ def _tensor_uids(entries):
 
 
 @contextmanager
-def rng_dump_pass(make_buffers, inputs, dump_uids, execute):
+def rng_dump_pass(make_buffers, inputs, dump_uids, execute, *, prepare=None):
     with make_buffers() as buffers:
         buffers.allocate_all()
         buffers.load_input_data(inputs)
+        if prepare is not None:
+            prepare(buffers)
         buffers.zero_outputs(nan_uids=dump_uids)
         execute(buffers)
         yield buffers

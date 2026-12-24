@@ -819,15 +819,22 @@ float32 and calculates `keep = 1 - p` in double precision.
 2. The count of ones must satisfy
    `|ones - keep*n| <= quantization + 6*sqrt(keep*(1-keep)*n) + 1`.
    The last two terms allow six standard deviations and one element.
-   For `p > 0`, `quantization = n / 256` for all runtimes.
-   Some engines use an 8-bit keep threshold, which can shift the keep rate
-   by up to `1 / 256`. For `p = 0`, the quantization allowance is zero.
-   An empty dump passes.
+   For `p > 0`, only cuDNN gets `quantization = n / 256`.
+   An 8-bit threshold can shift the keep rate by up to `1 / 256`.
+   hipDNN uses a 32-bit Philox threshold and gets no 8-bit allowance.
+   The quantization allowance is zero for `p = 0`. An empty dump passes.
 
 The tool fills the dump with NaN before the validation run. An engine that
 does not write the dump thus fails step 1, for all `n` and `p`. Without the
 fill, a dump of zeros can pass step 2 when `n` is small and `p` is high. An
 example is `p = 0.9` and `n = 256`.
+
+For a tuned hipDNN plan, a graph copy with a new `rng_dump` can select a
+different kernel. The tool lets the copy finish its search before it
+records the dispatched kernel names. If the names do not match the timed
+plan, or if either trace has no kernel names, validation marks the tuned
+plan `unchecked`. If the names match, the tool fills the dump with NaN
+and runs the selected plan again.
 
 The tool does not make the Philox stream again from `seed` and `offset`.
 The hipDNN references do not make it either: they decline a Philox graph
@@ -846,11 +853,21 @@ Its outputs are then about `p` too small, relative to the reference. Such an
 engine passes when `p` is below about the relative tolerance of the output
 data type. That tolerance is 0.03 for bf16 and 0.001 for fp16.
 
-For a FLOAT log-sum-exp (`stats`) output, validation uses the Q and K data
-types to set the tolerance. If Q or K is bf16, it uses the bf16 tolerance.
-Otherwise, if Q or K is fp16, it uses the fp16 tolerance. Other inputs
-leave the FLOAT tolerance unchanged. Explicit `--rtol` and `--atol` values
-take precedence.
+For a FLOAT log-sum-exp (`stats`) output, validation uses an absolute
+tolerance of `0.004` and no relative tolerance if Q or K is bf16.
+Otherwise, if Q or K is fp16, it uses the fp16 tolerance.
+Other inputs leave the FLOAT tolerance unchanged.
+Explicit `--rtol` and `--atol` values take precedence.
+
+The bf16 tolerance covers the measured effect of rounding the QK product
+to bf16 before the scale. The test used PyTorch 2.16.0 on CPU with seed 0
+and 256 normal query vectors of size 128 per case. It used 64, 128, 256,
+512, 1024, 2048 and 4096 keys and a scale of `1/sqrt(128)`.
+Each path used the same bf16 input values. The maximum absolute error
+against float64 log-sum-exp was `0.0031372501780628781` with bf16 products
+and `8.1886564018418539e-7` with float32 products. Both used float32 for
+the scale and log-sum-exp. With equal scores, losing the last 1/64 of
+the keys changes log-sum-exp by about `0.01575`.
 
 ## Parity with other harnesses
 

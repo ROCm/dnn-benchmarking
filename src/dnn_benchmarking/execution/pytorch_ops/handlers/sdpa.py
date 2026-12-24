@@ -2488,15 +2488,15 @@ def _sdpa_gradients(
         stats_block = _rows(stats, start, end)
         probs = scores.sub_(stats_block).exp_()
         row_dot = (do_block * o_f[..., start:end, :]).sum(dim=-1, keepdim=True)
+        if dsink is not None:
+            sink_grad = (sink_logits - stats_block).exp_().mul_(row_dot)
+            dsink.sub_(sink_grad.sum(dim=(0, 2, 3)))
         d_scores = torch.matmul(do_block, v_f.transpose(-2, -1))
         keep_block = None
         if keep is not None:
             keep_block = _rows(keep, start, end)
             d_scores.mul_(keep_block)
             row_dot.mul_(scale_inv)
-        if dsink is not None:
-            sink_grad = (sink_logits - stats_block).exp_().mul_(row_dot)
-            dsink.sub_(sink_grad.sum(dim=(0, 2, 3)), alpha=keep_scale)
         d_scores.sub_(row_dot).mul_(probs).mul_(keep_scale)
         if dbias is not None:
             _add_dbias_rows(dbias, d_scores, start, end)

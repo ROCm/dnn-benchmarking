@@ -80,8 +80,10 @@ def tolerance_for(config: SuiteConfig, tensor_info: TensorInfo) -> Tuple[float, 
     """``--rtol/--atol`` when given, else the op and dtype default for this
     output (``OP_TOLERANCES``, then ``TOLERANCES``)."""
     name = tensor_info.dtype.name
-    if name == "float" and tensor_info.sdpa_stats_input_dtype is not None:
-        name = tensor_info.sdpa_stats_input_dtype
+    if name == "float" and tensor_info.sdpa_stats_input_dtype == "bfloat16":
+        return config.validation.tolerance_override or (0.0, 4e-3)
+    if name == "float" and tensor_info.sdpa_stats_input_dtype == "half":
+        name = "half"
     return (
         config.validation.tolerance_override
         or OP_TOLERANCES.get((tensor_info.producer, name))
@@ -116,7 +118,7 @@ _RNG_DUMP_CHUNK = 1 << 22
 
 
 def check_rng_dump(
-    values: np.ndarray, p: float, config: SuiteConfig
+    values: np.ndarray, p: float, config: SuiteConfig, *, runtime: str
 ) -> Optional[CorrectnessResult]:
     """Check an engine's ``rng_dump``.
 
@@ -124,10 +126,9 @@ def check_rng_dump(
     must be in [0, 1), the range the reference accepts. Then every value
     must be 0.0 or 1.0 (-0.0 is 0; NaN fails). Then the count of ones must
     be within ``quantization + 6 * sqrt(keep * (1 - keep) * n) + 1`` of
-    ``keep * n``. The quantization allowance is ``n / 256`` for ``p > 0``
-    and zero for ``p == 0``. Compute ``keep = 1 - p`` in double precision
-    after rounding ``p`` to float32. Compare counts to preserve the
-    one-element allowance at rounding edges. An empty dump passes.
+    ``keep * n``. Only cuDNN with ``p > 0`` gets the ``n / 256`` allowance.
+    Round ``p`` to float32, then compute ``keep = 1 - p`` in double precision.
+    Compare counts to preserve the one-element allowance. An empty dump passes.
     """
     if not 0.0 <= p < 1.0:  # NaN fails too.
         return mismatch(
@@ -153,7 +154,7 @@ def check_rng_dump(
         return None
 
     keep = 1.0 - float(np.float32(p))
-    quantization = n / 256.0 if p > 0.0 else 0.0
+    quantization = n / 256.0 if runtime == "cudnn" and p > 0.0 else 0.0
     bound = quantization + 6.0 * math.sqrt(keep * (1.0 - keep) * n) + 1.0
     if abs(ones - keep * n) > bound:
         return mismatch(

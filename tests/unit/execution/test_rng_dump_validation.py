@@ -63,16 +63,18 @@ def plans(monkeypatch, tmp_path):
     child = False
     fault = None
 
-    def launch(graph, tensors, engine, knobs):
+    def launch(graph, tensors, engine, knobs, *, searching=False):
         dumps = find_rng_dumps(graph)
         calls.append((child, engine, knobs, bool(dumps), set(tensors)))
         if not dumps:
             return
         (dump,) = dumps
-        assert torch.isnan(tensors[dump.uid]).all()
         pattern = np.indices((1, 4, 3, 8)).sum(axis=0) % 2
         if child:
             pattern = 1 - pattern
+        if searching:
+            tensors[dump.uid].copy_(torch.from_numpy(pattern))
+            return
         q, k, v = (tensors[u].numpy().astype(np.float64) for u in (1, 2, 3))
         k, v = (np.repeat(t, 2, axis=1) for t in (k, v))
         scores = q @ k.swapaxes(-1, -2) / np.sqrt(8.0)
@@ -109,19 +111,40 @@ def plans(monkeypatch, tmp_path):
                 raise UnsupportedGraphError("rng_dump is unsupported")
             self.engine_id = engine_id
             self.knobs = knobs
+            self.search_pending = bool(
+                knobs
+                and knobs.get(oracle.BENCHMARKING_KNOB)
+                and find_rng_dumps(self.graph)
+            )
 
         def engine_knob_ids(self, engine_id):
             return [oracle.BENCHMARKING_KNOB]
 
         def execute_once(self, handle, tensors):
-            launch(self.graph, tensors, self.engine_id, self.knobs)
+            launch(
+                self.graph,
+                tensors,
+                self.engine_id,
+                self.knobs,
+                searching=self.search_pending,
+            )
+            self.search_pending = False
 
         def benchmark(self, handle, tensors):
             self.execute_once(handle, tensors)
             return _measurement()
 
         def capture_dispatch(self, handle, pack):
-            return {"kernels": ["hipdnn"]}
+            kernels = ["hipdnn"]
+            if child and find_rng_dumps(self.graph):
+                if self.search_pending:
+                    kernels = ["candidate", "hipdnn"]
+                elif fault == "kernel":
+                    kernels = ["different"]
+                elif fault == "trace":
+                    kernels = []
+                self.execute_once(handle, pack)
+            return {"kernels": kernels}
 
     class CudaGraph:
         _plan_index = 0
@@ -277,12 +300,24 @@ def test_only_validation_replay_gets_the_dump_and_sets_the_verdict(
     assert not find_rng_dumps(graph)
     for tuned in (False, True):
         run_calls = [call for call in calls if call[0] == tuned]
-        assert len(run_calls) >= 2
-        for _, _, _, dump, uids in run_calls[:-1]:
+        first_dump = next(i for i, call in enumerate(run_calls) if call[3])
+        assert first_dump > 0
+        for _, _, _, dump, uids in run_calls[:first_dump]:
             assert not dump and uids == original_uids
-        _, selected, knobs, dump, uids = run_calls[-1]
-        assert dump and uids > original_uids and len(uids - original_uids) == 1
-        assert (selected, knobs) == run_calls[-2][1:3]
+        for _, selected, knobs, dump, uids in run_calls[first_dump:]:
+            assert dump and uids > original_uids and len(uids - original_uids) == 1
+            assert (selected, knobs) == run_calls[first_dump - 1][1:3]
+
+
+@pytest.mark.parametrize("fault", ["kernel", "trace"])
+def test_tuned_hipdnn_replay_without_matching_trace_is_unchecked(plans, fault):
+    result, _ = plans("hipdnn", _graph(), fault)
+    (row,) = result.results
+
+    assert row.verdict == "passed"
+    assert row.oracle is not None, row.oracle_error
+    assert row.oracle.gpu_kernel_stats is not None
+    assert row.oracle.correctness.tolerance_match is None
 
 
 @pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])

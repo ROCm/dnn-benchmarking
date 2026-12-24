@@ -238,8 +238,8 @@ For each engine row, after the timed loop:
    outputs and runs the engine one more time.
 2. The tool checks that each dump value is 0 or 1. The count of ones must
    be within six standard deviations of `(1 - dropout_probability) * n`,
-   plus one element (`n` is the dump size). For nonzero dropout, all
-   runtimes also get an allowance of `n / 256` for 8-bit keep thresholds.
+   plus one element (`n` is the dump size). For nonzero dropout, only
+   cuDNN gets an allowance of `n / 256` for its 8-bit keep threshold.
    The quantization allowance is zero when dropout is disabled.
    A dump that the engine did not write still holds NaN, so it fails.
    A dump that fails the check fails the row.
@@ -264,8 +264,10 @@ A graph that specifies `rng_dump` writes it in each timed launch. Only
 these timings include the dump write.
 
 With `--oracle`, the tuned child uses the same rule: it adds a missing dump
-only after timing. The tool checks the tuned plan's dump and uses it to
-grade the tuned outputs.
+only after timing. For hipDNN, it marks validation `unchecked` if the
+copy's kernel names do not match the timed plan, or if it cannot record
+the names. Otherwise, the tool uses the tuned plan's dump to grade the
+tuned outputs.
 
 If the tool cannot add a dense dump, the row gets `unchecked`. This occurs
 for ragged or variable-length attention. A plan that does not support the

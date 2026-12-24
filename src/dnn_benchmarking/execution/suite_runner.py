@@ -1108,7 +1108,7 @@ def _add_hipdnn_oracle(
             engine_id=engine_id,
             plugin_path=plugin_path,
             config=ctx.config,
-            validate_philox=_tuned_philox_validator(ctx),
+            validate_philox=_tuned_philox_validator(ctx, row.runtime),
             reference_outputs=ctx.reference_outputs,
             host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
             **oracle_kwargs,
@@ -1151,7 +1151,9 @@ def _validate_row(
                 if validation_pass is None:
                     raise UnsupportedGraphError(f"{row.runtime} cannot add rng_dump")
                 with validation_pass() as outputs:
-                    row.ootb.correctness = _check_philox_outputs(ctx, outputs)
+                    row.ootb.correctness = _check_philox_outputs(
+                        ctx, outputs, row.runtime
+                    )
             except UnsupportedGraphError as e:
                 row.ootb.correctness = unchecked(config, f"validation skipped: {e}")
             except Exception as e:
@@ -1160,7 +1162,7 @@ def _validate_row(
         if execute_once is not None:
             bm.zero_outputs(nan_uids=ctx.dump_uids)
             execute_once()
-        row.ootb.correctness = _check_philox_outputs(ctx, bm)
+        row.ootb.correctness = _check_philox_outputs(ctx, bm, row.runtime)
     elif ctx.reference_outputs is not None:
         if execute_once is not None:
             bm.zero_outputs()
@@ -1179,7 +1181,7 @@ def _validate_row(
 
 
 def _tuned_philox_validator(
-    ctx: _GraphContext,
+    ctx: _GraphContext, runtime: str
 ) -> Optional[Callable[[Any], CorrectnessResult]]:
     config = ctx.config
     if (
@@ -1189,7 +1191,7 @@ def _tuned_philox_validator(
         and ctx.validation_skip_reason is None
         and _rng_dump_skip_reason(ctx) is None
     ):
-        return lambda outputs: _check_philox_outputs(ctx, outputs)
+        return lambda outputs: _check_philox_outputs(ctx, outputs, runtime)
     return None
 
 
@@ -1210,7 +1212,9 @@ def _rng_dump_skip_reason(ctx: _GraphContext) -> Optional[str]:
     return reason
 
 
-def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult:
+def _check_philox_outputs(
+    ctx: _GraphContext, outputs: Any, runtime: str
+) -> CorrectnessResult:
     """Grade the outputs of one plan of a Philox graph against its own dump.
 
     ``outputs`` has ``get_output_data`` and ``get_output_tensor``: the row's
@@ -1226,7 +1230,7 @@ def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult
             return mismatch(
                 config, f"rng_dump output (tensor UID {spec.uid}) is missing"
             )
-        bad_dump = check_rng_dump(dump, spec.probability, config)
+        bad_dump = check_rng_dump(dump, spec.probability, config, runtime=runtime)
         if bad_dump is not None:
             return bad_dump
         dumps[spec.uid] = dump
@@ -2107,7 +2111,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                     row=row,
                     graph_path=ctx.graph_path,
                     config=config,
-                    validate_philox=_tuned_philox_validator(ctx),
+                    validate_philox=_tuned_philox_validator(ctx, row.runtime),
                     rotate_count=row.ootb.timing.rotated_buffers,
                     reference_outputs=ctx.reference_outputs,
                     input_spec_path=ctx.child_input_spec(),

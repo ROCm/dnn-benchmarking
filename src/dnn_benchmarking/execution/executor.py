@@ -10,7 +10,7 @@ from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from ..config.benchmark_config import TimingPolicy
 from ..reporting.suite_results import engine_id_hex
 from .knob_sweep import validate_knobs_strict
-from .pytorch_dispatch import capture_plan_kernels
+from .pytorch_dispatch import capture_plan_kernels, try_capture_dispatch
 from .sdpa_dropout import rng_dump_pass
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
 
@@ -444,15 +444,43 @@ class Executor:
 
 
 def hipdnn_rng_dump_pass(
-    graph, infos, inputs, dump_uids, policy, handle, engine_id, knobs, device
+    graph,
+    infos,
+    inputs,
+    dump_uids,
+    policy,
+    handle,
+    engine_id,
+    knobs,
+    device,
+    *,
+    expected_kernels: Optional[Sequence[str]] = None,
 ):
     from .buffer_manager import BufferManager
 
     executor = Executor(json.dumps(graph), policy)
     executor.prepare(handle, engine_id=engine_id, knobs=knobs)
+
+    def verify_winner(buffers):
+        buffers.zero_outputs()
+        pack = buffers.create_variant_pack()
+        executor.execute_once(handle, pack)
+        dispatch, warning = try_capture_dispatch(
+            lambda: executor.capture_dispatch(handle, pack)
+        )
+        if warning is not None:
+            raise UnsupportedGraphError(
+                f"cannot identify the Philox replay kernel: {warning}"
+            )
+        if dispatch["kernels"] != expected_kernels:
+            raise UnsupportedGraphError(
+                "Philox replay did not dispatch the timed kernels"
+            )
+
     return rng_dump_pass(
         lambda: BufferManager(infos, device=device),
         inputs,
         dump_uids,
         lambda buffers: executor.execute_once(handle, buffers.create_variant_pack()),
+        prepare=verify_winner if expected_kernels is not None else None,
     )

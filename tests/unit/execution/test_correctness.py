@@ -198,7 +198,7 @@ def test_explicit_tolerance_wins_over_the_sdpa_backward_default():
 @pytest.mark.parametrize(
     "dtype, expected",
     [
-        ("BFLOAT16", (3e-2, 1e-3)),
+        ("BFLOAT16", (0.0, 4e-3)),
         ("HALF", (1e-3, 1e-3)),
         ("FLOAT", (1e-5, 1e-6)),
     ],
@@ -234,6 +234,29 @@ def test_float_sdpa_stats_tolerance_follows_q_or_k(
     assert result.tolerance_match is (dtype != "FLOAT" and use_operand_tolerance)
     strict = check_correctness(bm, [stats], ref, "pytorch", _config(1e-5, 1e-6))
     assert strict.tolerance_match is False
+
+
+@pytest.mark.parametrize(
+    "actual,passes",
+    [
+        (np.log(4096) - 0.00314, True),
+        (np.log(4096) - 0.00401, False),
+        (np.log(4096 - 64), False),
+    ],
+    ids=["measured-roundoff", "above-tolerance", "missing-one-in-64"],
+)
+def test_bf16_sdpa_stats_reject_missing_keys_and_excess_error(actual, passes):
+    graph = sdpa_graph(b=1, hq=1, hkv=1, s=1, s_kv=4096, d=8, dtype="BFLOAT16")
+    graph["tensors"].append(bshd_tensor(5, "stats", 1, 1, 1, 1, "FLOAT"))
+    graph["nodes"][0]["outputs"]["stats_tensor_uid"] = 5
+    infos = GraphLoader().extract_tensor_info(graph)
+    stats = resolve_varlen_layouts(infos, graph, {})[-1]
+    ref = {5: _ref([np.log(4096)])}
+    bm = _HostBM({5: np.array([actual], dtype=np.float32)})
+
+    c = check_correctness(bm, [stats], ref, "pytorch", _config())
+
+    assert c.tolerance_match is passes
 
 
 def test_aggregates_over_outputs_and_names_the_failing_output():
@@ -416,7 +439,7 @@ def test_rng_dump_rejects_values_outside_0_1(value, passes):
     values.reshape(-1)[437] = value
     values.reshape(-1)[800] = value
 
-    c = check_rng_dump(values, _P, _config())
+    c = check_rng_dump(values, _P, _config(), runtime="hipdnn")
 
     if passes:
         assert c is None
@@ -431,10 +454,10 @@ def test_rng_dump_rejects_values_outside_0_1(value, passes):
         (_N, 900, True),
         (_N, 100, False),
         (_N, 500, False),
-        (_N, 839, True),
-        (_N, 838, False),
-        (_N, 961, True),
-        (_N, 962, False),
+        (_N, 843, True),
+        (_N, 842, False),
+        (_N, 957, True),
+        (_N, 958, False),
         (0, 0, True),
     ],
     ids=[
@@ -449,7 +472,7 @@ def test_rng_dump_rejects_values_outside_0_1(value, passes):
     ],
 )
 def test_rng_dump_keep_rate_bound(n, ones, passes):
-    c = check_rng_dump(_dump(ones, n), _P, _config())
+    c = check_rng_dump(_dump(ones, n), _P, _config(), runtime="hipdnn")
 
     if passes:
         assert c is None
@@ -457,10 +480,20 @@ def test_rng_dump_keep_rate_bound(n, ones, passes):
         assert c is not None and c.explicitly_failed
 
 
-@pytest.mark.parametrize("rate", [230 / 256, 0.898756])
-def test_rng_dump_accepts_quantized_keep_rate_at_large_dump_size(rate):
+def test_hipdnn_rng_dump_rejects_all_ones_at_small_nonzero_probability():
+    values = np.ones(4_000_000, np.float32)
+    c = check_rng_dump(values, 1 / 256, _config(), runtime="hipdnn")
+    assert c is not None and c.explicitly_failed
+
+
+def test_rng_dump_keep_rate_allows_eight_bit_quantization_only_for_cudnn():
     n = 4_000_000
-    assert check_rng_dump(_dump(round(rate * n), n), _P, _config()) is None
+    drift = _dump(round(0.896 * n), n)
+    c = check_rng_dump(drift, _P, _config(), runtime="hipdnn")
+    assert c is not None and c.explicitly_failed
+    assert check_rng_dump(drift, _P, _config(), runtime="cudnn") is None
+    quantized = _dump(230 * (n // 256), n)
+    assert check_rng_dump(quantized, _P, _config(), runtime="cudnn") is None
 
 
 @settings(max_examples=20, derandomize=True)
@@ -468,9 +501,12 @@ def test_rng_dump_accepts_quantized_keep_rate_at_large_dump_size(rate):
 def test_rng_dump_accepts_eight_bit_rounding_but_rejects_extra_bias(steps, direction):
     n = 1 << 20
     keep = (steps + direction * 7 / 8) / 256
-    assert check_rng_dump(_dump(steps * (n // 256), n), 1 - keep, _config()) is None
+    values = _dump(steps * (n // 256), n)
+    assert check_rng_dump(values, 1 - keep, _config(), runtime="cudnn") is None
     biased_steps = steps - 2 * direction
-    result = check_rng_dump(_dump(biased_steps * (n // 256), n), 1 - keep, _config())
+    result = check_rng_dump(
+        _dump(biased_steps * (n // 256), n), 1 - keep, _config(), runtime="cudnn"
+    )
     assert result is not None and result.explicitly_failed
 
 
@@ -478,13 +514,13 @@ def test_rng_dump_accepts_eight_bit_rounding_but_rejects_extra_bias(steps, direc
 def test_rng_dump_rejects_swapped_dropout_and_keep_rates(steps, rate_is_high):
     n = 4096
     p = (256 - steps if rate_is_high else steps) / 256
-    result = check_rng_dump(_dump(round(p * n), n), p, _config())
+    result = check_rng_dump(_dump(round(p * n), n), p, _config(), runtime="hipdnn")
     assert result is not None and result.explicitly_failed
 
 
 @given(n=st.integers(256, 4096), zeros=st.integers(0, 8))
 def test_rng_dump_at_p_zero_allows_only_one_zero(n, zeros):
-    result = check_rng_dump(_dump(n - zeros, n), 0.0, _config())
+    result = check_rng_dump(_dump(n - zeros, n), 0.0, _config(), runtime="hipdnn")
     if zeros <= 1:
         assert result is None
     else:
@@ -495,7 +531,7 @@ def test_rng_dump_at_p_zero_allows_only_one_zero(n, zeros):
 def test_rng_dump_rejects_nonbinary_values_at_a_valid_keep_rate(index, value):
     values = _dump(900, _N)
     values.reshape(-1)[index] = value
-    result = check_rng_dump(values, _P, _config())
+    result = check_rng_dump(values, _P, _config(), runtime="hipdnn")
     assert result is not None and result.explicitly_failed
 
 
@@ -504,7 +540,7 @@ def test_rng_dump_all_zero_at_p_zero_fails(n, passes):
     """At p = 0 the count-form bound is exactly 1, so an all-zero dump
     passes only at n = 1. hipDNN's own rate form allows the same single
     element in real arithmetic, but rounds it away at larger n."""
-    c = check_rng_dump(_dump(0, n), 0.0, _config())
+    c = check_rng_dump(_dump(0, n), 0.0, _config(), runtime="hipdnn")
 
     if passes:
         assert c is None
@@ -517,13 +553,13 @@ def test_rng_dump_one_zero_at_p_zero_passes(n):
     """At p = 0 the count bound is exact (``abs(ones - n) <= 1``), so one
     zero in an all-ones dump passes. A rate comparison instead rounds one
     ULP past the bound and rejects it for most n, including these five."""
-    c = check_rng_dump(_dump(n - 1, n), 0.0, _config())
+    c = check_rng_dump(_dump(n - 1, n), 0.0, _config(), runtime="hipdnn")
     assert c is None
 
 
 @pytest.mark.parametrize("n", [3, 7, 42, 81, 100])
 def test_rng_dump_two_zeros_at_p_zero_fails(n):
-    c = check_rng_dump(_dump(n - 2, n), 0.0, _config())
+    c = check_rng_dump(_dump(n - 2, n), 0.0, _config(), runtime="hipdnn")
     assert c is not None and c.explicitly_failed
 
 
@@ -531,7 +567,7 @@ def test_rng_dump_two_zeros_at_p_zero_fails(n):
 def test_rng_dump_with_probability_outside_0_1_fails(p):
     """The handler accepts p in [0, 1) only. The dump check fails such a row
     by its probability, whatever the dump holds."""
-    c = check_rng_dump(_dump(0, _N), p, _config())
+    c = check_rng_dump(_dump(0, _N), p, _config(), runtime="hipdnn")
 
     assert c is not None and c.explicitly_failed
     assert "dropout_probability" in c.error_message

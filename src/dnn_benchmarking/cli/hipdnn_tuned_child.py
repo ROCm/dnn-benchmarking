@@ -199,6 +199,9 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
     if dump_graph is not None:
         del executor
         try:
+            kernels = dispatch and dispatch["kernels"]
+            if not kernels:
+                raise UnsupportedGraphError("cannot identify the timed Philox kernel")
             with hipdnn_rng_dump_pass(
                 dump_graph.graph,
                 [*tensor_infos, *dump_graph.outputs],
@@ -209,6 +212,7 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
                 args.engine,
                 knobs,
                 device,
+                expected_kernels=kernels,
             ) as buffers:
                 save_outputs(args.out_dir, buffers)
         except UnsupportedGraphError as e:
