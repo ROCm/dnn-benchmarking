@@ -41,6 +41,7 @@ from ..common.exceptions import (
     UnsupportedGraphError,
     is_gpu_context_fault,
 )
+from ..common.work_dir import benchmarks_kernels
 from ..config.benchmark_config import (
     AiterRows,
     EngineSelection,
@@ -100,6 +101,7 @@ from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRe
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import (
+    BENCHMARKING_KNOB,
     TunedWorkerPool,
     run_cudnn_tuned,
     run_hipdnn_tuned,
@@ -1050,6 +1052,10 @@ def run_single_provider_engine(
                 )
         if ctx.rng_dump_graph is not None:
             del executor
+            expected_kernels = None
+            knob_benchmarking = (row.knobs or {}).get(BENCHMARKING_KNOB) == 1
+            if knob_benchmarking or benchmarks_kernels(config.autotune):
+                expected_kernels = (row.ootb.dispatch or {}).get("kernels") or ()
             _validate_row(
                 row,
                 ctx,
@@ -1064,6 +1070,7 @@ def run_single_provider_engine(
                     engine_id,
                     row.knobs,
                     buf_dev,
+                    expected_kernels=expected_kernels,
                 ),
             )
     except ReferenceDeviceFault:

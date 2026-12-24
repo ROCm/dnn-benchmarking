@@ -4,6 +4,7 @@
 """hipDNN graph build and timed execution."""
 
 import json
+import re
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
@@ -22,6 +23,7 @@ GRAPH_CAPTURE_NOT_ADVERTISED = (
 GRAPH_CAPTURE_QUERY_FAILED_PREFIX = (
     "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include host launch gaps"
 )
+_FLYDSL_RNG_DUMP_WRITER = re.compile(r"sdpa_dropout_mask_kernel(?:_[0-9]+)?")
 
 
 def is_graph_capture_opt_out(reason: Optional[str]) -> bool:
@@ -443,6 +445,12 @@ class Executor:
         return self._workspace_size
 
 
+def _replay_kernel_names(kernels: Sequence[str]) -> tuple[str, ...]:
+    return tuple(
+        name for name in kernels if not _FLYDSL_RNG_DUMP_WRITER.fullmatch(name)
+    )
+
+
 def hipdnn_rng_dump_pass(
     graph,
     infos,
@@ -458,6 +466,11 @@ def hipdnn_rng_dump_pass(
 ):
     from .buffer_manager import BufferManager
 
+    if expected_kernels is not None:
+        expected_kernels = _replay_kernel_names(expected_kernels)
+        if not expected_kernels:
+            raise UnsupportedGraphError("cannot identify the timed Philox kernel")
+
     executor = Executor(json.dumps(graph), policy)
     executor.prepare(handle, engine_id=engine_id, knobs=knobs)
 
@@ -472,7 +485,7 @@ def hipdnn_rng_dump_pass(
             raise UnsupportedGraphError(
                 f"cannot identify the Philox replay kernel: {warning}"
             )
-        if dispatch["kernels"] != expected_kernels:
+        if _replay_kernel_names(dispatch["kernels"]) != expected_kernels:
             raise UnsupportedGraphError(
                 "Philox replay did not dispatch the timed kernels"
             )

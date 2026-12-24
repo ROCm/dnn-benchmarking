@@ -11,6 +11,7 @@ import pytest
 from dnn_benchmarking.cli import cudnn_tuned_child, hipdnn_tuned_child
 from dnn_benchmarking.common import torch_support
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
+from dnn_benchmarking.common.work_dir import env_switch_on
 from dnn_benchmarking.config import MetricsConfig, SuiteConfig, ValidationConfig
 from dnn_benchmarking.execution import (
     buffer_manager,
@@ -55,6 +56,7 @@ def plans(monkeypatch, tmp_path):
     import torch
 
     monkeypatch.setenv("DNN_BENCH_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.delenv("HIPDNN_FORCE_BENCHMARKING", raising=False)
     monkeypatch.setattr(torch_support, "gpu_available", lambda: False)
     monkeypatch.setattr(suite_runner, "_release_torch_cache", lambda: None)
     monkeypatch.setattr(suite_runner, "hipdnn_input_device", lambda spec: None)
@@ -63,14 +65,15 @@ def plans(monkeypatch, tmp_path):
     child = False
     fault = None
 
-    def launch(graph, tensors, engine, knobs, *, searching=False):
+    def launch(graph, tensors, engine, knobs, *, benchmarking=False, searching=False):
         dumps = find_rng_dumps(graph)
         calls.append((child, engine, knobs, bool(dumps), set(tensors)))
         if not dumps:
             return
         (dump,) = dumps
+        tuned = child or benchmarking
         pattern = np.indices((1, 4, 3, 8)).sum(axis=0) % 2
-        if child:
+        if tuned:
             pattern = 1 - pattern
         if searching:
             tensors[dump.uid].copy_(torch.from_numpy(pattern))
@@ -81,10 +84,10 @@ def plans(monkeypatch, tmp_path):
         probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
         probs /= probs.sum(axis=-1, keepdims=True)
         output = (probs * pattern * 2) @ v
-        if child and fault == "output":
+        if tuned and fault == "output":
             output += 1
         tensors[4].copy_(torch.from_numpy(output))
-        if not (child and fault == "dump"):
+        if not (tuned and fault == "dump"):
             tensors[dump.uid].copy_(torch.from_numpy(pattern))
 
     class Buffers(pytorch_buffer_manager.PyTorchCudaBufferManager):
@@ -111,11 +114,11 @@ def plans(monkeypatch, tmp_path):
                 raise UnsupportedGraphError("rng_dump is unsupported")
             self.engine_id = engine_id
             self.knobs = knobs
-            self.search_pending = bool(
-                knobs
-                and knobs.get(oracle.BENCHMARKING_KNOB)
-                and find_rng_dumps(self.graph)
+            self.benchmarking = (
+                env_switch_on("HIPDNN_FORCE_BENCHMARKING")
+                or (knobs or {}).get(oracle.BENCHMARKING_KNOB) == 1
             )
+            self.search_pending = self.benchmarking and bool(find_rng_dumps(self.graph))
 
         def engine_knob_ids(self, engine_id):
             return [oracle.BENCHMARKING_KNOB]
@@ -126,6 +129,7 @@ def plans(monkeypatch, tmp_path):
                 tensors,
                 self.engine_id,
                 self.knobs,
+                benchmarking=self.benchmarking,
                 searching=self.search_pending,
             )
             self.search_pending = False
@@ -135,15 +139,18 @@ def plans(monkeypatch, tmp_path):
             return _measurement()
 
         def capture_dispatch(self, handle, pack):
-            kernels = ["hipdnn"]
-            if child and find_rng_dumps(self.graph):
+            kernels = ["flydsl_attention"]
+            if find_rng_dumps(self.graph):
                 if self.search_pending:
-                    kernels = ["candidate", "hipdnn"]
-                elif fault == "kernel":
-                    kernels = ["different"]
-                elif fault == "trace":
+                    kernels.insert(0, "candidate")
+                elif self.benchmarking and fault == "kernel":
+                    kernels = ["flydsl_attention_variant_2"]
+                elif self.benchmarking and fault == "trace":
                     kernels = []
+                kernels.append("sdpa_dropout_mask_kernel_0")
                 self.execute_once(handle, pack)
+            elif self.benchmarking and fault == "timed_trace":
+                kernels = []
             return {"kernels": kernels}
 
     class CudaGraph:
@@ -254,13 +261,16 @@ def plans(monkeypatch, tmp_path):
 
     monkeypatch.setattr(oracle, "run_capped", run_child)
 
-    def run(runtime, graph, error):
+    def run(runtime, graph, error, *, autotune=False):
         nonlocal fault
         fault = error
+        if autotune:
+            monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
         source = tmp_path / "graph.json"
         source.write_text(json.dumps(graph))
         config = SuiteConfig(
-            oracle=True,
+            oracle=not autotune,
+            autotune=autotune,
             metrics=MetricsConfig(basic=False),
             validation=ValidationConfig(provider="pytorch"),
         )
@@ -309,15 +319,34 @@ def test_only_validation_replay_gets_the_dump_and_sets_the_verdict(
             assert (selected, knobs) == run_calls[first_dump - 1][1:3]
 
 
-@pytest.mark.parametrize("fault", ["kernel", "trace"])
-def test_tuned_hipdnn_replay_without_matching_trace_is_unchecked(plans, fault):
+@pytest.mark.parametrize(
+    "fault,expected", [(None, True), ("kernel", None), ("trace", None)]
+)
+def test_oracle_hipdnn_replay_compares_attention_kernels_not_mask_writer(
+    plans, fault, expected
+):
     result, _ = plans("hipdnn", _graph(), fault)
     (row,) = result.results
 
     assert row.verdict == "passed"
     assert row.oracle is not None, row.oracle_error
     assert row.oracle.gpu_kernel_stats is not None
-    assert row.oracle.correctness.tolerance_match is None
+    assert row.oracle.correctness.tolerance_match is expected
+
+
+@pytest.mark.parametrize(
+    "fault,expected",
+    [(None, True), ("kernel", None), ("dump", False), ("timed_trace", None)],
+)
+def test_autotune_hipdnn_replay_checks_winner_and_refills_dump(plans, fault, expected):
+    result, calls = plans("hipdnn", _graph(), fault, autotune=True)
+    (row,) = result.results
+
+    assert row.oracle is None
+    assert row.ootb.gpu_kernel_stats is not None
+    assert row.ootb.correctness.tolerance_match is expected
+    if fault == "timed_trace":
+        assert not any(dump for _, _, _, dump, _ in calls)
 
 
 @pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])

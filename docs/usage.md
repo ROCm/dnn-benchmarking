@@ -155,10 +155,10 @@ code step either way (2x or 0.5x). `--rtol` and `--atol` also apply to the
 log2 values of e8m0 outputs. fp16 outputs of an SDPA backward node use
 (4e-3, 1e-3) and bf16 outputs (3e-2, 2e-3); see
 [SDPA backward inputs](methodology.md#sdpa-backward-inputs).
-FLOAT SDPA `stats` outputs use the bf16 or fp16 default when Q or K has
-that data type. If both types occur, the bf16 default applies.
-The sources are `OP_TOLERANCES` and `TOLERANCES` in
-`src/dnn_benchmarking/execution/correctness.py`.
+FLOAT SDPA `stats` outputs use an absolute tolerance of `0.004` and no
+relative tolerance if Q or K is bf16.
+If neither is bf16 and either is fp16, they use the fp16 default.
+See `tolerance_for()` in `src/dnn_benchmarking/execution/correctness.py`.
 
 Except for a Philox forward graph, the reference comes from the timed PyTorch
 `reference` row on the GPU. That row can fail to run, for example with no GPU
@@ -263,11 +263,12 @@ gets the verdict `unchecked` with the reason (no exit code 3), and
 A graph that specifies `rng_dump` writes it in each timed launch. Only
 these timings include the dump write.
 
-With `--oracle`, the tuned child uses the same rule: it adds a missing dump
-only after timing. For hipDNN, it marks validation `unchecked` if the
-copy's kernel names do not match the timed plan, or if it cannot record
-the names. Otherwise, the tool uses the tuned plan's dump to grade the
-tuned outputs.
+With `--oracle`, the tuned child adds a missing dump only after timing.
+For hipDNN, this rule also applies when `--autotune` benchmarks kernels.
+The tool ignores the FlyDSL dump writer when it compares kernel names.
+If the other names do not match the timed plan or are not available, the
+tool marks validation `unchecked`. Otherwise, it uses the dump to grade
+the tuned outputs.
 
 If the tool cannot add a dense dump, the row gets `unchecked`. This occurs
 for ragged or variable-length attention. A plan that does not support the

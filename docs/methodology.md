@@ -829,12 +829,13 @@ does not write the dump thus fails step 1, for all `n` and `p`. Without the
 fill, a dump of zeros can pass step 2 when `n` is small and `p` is high. An
 example is `p = 0.9` and `n = 256`.
 
-For a tuned hipDNN plan, a graph copy with a new `rng_dump` can select a
-different kernel. The tool lets the copy finish its search before it
-records the dispatched kernel names. If the names do not match the timed
-plan, or if either trace has no kernel names, validation marks the tuned
-plan `unchecked`. If the names match, the tool fills the dump with NaN
-and runs the selected plan again.
+When hipDNN benchmarks kernels, a graph copy with a new `rng_dump` can
+select a different kernel. This applies to `--oracle` and `--autotune`.
+The tool lets the copy finish its search before it records the kernel
+names. The comparison ignores the FlyDSL kernel that writes the dump.
+If the other names do not match the timed plan or are not available,
+validation marks the plan `unchecked`. If they match, the tool fills
+the dump with NaN and runs the selected plan again.
 
 The tool does not make the Philox stream again from `seed` and `offset`.
 The hipDNN references do not make it either: they decline a Philox graph
