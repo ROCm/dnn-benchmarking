@@ -6,6 +6,7 @@
 import argparse
 import ctypes
 import os
+import re
 import signal
 import sys
 import threading
@@ -16,13 +17,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from ..common.exceptions import (
-    STICKY_DEVICE_CODES,
-    ExecutionError,
-    InvalidKnobError,
-    UnsupportedGraphError,
-    sticky_device_message,
-)
+from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
 from ..common.work_dir import (
     MIOPEN_FIND_ENV,
@@ -402,6 +397,30 @@ def _run_suite(
     )
 
 
+_STICKY_FAULT = re.compile(
+    r"\b(?:CUDA_ERROR_(?:MISALIGNED_ADDRESS|ILLEGAL_ADDRESS|ILLEGAL_INSTRUCTION|"
+    r"LAUNCH_FAILED|HARDWARE_STACK_ERROR|ASSERT|ECC_UNCORRECTABLE|LAUNCH_TIMEOUT|"
+    r"INVALID_ADDRESS_SPACE|INVALID_PC)|"
+    r"hipError(?:IllegalAddress|MisalignedAddress|IllegalInstruction|LaunchFailure|"
+    r"LaunchTimeOut|HardwareStackError|Assert|ECCNotCorrectable|InvalidAddressSpace|"
+    r"InvalidPC)|sticky error detected|illegal memory access|"
+    r"misaligned address|device-side assert(?:ion)?|uncorrectable ECC)\b",
+    re.IGNORECASE,
+)
+_STICKY_STATUS = re.compile(
+    r"\b(?:CUDA|HIP|cuDNN)\b[^\n]{0,100}?\b(?:status|error(?:\s+code)?)\s*[:=]?\s*"
+    r"(?:214|700|702|710|714|715|716|717|718|719)\b",
+    re.IGNORECASE,
+)
+_STICKY_CODES = {214, 700, 702, 710, 714, 715, 716, 717, 718, 719}
+
+
+def _sticky_message(message: Optional[str]) -> bool:
+    return bool(
+        message and (_STICKY_FAULT.search(message) or _STICKY_STATUS.search(message))
+    )
+
+
 def _probe_device_fault() -> Optional[str]:
     torch = sys.modules.get("torch")
     cuda = getattr(torch, "cuda", None)
@@ -410,7 +429,7 @@ def _probe_device_fault() -> Optional[str]:
             cuda.synchronize()
         except Exception as e:
             message = f"{type(e).__name__}: {e}"
-            if sticky_device_message(message):
+            if _sticky_message(message):
                 return message
 
     hip = _loaded_hip_runtime()
@@ -420,7 +439,7 @@ def _probe_device_fault() -> Optional[str]:
             status = hip.hipCtxGetCurrent(ctypes.byref(context))
             if status == 0 and context.value:
                 status = hip.hipDeviceSynchronize()
-            if status in STICKY_DEVICE_CODES:
+            if status in _STICKY_CODES:
                 return f"HIP device health probe returned status {status}"
         except (AttributeError, OSError):
             pass
@@ -435,7 +454,7 @@ def _graph_device_fault(graph: GraphResult) -> Optional[str]:
             if plan is not None and plan.correctness is not None:
                 messages.append(plan.correctness.error_message)
     for message in messages:
-        if sticky_device_message(message):
+        if _sticky_message(message):
             return message
     if graph.error or any(
         row.status == "error" or row.oracle_error for row in graph.results

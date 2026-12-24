@@ -7,7 +7,6 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 
 import torch
 
-from ....common.dtypes import get_dtype
 from ....common.exceptions import UnsupportedGraphError
 from ....config.benchmark_config import PyTorchSdpaBackendName
 from ....graph.loader import tensor_data_type, tensors_by_uid
@@ -17,7 +16,6 @@ from ....graph.varlen import (
     live_rows,
     padding_rule,
     sdpa_lengths,
-    sdpa_varlen_alibi_skip_reason,
     sdpa_operands,
 )
 from ....metrics.analytical.sdpa import alibi_slopes, sdpa_band
@@ -27,7 +25,6 @@ from ...pytorch_dispatch import (
     MANUAL_FORWARD_NOTE,
 )
 from ...sdpa_dropout import SdpaDropout, read_dropout
-from ...sdpa_graph import FP8_SDPA_DTYPES, FP8_SDPA_INPUTS, FP8_SDPA_OUTPUTS
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
 from .._sdpa_backend import (
@@ -274,8 +271,20 @@ def _forward_dropout_form(dropout: SdpaDropout) -> Optional[str]:
 def _plan_sdpa_common(
     node: Dict[str, Any],
     allow_paged: bool = False,
+    allow_sink: bool = False,
 ) -> _SdpaPlan:
-    _sdpa_unsupported_if_present(node, ("block_mask_tensor_uid",))
+    unsupported = [
+        "block_mask_tensor_uid",
+        "descale_q_tensor_uid",
+        "descale_k_tensor_uid",
+        "descale_v_tensor_uid",
+        "descale_s_tensor_uid",
+        "scale_s_tensor_uid",
+        "scale_o_tensor_uid",
+    ]
+    if not allow_sink:
+        unsupported.append("sink_token_tensor_uid")
+    _sdpa_unsupported_if_present(node, unsupported)
     operands = sdpa_operands(node)
     if not allow_paged:
         # Page tables and the cumulative lengths are served by the forward
@@ -839,7 +848,6 @@ def _plan_paged_sdpa(
     bottom_right: bool,
     right_bound: Optional[int],
     sink: Optional[torch.Tensor],
-    dequantize_kv: Optional[Callable] = None,
 ) -> List[_PagedSegment]:
     """Gather a paged KV cache into dense per-sequence K/V and masks.
 
@@ -908,18 +916,22 @@ def _plan_paged_sdpa(
         ids_k = page_table_k[seq, :blocks_needed].to(torch.long)
         ids_v = page_table_v[seq, :blocks_needed].to(torch.long)
 
-        def gather(pool, ids):
-            if dequantize_kv is not None and pool.element_size() == 1:
-                selected = pool.view(torch.uint8)[ids].view(pool.dtype)
-            else:
-                selected = pool[ids]
-            return selected.permute(1, 0, 2, 3).reshape(
-                int(pool.shape[1]), blocks_needed * page_size, int(pool.shape[-1])
-            )[:, :kv_len, :]
+        # [blocks, H, page, D] -> [H, blocks*page, D] -> trimmed to kv_len.
+        k_seq = (
+            k[ids_k]
+            .permute(1, 0, 2, 3)
+            .reshape(int(k.shape[1]), blocks_needed * page_size, int(k.shape[-1]))[
+                :, :kv_len, :
+            ]
+        )
+        v_seq = (
+            v[ids_v]
+            .permute(1, 0, 2, 3)
+            .reshape(int(v.shape[1]), blocks_needed * page_size, int(v.shape[-1]))[
+                :, :kv_len, :
+            ]
+        )
 
-        k_seq, v_seq = gather(k, ids_k), gather(v, ids_v)
-        if dequantize_kv is not None:
-            k_seq, v_seq = dequantize_kv(k_seq, v_seq)
         if per_batch:
             q_seq = q[seq : seq + 1, :, :q_len, :]
         else:
@@ -938,7 +950,7 @@ def _plan_paged_sdpa(
             q,
             right_bound=right_bound,
         )
-        if sink is not None or dequantize_kv is not None:
+        if sink is not None:
             # Sinks run the manual fp32 attention: its operands replace K/V.
             k_t, seq_mask = _score_operands(
                 k_seq, seq_mask, seq_causal, seq_q_len, rep_k
@@ -1239,50 +1251,6 @@ def _dropout_attention(
     return torch.cat(outputs, dim=-2), torch.cat(stats, dim=-2)
 
 
-def _cast_fp8(tensor: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-    limit = torch.finfo(dtype).max
-    return tensor.clamp_(min=-limit, max=limit).to(dtype)
-
-
-def _fp8_attention(
-    q,
-    k_t,
-    v,
-    mask_rows,
-    sink,
-    scale,
-    probability_dtype,
-    scale_s,
-    descale_s,
-    keep,
-    keep_scale,
-    want_amax_s,
-):
-    outputs, stats, maxima = [], [], []
-    row_bytes = q.shape[:-2].numel() * k_t.shape[-1] * 4
-    for start, end in _row_blocks(int(q.shape[-2]), row_bytes):
-        scores = _scores(q[..., start:end, :], k_t, mask_rows(start, end), scale)
-        lse = torch.logsumexp(scores, dim=-1, keepdim=True)
-        if sink is not None:
-            lse = torch.logaddexp(lse, sink)
-        probs = scores.sub_(lse.clamp(min=torch.finfo(torch.float32).min)).exp_()
-        if keep is not None:
-            probs.mul_(_rows(keep, start, end)).mul_(keep_scale)
-        if want_amax_s and probs.numel():
-            maxima.append(probs.abs().amax())
-        if probability_dtype is not None:
-            probs = _cast_fp8(probs.mul_(scale_s), probability_dtype).float()
-            probs.mul_(descale_s)
-        outputs.append(torch.matmul(probs, v))
-        stats.append(lse)
-    o, lse = (
-        (outputs[0], stats[0])
-        if len(outputs) == 1
-        else (torch.cat(outputs, dim=-2), torch.cat(stats, dim=-2))
-    )
-    return o, lse, maxima
-
-
 def _batch_attn_mask(
     mask: Optional[torch.Tensor], batch: int, start: int, end: int, kv_len: int
 ) -> Optional[torch.Tensor]:
@@ -1345,7 +1313,6 @@ def _plan_varlen_sdpa(
     rep_v: int,
     sink: Optional[torch.Tensor],
     want_stats: bool,
-    manual: bool = False,
 ) -> _VarlenSdpa:
     """Slice a non-paged varlen forward into per-batch SDPA calls.
 
@@ -1360,7 +1327,7 @@ def _plan_varlen_sdpa(
     q_lens, kv_lens = _sdpa_varlen_lengths(node, tensors_json, tensors, q, k)
 
     q_op, k_op, v_op, enable_gqa = q, k, v, False
-    if sink is None and not manual:
+    if sink is None:
         k_op, v_op, enable_gqa = _sdpa_kv_operands(k, v, rep_k, rep_v)
         if want_stats:
             # Recording autograd makes the fused kernel emit the log-sum-exp.
@@ -1417,15 +1384,12 @@ def _plan_varlen_sdpa(
             mask = None
             if band is not None:
                 mask = band[start:stop] if (start or stop < lq) else band
-        bias = _batch_attn_mask(attn_mask, b, start, stop, lkv)
         if mask is None:
-            mask = bias
-        elif manual and bias is not None:
-            mask = mask + bias
+            mask = _batch_attn_mask(attn_mask, b, start, stop, lkv)
         q_rows = slice(start, stop)
         o_rows = o[b : b + 1, :, q_rows]
         stats_rows = None if stats is None else stats[b : b + 1, :, q_rows]
-        if sink is not None or manual:
+        if sink is not None:
             k_t, mask = _score_operands(
                 k[b : b + 1, :, :lkv], mask, causal, rows, rep_k
             )
@@ -1644,53 +1608,24 @@ def compile_sdpa(
     with paged, ragged or variable-length K/V is not implemented, so it is
     declined.
     """
-    _sdpa_unsupported_if_present(node, ("max_tensor_uid", "sum_exp_tensor_uid"))
+    _sdpa_unsupported_if_present(
+        node,
+        [
+            "max_tensor_uid",
+            "sum_exp_tensor_uid",
+            "amax_s_tensor_uid",
+            "amax_o_tensor_uid",
+        ],
+    )
     q_uid = _required_input_uid(node, "q_tensor_uid")
     k_uid = _required_input_uid(node, "k_tensor_uid")
     v_uid = _required_input_uid(node, "v_tensor_uid")
     o_uid = _required_output_uid(node, "o_tensor_uid")
-    plan = _plan_sdpa_common(node, allow_paged=True)
+    plan = _plan_sdpa_common(node, allow_paged=True, allow_sink=True)
     is_causal = plan.is_causal
     operands = sdpa_operands(node)
     stats_uid = operands.stats
     tensors_json = tensors_by_uid(graph_json)
-    fp8_inputs = {
-        port: uid
-        for port in FP8_SDPA_INPUTS
-        if (uid := _optional_uid(node, f"{port}_tensor_uid")) is not None
-    }
-    amax_s_uid, amax_o_uid = (
-        _optional_uid(node, f"{port}_tensor_uid") for port in FP8_SDPA_OUTPUTS
-    )
-    dtypes = {
-        uid: tensor_data_type(tensors_json[uid], graph_json)
-        for uid in (q_uid, k_uid, v_uid, o_uid)
-        if uid in tensors_json
-    }
-    fp8 = (
-        bool(fp8_inputs)
-        or amax_s_uid is not None
-        or amax_o_uid is not None
-        or bool(set(dtypes.values()) & FP8_SDPA_DTYPES)
-    )
-    if fp8:
-        output_name = dtypes.get(o_uid) or dtypes[q_uid]
-        output_dtype = get_dtype(output_name).torch_dtype()
-        probability_dtype = None
-        if "scale_s" in fp8_inputs or "descale_s" in fp8_inputs:
-            probability_dtype = next(
-                (
-                    dtypes[uid]
-                    for uid in (q_uid, k_uid, v_uid)
-                    if dtypes[uid] in FP8_SDPA_DTYPES
-                ),
-                None,
-            )
-            if probability_dtype is None:
-                raise UnsupportedGraphError(
-                    "FP8 SDPA probability scaling needs an FP8 operand"
-                )
-            probability_dtype = get_dtype(probability_dtype).torch_dtype()
 
     is_paged = operands.is_paged
     is_varlen = not is_paged and has_varlen_source(node, tensors_json)
@@ -1723,16 +1658,17 @@ def compile_sdpa(
             raise ValueError("Paged SDPA needs both K and V page tables")
         if operands.seq_len_kv_tensor_uid is None:
             raise ValueError("Paged SDPA needs seq_len_kv to bound each sequence")
-        if stats_uid is not None and not fp8:
+        if stats_uid is not None:
             raise ValueError("Paged SDPA stats output is not supported")
         if any(
             ragged_fields(tensors_json.get(uid, {}))[0] is not None
             for uid in operands.kv_side
         ):
             raise ValueError("Paged SDPA K/V cache must stay non-ragged")
-    if is_varlen:
-        if (reason := sdpa_varlen_alibi_skip_reason(node, tensors_json)) is not None:
-            raise UnsupportedGraphError(reason)
+    if is_varlen and plan.alibi:
+        raise UnsupportedGraphError(
+            "SDPA ALiBi is not supported with variable-length attention"
+        )
     if plan.dropout_form == _EXPLICIT_DROPOUT:
         _check_explicit_dropout(node, graph_json, plan.dropout)
     philox_dump = None
@@ -1760,7 +1696,6 @@ def compile_sdpa(
             operands.seq_len_kv_tensor_uid,
             operands.cu_seq_len_q_tensor_uid,
             operands.cu_seq_len_kv_tensor_uid,
-            *fp8_inputs.values(),
         )
         if uid is not None and _is_computed(graph_json, uid)
     ]
@@ -1791,7 +1726,6 @@ def compile_sdpa(
             isinstance(tensors, ReplayTensors)
             and (
                 plan.sink_uid is not None
-                or fp8
                 or philox_dump is not None
                 or plan.dropout_form == _EXPLICIT_DROPOUT
             )
@@ -1930,7 +1864,6 @@ def compile_sdpa(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        dequantize_kv: Optional[Callable] = None,
     ) -> _PagedSdpa:
         attn_mask, scale, rep_k, rep_v, sink = resolve(tensors, q, k, v)
         segments = _plan_paged_sdpa(
@@ -1951,7 +1884,6 @@ def compile_sdpa(
             plan.bottom_right,
             plan.right_bound,
             sink,
-            dequantize_kv,
         )
         q_float = None if sink is None else q.to(dtype=torch.float32)
         per_batch = any(s.batch is not None for s in segments)
@@ -1962,7 +1894,6 @@ def compile_sdpa(
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        manual: bool = False,
     ) -> _VarlenSdpa:
         attn_mask, scale, rep_k, rep_v, sink = resolve(tensors, q, k, v)
         return _plan_varlen_sdpa(
@@ -1979,7 +1910,6 @@ def compile_sdpa(
             rep_v,
             sink,
             stats_uid is not None,
-            manual,
         )
 
     def varlen_stats_operands(
@@ -2021,8 +1951,7 @@ def compile_sdpa(
                     )
                 stats = None
                 if stats_uid is not None:
-                    if isinstance(tensors, ReplayTensors) or q.device.type != "cpu":
-                        stats = fused_logsumexp(o, batch.rows)
+                    stats = fused_logsumexp(o, batch.rows)
                     if stats is None:
                         stats = _sdpa_stats(
                             *setup(
@@ -2071,134 +2000,6 @@ def compile_sdpa(
         if stats_uid is not None:
             _store_tensor(tensors, stats_uid, stats)
 
-    def prepare_fp8(tensors, q, k, v):
-        scales = {
-            port: _scalar_value(tensors, uid, node) for port, uid in fp8_inputs.items()
-        }
-
-        def descale(t, port):
-            t = t.float()
-            return t * scales[port] if port in scales else t
-
-        q = descale(q, "descale_q")
-        if is_paged:
-            attention = prepare_paged(
-                tensors,
-                q,
-                k,
-                v,
-                lambda k_seq, v_seq: (
-                    descale(k_seq, "descale_k"),
-                    descale(v_seq, "descale_v"),
-                ),
-            )
-        else:
-            k, v = descale(k, "descale_k"), descale(v, "descale_v")
-            if is_varlen:
-                attention = prepare_varlen(tensors, q, k, v, manual=True)
-            else:
-                mask, scale, rep_k, rep_v, sink = resolve(tensors, q, k, v)
-                attention = (
-                    _fp32_at_query_heads(k, rep_k).transpose(-2, -1),
-                    _fp32_at_query_heads(v, rep_v),
-                    block_bounds(q, k, mask),
-                    sink,
-                    scale,
-                )
-        keep, keep_scale = None, 1.0
-        if plan.dropout_form == _EXPLICIT_DROPOUT:
-            keep = _tensor(tensors, plan.dropout.mask_uid, node).float()
-            keep_scale = _scalar_value(tensors, plan.dropout.scale_uid, node)
-        return q, attention, scales, keep, keep_scale
-
-    def run_fp8(tensors, q, k, v):
-        q, attention, scales, keep, keep_scale = setup(
-            tensors, "fp8", lambda: prepare_fp8(tensors, q, k, v)
-        )
-        if philox_dump is not None:
-            keep, keep_scale = philox_dump.to(device=q.device), philox_scale
-        maxima = []
-
-        def attend(q_rows, k_t, vals, mask_rows, sink, scale):
-            out, stats, amax = _fp8_attention(
-                q_rows,
-                k_t,
-                vals,
-                mask_rows,
-                sink,
-                scale,
-                probability_dtype,
-                scales.get("scale_s", 1.0),
-                scales.get("descale_s", 1.0),
-                keep,
-                keep_scale,
-                amax_s_uid is not None,
-            )
-            maxima.extend(amax)
-            return out, stats
-
-        if is_varlen:
-            o, stats = attention.o, attention.stats
-            for batch in attention.batches:
-                out, lse = attend(
-                    batch.q,
-                    batch.k,
-                    batch.v,
-                    lambda i, j: _rows(batch.mask, i, j),
-                    attention.sink,
-                    attention.scale,
-                )
-                batch.o_rows.copy_(out)
-                if batch.stats_rows is not None:
-                    batch.stats_rows.copy_(lse)
-        elif is_paged:
-            o = q.new_zeros((*q.shape[:-1], v.shape[-1]))
-            stats = (
-                q.new_full((*q.shape[:-1], 1), float("-inf"))
-                if stats_uid is not None
-                else None
-            )
-            for segment in attention.segments:
-                start = segment.q_start if segment.batch is None else 0
-                end = start + segment.q_len
-                rows = (..., slice(start, end), slice(None))
-                if segment.batch is not None:
-                    rows = (slice(segment.batch, segment.batch + 1), *rows)
-                out, lse = attend(
-                    q[rows],
-                    segment.k,
-                    segment.v,
-                    lambda i, j: _rows(segment.mask, i, j),
-                    attention.sink,
-                    attention.scale,
-                )
-                o[rows] = out
-                if stats is not None:
-                    stats[rows] = lse
-        else:
-            o, stats = attend(q, *attention)
-        if amax_s_uid is not None:
-            amax_s = torch.stack(maxima).amax() if maxima else q.new_zeros(())
-            _store_tensor(
-                tensors, amax_s_uid, amax_s.reshape(tensors_json[amax_s_uid]["dims"])
-            )
-        if amax_o_uid is not None:
-            _store_tensor(
-                tensors,
-                amax_o_uid,
-                o.abs().amax().reshape(tensors_json[amax_o_uid]["dims"]),
-            )
-        if "scale_o" in scales:
-            o = o * scales["scale_o"]
-        o = (
-            _cast_fp8(o, output_dtype)
-            if output_name in FP8_SDPA_DTYPES
-            else o.to(output_dtype)
-        )
-        _store_tensor(tensors, o_uid, o)
-        if stats_uid is not None:
-            _store_tensor(tensors, stats_uid, stats)
-
     # Everything derived from the constant inputs is built once per replay
     # map, during priming. Timed iterations run only the SDPA call(s) and, for
     # paged graphs, the per-sequence loop and re-pack.
@@ -2206,9 +2007,6 @@ def compile_sdpa(
         q = _tensor(tensors, q_uid, node)
         k = _tensor(tensors, k_uid, node)
         v = _tensor(tensors, v_uid, node)
-        if fp8:
-            run_fp8(tensors, q, k, v)
-            return
         if is_varlen:
             run_varlen(tensors, q, k, v)
             return
@@ -2338,11 +2136,7 @@ def compile_sdpa(
                 _alibi_stats(q, k, d.rep_k, d.scale, mask_input(tensors), plan.window),
             )
             return
-        stats = (
-            fused_logsumexp(o, int(q.shape[-2]))
-            if isinstance(tensors, ReplayTensors) or q.device.type != "cpu"
-            else None
-        )
+        stats = fused_logsumexp(o, int(q.shape[-2]))
         if stats is None:
             stats = _sdpa_stats(
                 *setup(tensors, "stats", lambda: stats_operands(tensors, q, k, d)),
@@ -2647,9 +2441,6 @@ def _sdpa_gradients(
     keep: Optional[torch.Tensor] = None,
     keep_scale: float = 1.0,
     scale_inv: float = 1.0,
-    *,
-    sink_logits: Optional[torch.Tensor] = None,
-    dsink: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """fp32 ``(dQ, dK, dV)`` of one backward, dK and dV at the query head count.
 
@@ -2685,8 +2476,7 @@ def _sdpa_gradients(
             scale,
             alibi_slopes,
         )
-        stats_block = _rows(stats, start, end)
-        probs = scores.sub_(stats_block).exp_()
+        probs = scores.sub_(_rows(stats, start, end)).exp_()
         row_dot = (do_block * o_f[..., start:end, :]).sum(dim=-1, keepdim=True)
         d_scores = torch.matmul(do_block, v_f.transpose(-2, -1))
         keep_block = None
@@ -2694,22 +2484,15 @@ def _sdpa_gradients(
             keep_block = _rows(keep, start, end)
             d_scores.mul_(keep_block)
             row_dot.mul_(scale_inv)
-        if dsink is not None:
-            sink_grad = (sink_logits - stats_block).exp_().mul_(row_dot)
-            dsink.sub_(sink_grad.sum(dim=(0, 2, 3)), alpha=keep_scale)
         d_scores.sub_(row_dot).mul_(probs).mul_(keep_scale)
         if dbias is not None:
             _add_dbias_rows(dbias, d_scores, start, end)
         d_scores.mul_(scale)
         dq[..., start:end, :] = torch.matmul(d_scores, k_f)
+        dk += torch.matmul(d_scores.transpose(-2, -1), q_block)
         if keep_block is not None:
             probs.mul_(keep_block).mul_(keep_scale)
-        if end - start == 1:
-            dk.addcmul_(d_scores.transpose(-2, -1), q_block)
-            dv.addcmul_(probs.transpose(-2, -1), do_block)
-        else:
-            dk += torch.matmul(d_scores.transpose(-2, -1), q_block)
-            dv += torch.matmul(probs.transpose(-2, -1), do_block)
+        dv += torch.matmul(probs.transpose(-2, -1), do_block)
         del scores, probs, d_scores
     return dq, dk, dv
 
@@ -2737,7 +2520,8 @@ def compile_sdpa_backward(
 
     A non-paged varlen node (``seq_len_q`` / ``seq_len_kv`` or ragged
     offsets) runs the formula per batch on the batch's live rows and keys;
-    gradients past a length stay 0. Varlen with dropout is not supported.
+    gradients past a length stay 0. Varlen with bottom-right or sliding-window
+    bounds, or with dropout, is not supported.
 
     With an explicit dropout mask ``M``, scale ``s`` (``dropout_scale``) and
     ``dropout_scale_inv`` ``inv`` (1 when absent), ``P`` stays the softmax
@@ -2755,7 +2539,6 @@ def compile_sdpa_backward(
     block by block (``_add_dbias_rows``).
     """
     dbias_uid = _optional_uid(node, "dbias_tensor_uid")
-    dsink_uid = _optional_uid(node, "dsink_token_tensor_uid")
 
     q_uid = _required_input_uid(node, "q_tensor_uid")
     k_uid = _required_input_uid(node, "k_tensor_uid")
@@ -2768,32 +2551,24 @@ def compile_sdpa_backward(
     dv_uid = _required_output_uid(node, "dv_tensor_uid")
     _decline_backward_philox(read_dropout(node))
     plan = _plan_sdpa_common(node)
-    tensors_json = tensors_by_uid(graph_json)
-    if dsink_uid is not None and plan.sink_uid is None:
-        raise ValueError("SDPA backward dSink_token needs a sink_token input")
-    dsink_shape = None
-    dsink_dtype = None
-    if dsink_uid is not None:
-        dsink_shape = _tensor_shape(graph_json, dsink_uid)
-        dsink_dtype = tensor_data_type(tensors_json.get(dsink_uid, {}), graph_json)
     _check_backward_dropout(node, graph_json, plan)
     dropout = plan.dropout if plan.dropout_form == _EXPLICIT_DROPOUT else None
     operands = sdpa_operands(node)
-    if any(
-        uid in tensors_json
-        and tensor_data_type(tensors_json[uid], graph_json) in FP8_SDPA_DTYPES
-        for uid in (q_uid, k_uid, v_uid, o_uid, do_uid, dq_uid, dk_uid, dv_uid)
-    ):
-        raise UnsupportedGraphError("FP8 SDPA backward has no scale or descale ports")
-    _sdpa_unsupported_if_present(
-        node,
-        tuple(f"{port}_tensor_uid" for port in (*FP8_SDPA_INPUTS, *FP8_SDPA_OUTPUTS)),
-    )
+    tensors_json = tensors_by_uid(graph_json)
     is_varlen = not operands.is_paged and has_varlen_source(node, tensors_json)
     if dropout is not None and is_varlen:
         raise ValueError(
             "SDPA: the PyTorch reference does not implement dropout with "
             "ragged or variable-length K/V"
+        )
+    if is_varlen and (
+        plan.window is not None
+        or plan.bottom_right
+        or plan.right_bound not in (None, 0)
+    ):
+        raise ValueError(
+            "SDPA bottom-right/sliding-window bounds with variable lengths are "
+            "not supported by the PyTorch reference backward"
         )
     if dbias_uid is not None:
         # hipDNN's dBias has the bias dims (isSupportedSdpaBwdNode).
@@ -2816,7 +2591,6 @@ def compile_sdpa_backward(
             stats_uid,
             plan.mask_uid,
             plan.scale_uid,
-            plan.sink_uid,
             plan.dropout.mask_uid,
             plan.dropout.scale_uid,
             plan.dropout.scale_inv_uid,
@@ -2837,8 +2611,6 @@ def compile_sdpa_backward(
             plan.scale_uid,
             plan.attn_scale_value,
         )
-        if is_varlen:
-            return attn_mask, plan.is_causal, float(scale), rep_k, rep_v
         attn_mask, causal = _attention_bounds(
             int(q.shape[-2]),
             int(k.shape[-2]),
@@ -2857,13 +2629,6 @@ def compile_sdpa_backward(
                 f"SDPA backward inputs {computed_inputs} are computed inside the "
                 "graph, so the PyTorch baseline cannot build their setup outside "
                 "the timed region"
-            )
-        if plan.sink_uid is not None:
-            if strict_sdpa_selection() is None:
-                return None
-            raise UnsupportedGraphError(
-                "PyTorch SDPA backward: attention sinks have no fused backward "
-                "kernel; use the default --pytorch-sdpa-backend"
             )
         if plan.alibi or is_varlen or dropout is not None:
             # The fused backward kernels take no ALiBi slopes, no lengths and
@@ -2963,10 +2728,6 @@ def compile_sdpa_backward(
             if bias is None
             else torch.zeros(bias.shape, device=q.device, dtype=torch.float32)
         )
-        sink_logits = dsink = None
-        if dsink_uid is not None:
-            sink_logits = _sink_logits(_tensor(tensors, plan.sink_uid, node), q)
-            dsink = torch.zeros(q.shape[1], device=q.device, dtype=torch.float32)
 
         if not is_varlen:
             dq, dk, dv = _sdpa_gradients(
@@ -2984,53 +2745,31 @@ def compile_sdpa_backward(
                 keep,
                 keep_scale,
                 scale_inv,
-                sink_logits=sink_logits,
-                dsink=dsink,
             )
         else:
+            # Per batch on the valid slices. Gradients past a length stay 0.
+            # Varlen refuses bottom-right and window bounds, so no live row
+            # is dead.
             q_lens, kv_lens = _sdpa_varlen_lengths(node, tensors_json, tensors, q, k)
             dq = torch.zeros_like(q_f)
             dk = torch.zeros_like(k_f)
             dv = torch.zeros_like(v_f)
             for b, (lq, lkv) in enumerate(zip(q_lens, kv_lens)):
-                start, stop = live_rows(
-                    lq,
-                    lkv,
-                    plan.is_causal,
-                    plan.window,
-                    plan.bottom_right,
-                    right_bound=plan.right_bound,
-                )
-                if stop <= start:
+                if lq == 0 or lkv == 0:
                     continue
-                mask, causal = _attention_bounds(
-                    lq,
-                    lkv,
-                    plan.window,
-                    plan.bottom_right,
-                    _batch_attn_mask(attn_mask, b, 0, lq, lkv),
-                    is_causal,
-                    q_f,
-                    right_bound=plan.right_bound,
-                )
-                if mask is not None and (start or stop < lq):
-                    mask = _rows(mask, start, stop)
                 one = slice(b, b + 1)
-                rows = slice(start, stop)
-                dq[one, :, rows], dk[one, :, :lkv], dv[one, :, :lkv] = _sdpa_gradients(
-                    q_f[one, :, rows],
+                dq[one, :, :lq], dk[one, :, :lkv], dv[one, :, :lkv] = _sdpa_gradients(
+                    q_f[one, :, :lq],
                     k_f[one, :, :lkv],
                     v_f[one, :, :lkv],
-                    o_f[one, :, rows],
-                    do_f[one, :, rows],
-                    stats[one, :, rows],
-                    mask,
-                    causal,
+                    o_f[one, :, :lq],
+                    do_f[one, :, :lq],
+                    stats[one, :, :lq],
+                    _batch_attn_mask(attn_mask, b, 0, lq, lkv),
+                    is_causal,
                     scale_value,
                     alibi_slopes,
-                    _batch_attn_mask(dbias, b, start, stop, lkv),
-                    sink_logits=sink_logits,
-                    dsink=dsink,
+                    _batch_attn_mask(dbias, b, 0, lq, lkv),
                 )
 
         _store_tensor(tensors, dq_uid, dq.to(dtype=q.dtype))
@@ -3038,11 +2777,5 @@ def compile_sdpa_backward(
         _store_tensor(tensors, dv_uid, _sum_head_groups(dv, rep_v).to(v.dtype))
         if dbias is not None:
             _store_tensor(tensors, dbias_uid, dbias.to(dtype=bias.dtype))
-        if dsink is not None:
-            if dsink_dtype is not None:
-                dsink = dsink.to(get_dtype(dsink_dtype).torch_dtype())
-            _store_tensor(
-                tensors, dsink_uid, dsink.reshape(dsink_shape or sink_logits.shape)
-            )
 
     return run

@@ -9,12 +9,8 @@ from hypothesis import example, given, settings, strategies as st
 torch = pytest.importorskip("torch")
 
 from dnn_benchmarking.execution import pytorch_ops
-from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
 from dnn_benchmarking.execution.pytorch_ops.handlers.norm import (
     _rmsnorm_layout_from_shapes,
-)
-from dnn_benchmarking.validation.providers.pytorch_provider import (
-    PyTorchReferenceProvider,
 )
 
 
@@ -79,92 +75,6 @@ def test_forward_looking_band_matches_key_enumeration(
     q_len, kv_len, left, right, bottom_right
 ):
     _attention(q_len, kv_len, left, right, bottom_right)
-
-
-@settings(max_examples=30, deadline=None, derandomize=True)
-@given(
-    batch=st.integers(1, 3),
-    rep=st.integers(1, 3),
-    q_len=st.integers(2, 7),
-    kv_len=st.integers(1, 7),
-    window=st.integers(1, 4),
-    write_sink_grad=st.booleans(),
-)
-@example(batch=2, rep=2, q_len=5, kv_len=3, window=2, write_sink_grad=True)
-def test_backward_sink_matches_fp64_autograd(
-    batch, rep, q_len, kv_len, window, write_sink_grad
-):
-    heads = 2 * rep
-    rng = torch.Generator().manual_seed(47)
-
-    def operand(*shape):
-        return torch.randn(shape, generator=rng).double().requires_grad_()
-
-    q = operand(batch, heads, q_len, 3)
-    k = operand(batch, 2, kv_len, 3)
-    v = operand(batch, 1, kv_len, 2)
-    sink = operand(1, heads, 1, 1)
-    do = torch.rand((batch, heads, q_len, 2), generator=rng).double()
-    diagonal = torch.arange(q_len)[:, None] + kv_len - q_len
-    key = torch.arange(kv_len)
-    keep = (diagonal - window < key) & (key <= diagonal)
-    scores = q @ k.repeat_interleave(rep, 1).transpose(-2, -1) * 0.5
-    logits = torch.cat(
-        (scores.masked_fill(~keep, -torch.inf), sink.expand(batch, heads, q_len, 1)),
-        dim=-1,
-    )
-    o = logits.softmax(dim=-1)[..., :-1] @ v
-    stats = logits.logsumexp(dim=-1, keepdim=True)
-    grads = torch.autograd.grad(o, (q, k, v, sink), do)
-
-    tensors = dict(zip((1, 2, 3, 4, 5, 6, 10), (q, k, v, o, do, stats, sink)))
-    expected = dict(zip((7, 8, 9, 11), grads))
-    outputs = {"dq_tensor_uid": 7, "dk_tensor_uid": 8, "dv_tensor_uid": 9}
-    if write_sink_grad:
-        outputs["dsink_token_tensor_uid"] = 11
-    else:
-        del expected[11]
-    graph = {
-        "tensors": [
-            {"uid": uid, "dims": list(t.shape), "data_type": "float"}
-            for uid, t in (tensors | expected).items()
-        ],
-        "nodes": [
-            {
-                "type": "SdpaBackwardAttributes",
-                "inputs": dict(
-                    zip(
-                        (
-                            "q_tensor_uid",
-                            "k_tensor_uid",
-                            "v_tensor_uid",
-                            "o_tensor_uid",
-                            "do_tensor_uid",
-                            "stats_tensor_uid",
-                            "sink_token_tensor_uid",
-                        ),
-                        tensors,
-                    )
-                ),
-                "outputs": outputs,
-                "parameters": {
-                    "attn_scale_value": 0.5,
-                    "left_bound": window,
-                    "right_bound": 0,
-                    "diagonal_alignment": "BOTTOM_RIGHT",
-                },
-            }
-        ],
-    }
-    inputs = {uid: t.detach().float().numpy() for uid, t in tensors.items()}
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(sdpa, "_SCORE_BLOCK_BYTES", 4 * batch * heads * kv_len * 2)
-        actual = PyTorchReferenceProvider().compute_reference(graph, inputs)
-    assert actual.keys() == expected.keys()
-    for uid, grad in expected.items():
-        torch.testing.assert_close(
-            torch.from_numpy(actual[uid].data), grad.float(), atol=1e-6, rtol=1e-5
-        )
 
 
 def test_large_channel_shape_uses_saved_stat_layout():

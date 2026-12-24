@@ -81,7 +81,7 @@ class PyTorchWorker:
         *,
         expected_fingerprint: str | None = None,
         input_spec_path: Path | None = None,
-        dumps: dict[int, np.ndarray] | None = None,
+        dump: Any = None,
     ) -> dict[str, Any]:
         """Use the same input recipe and exact timing policy, including reruns."""
         if op in {"reference", "philox"}:
@@ -89,9 +89,8 @@ class PyTorchWorker:
         release_flush_buffers()
         with tempfile.TemporaryDirectory(dir=self.process.root) as directory:
             root = Path(directory)
-            if dumps is not None:
-                for uid, dump in dumps.items():
-                    np.save(root / f"dump_{uid}.npy", dump)
+            if dump is not None:
+                np.save(root / "dump.npy", dump)
             response = self.process.request(
                 {
                     "op": op,
@@ -105,7 +104,6 @@ class PyTorchWorker:
                     "sdpa_backend": config.pytorch_sdpa_backend.value,
                     "fa_library": config.pytorch_rocm_fa_library,
                     "expected_fingerprint": expected_fingerprint,
-                    "dump_uids": list(dumps) if dumps is not None else [],
                     "input_spec_path": (
                         str(input_spec_path) if input_spec_path is not None else None
                     ),

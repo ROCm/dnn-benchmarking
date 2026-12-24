@@ -11,7 +11,6 @@ from ..config.benchmark_config import TimingPolicy
 from ..reporting.suite_results import engine_id_hex
 from .knob_sweep import validate_knobs_strict
 from .pytorch_dispatch import capture_plan_kernels
-from .sdpa_dropout import rng_dump_pass
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
 
 
@@ -441,18 +440,3 @@ class Executor:
         graph object.
         """
         return self._workspace_size
-
-
-def hipdnn_rng_dump_pass(
-    graph, infos, inputs, dump_uids, policy, handle, engine_id, knobs, device
-):
-    from .buffer_manager import BufferManager
-
-    executor = Executor(json.dumps(graph), policy)
-    executor.prepare(handle, engine_id=engine_id, knobs=knobs)
-    return rng_dump_pass(
-        lambda: BufferManager(infos, device=device),
-        inputs,
-        dump_uids,
-        lambda buffers: executor.execute_once(handle, buffers.create_variant_pack()),
-    )

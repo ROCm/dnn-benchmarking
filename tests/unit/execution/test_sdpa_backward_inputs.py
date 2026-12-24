@@ -137,43 +137,6 @@ def test_o_and_stats_are_the_forward_of_qkv(parameters, q_len, kv_len, keep) -> 
     np.testing.assert_allclose(data[6], stats, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("has_keys", [True, False])
-def test_backward_sink_inputs_match_forward_with_a_zero_value_sink(has_keys):
-    graph = _graph({"causal_mask_bottom_right": True, "attn_scale_value": 0.5})
-    graph["nodes"][0]["inputs"]["sink_token_tensor_uid"] = 10
-    rng = np.random.default_rng(43)
-    q = rng.normal(size=(2, 4, 5, 2)).astype(np.float32)
-    k = rng.normal(size=(2, 2, 3 if has_keys else 0, 2)).astype(np.float32)
-    v = rng.normal(size=(2, 1, k.shape[2], 3)).astype(np.float32)
-    sink = np.array([-2.0, 1.0, 3.0, -0.5], dtype=np.float32).reshape(1, 4, 1, 1)
-    o = np.zeros((2, 4, 5, 3), dtype=np.float32)
-    do = rng.normal(size=o.shape).astype(np.float32)
-    stats = np.zeros((2, 4, 5, 1), dtype=np.float32)
-    data = dict(zip((1, 2, 3, 4, 5, 6, 10), (q, k, v, o, do, stats, sink)))
-    infos = [_info(uid, tensor.shape, "float") for uid, tensor in data.items()]
-    sdpa_backward_inputs.set_sdpa_backward_inputs(
-        graph, infos, data, lambda values, _: values
-    )
-
-    scores = q.astype(np.float64) @ k.astype(np.float64).repeat(2, 1).swapaxes(-1, -2)
-    keep = np.arange(k.shape[2]) <= np.arange(5)[:, None] + k.shape[2] - 5
-    weights = np.exp(np.where(keep, scores * 0.5, -np.inf))
-    denom = weights.sum(axis=-1, keepdims=True) + np.exp(sink.astype(np.float64))
-    expected_o = (weights / denom) @ v.astype(np.float64)
-    expected_stats = np.log(denom)
-    np.testing.assert_allclose(data[4], expected_o, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(data[6], expected_stats, rtol=1e-5, atol=1e-6)
-
-    torch = pytest.importorskip("torch")
-    device = {uid: torch.tensor(values) for uid, values in data.items()}
-    device[4].zero_()
-    device[6].zero_()
-    spec = make_input_spec(infos, 43, graph)
-    sdpa_backward_inputs.set_sdpa_backward_device_inputs(graph, infos, spec, device.get)
-    np.testing.assert_allclose(device[4].numpy(), expected_o, rtol=1e-5, atol=1e-6)
-    np.testing.assert_allclose(device[6].numpy(), expected_stats, rtol=1e-5, atol=1e-6)
-
-
 def test_additive_mask_enters_the_forward() -> None:
     infos = [
         _info(1, [1, 2, 4, 8], "float"),

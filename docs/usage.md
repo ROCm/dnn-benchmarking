@@ -111,12 +111,6 @@ in the same way.
 | `--pytorch-rocm-fa-library LIBRARY` | none | Preferred ROCm Flash Attention library, for example `ck`. Use with `default`, `flash` or `efficient`. With `default`, PyTorch can still run `math`. |
 | `--pytorch-dispatch`, `--no-pytorch-dispatch` | no effect | Compatibility options. PyTorch records dispatch by default. See [PyTorch dispatch record](#pytorch-dispatch-record). |
 
-The cuDNN runtime requires FLOAT `sink_token` and `dSink_token` tensors.
-This applies to the sink input in both forward and backward SDPA.
-For SDPA backward, cuDNN receives `is_deterministic_algorithm` when the
-graph specifies it. A request for determinism does not guarantee an
-applicable plan.
-
 When `--plugin-path` is not given, the tool uses
 `$ROCM_PATH/lib/hipdnn_plugins/engines`. When `ROCM_PATH` is not set, it uses
 the plugin directory of the pip ROCm SDK. The `setup_env.py` activation script
@@ -155,8 +149,6 @@ code step either way (2x or 0.5x). `--rtol` and `--atol` also apply to the
 log2 values of e8m0 outputs. fp16 outputs of an SDPA backward node use
 (4e-3, 1e-3) and bf16 outputs (3e-2, 2e-3); see
 [SDPA backward inputs](methodology.md#sdpa-backward-inputs).
-FLOAT SDPA `stats` outputs use the bf16 or fp16 default when Q or K has
-that data type. If both types occur, the bf16 default applies.
 The sources are `OP_TOLERANCES` and `TOLERANCES` in
 `src/dnn_benchmarking/execution/correctness.py`.
 
@@ -169,14 +161,6 @@ If the estimate is more than 80 % of the available host memory, the tool
 does not validate the graph. It prints a warning, and the engine rows of the
 graph get the verdict `unchecked` with the reason in `correctness.message`.
 These rows do not fail validation (no exit code 3).
-
-If the shared PyTorch reference reports a GPU context fault, the tool records
-a graph error and stops the suite. It does not try a CPU reference or run
-more engine plans on that graph.
-
-The PyTorch reference does not support forward variable-length attention
-with Attention with Linear Biases (ALiBi). Successful default and tuned
-plans get the verdict `unchecked`.
 
 A Philox forward graph has no `reference` row: each engine row gets its own
 reference (see [SDPA dropout](#sdpa-dropout)).
@@ -229,20 +213,17 @@ and its `error` starts with `Input data generation failed: `.
 An explicit-mask graph gets one reference, as other graphs do.
 
 The tool validates a Philox forward graph only through its `rng_dump` output.
-For hipDNN and cuDNN, if the graph does not specify `rng_dump`, the tool adds
-a packed FLOAT `[B, Hq, Sq, Skv]` output to a copy of the graph. The copy
-serves only the validation run. Timed launches use the original graph.
 For each engine row, after the timed loop:
 
 1. The tool fills the `rng_dump` buffer with NaN, zeroes the other
    outputs and runs the engine one more time.
-2. The tool checks that each dump value is 0 or 1. The count of ones must
-   be within six standard deviations of `(1 - dropout_probability) * n`,
-   plus one element (`n` is the dump size). For nonzero dropout, all
-   runtimes also get an allowance of `n / 256` for 8-bit keep thresholds.
-   The quantization allowance is zero when dropout is disabled.
-   A dump that the engine did not write still holds NaN, so it fails.
-   A dump that fails the check fails the row.
+2. It checks the dump: each value must be 0 or 1, and the count of ones
+   must be within 6 standard deviations of `(1 - dropout_probability) * n`,
+   plus one element of rounding allowance (`n` is the dump size). A dump
+   that the engine did not write still holds NaN, so it fails. A dump
+   that fails the check fails the row. hipDNN's own integration harness
+   checks the rate form of this bound, which can reject a dump that this
+   count form accepts at that one-element edge.
 3. It builds a reference from the inputs and this dump, and compares the
    other outputs (for example `O`) with it. It does not compare the dump.
 
@@ -260,34 +241,37 @@ available host memory, the tool does not run the validation step. The row
 gets the verdict `unchecked` with the reason (no exit code 3), and
 `--oracle` does not validate its tuned plan.
 
-A graph that specifies `rng_dump` writes it in each timed launch. Only
-these timings include the dump write.
+A Philox engine row with `rng_dump` writes the dump in each timed launch.
+Its timings thus include the dump write: they are not the time of a
+training step.
 
-With `--oracle`, the tuned child uses the same rule: it adds a missing dump
-only after timing. The tool checks the tuned plan's dump and uses it to
-grade the tuned outputs.
-
-If the tool cannot add a dense dump, the row gets `unchecked`. This occurs
-for ragged or variable-length attention. A plan that does not support the
-added dump also gets `unchecked`.
+With `--oracle`, the tuned child also fills its `rng_dump` with NaN before
+it saves its outputs. The tool checks that dump and grades the tuned
+outputs against a reference built from it.
 
 The reference declines these graphs. With `--validate pytorch`, their
 engine rows fail (exit code 3) and keep their timings:
 
+- A Philox forward graph without `rng_dump` (a `dropout_probability` above
+  0 and no `dropout_mask` or `dropout_scale`). The message names `rng_dump`,
+  and the graph has no `reference` row. The rows fail also when a CPU
+  reference would not fit in host memory.
 - A Philox forward graph whose `rng_dump` is not FLOAT. The message names
   `rng_dump`. The tool declines the graph before the NaN fill. The rows thus
   fail also when a CPU reference or the dump would not fit in host memory.
-- Dropout with paged, ragged or variable-length K/V in graphs that specify
-  a mask or dump: the PyTorch reference does not implement that combination.
+- Dropout with paged, ragged or variable-length K/V: the PyTorch
+  reference does not implement that combination (not a hipDNN rule). The
+  message names the feature.
+- A Philox backward graph: a backward node with a `dropout_probability`
+  above 0, with `seed` or `offset`. hipDNN's backward graph API has no
+  `rng_dump`, so no reference can replay the Philox mask (rocm-libraries
+  #14358). The FlyDSL backward engines (rocm-libraries #15643) serve this
+  graph, but no reference validates it.
 - The other dropout combinations that the hipDNN references also decline
   (see [Dropout validation](methodology.md#dropout-validation)).
 
-The last two kinds can get `unchecked` when a CPU reference does not fit in
-host memory.
-
-The PyTorch reference cannot replay the Philox mask for a backward graph.
-The backward graph API has no `rng_dump` output. Validation marks successful
-default and tuned plans `unchecked`, with no exit code 3.
+Exception: the rows of the last three kinds get `unchecked` when a CPU
+reference would not fit in host memory. This is the host memory rule above.
 
 Other runtimes and options:
 
@@ -593,39 +577,15 @@ To benchmark both runtimes without correctness checks, use
 `--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
 
 The translator preserves graph operations, data types and tensor layouts.
-It skips operations and attributes that it cannot map, such as resampling
-and variance-based batch normalization. The backend can decline additional
-graphs on a specific GPU or software version.
-
-With cuDNN 9.24.0 or earlier, the tool skips graphs that chain
-`MoeGroupedMatmul` operations. The cuDNN heuristics query can crash if
-one grouped matmul uses an output of another, directly or through other
-operations. The PyTorch reference can still run. The tool does not apply
-this limit to single or parallel grouped matmuls.
-
-For ragged scaled dot-product attention (SDPA), cuDNN binds packed buffers
-at the element offsets and strides declared in the graph. Validation reads
-the live rows into logical batch order. Ragged statistics must use packed
-token-major or head-major strides. A head-major stride must cover the packed
-query token range. A layout that fails these requirements skips without
-changing the strides or the offset table.
-The PyTorch backward reference applies diagonal bounds to each batch's live
-query and key lengths.
-
-For layer normalization backward, cuDNN requires saved mean and inverse
-variance tensors. When both are present, epsilon does not affect the
-backward calculation. Graphs without saved statistics are not translated.
-The tensor shapes must agree with `normalized_dim_count`.
+It skips operations and attributes that it cannot map, such as resampling,
+variance-based batch normalization, or a ragged layout. The backend can
+decline additional graphs on a specific GPU or software version.
 
 ## PyTorch runtime
 
 `--runtime pytorch` runs each graph through PyTorch and gives one
 `runtime = "pytorch"` row per graph. It uses the same timed loop, output
 format and result schema as the hipDNN backend. It runs on ROCm and on CUDA.
-
-Layer normalization backward uses saved mean and inverse variance when both
-are present. Otherwise, it recomputes both statistics from the input and
-epsilon. When epsilon is absent, it uses `1e-5`.
 
 These options are hipDNN-only. With `--runtime pytorch` alone they stop the
 run with exit code 2: `--engine`, `--plugin-path`, `--validate pytorch`,

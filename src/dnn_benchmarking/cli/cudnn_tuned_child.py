@@ -10,7 +10,8 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
-from ..common.exceptions import UnsupportedGraphError
+import numpy as np
+
 from ..config.benchmark_config import TimingPolicy
 from ..execution.buffer_manager import (
     buffer_set_bytes,
@@ -18,9 +19,9 @@ from ..execution.buffer_manager import (
     load_input_spec,
 )
 from ..execution.cudnn_executor import CudnnExecutor, require_cuda_frontend
-from ..execution.oracle import FAILURE_FILE, RESULT_FILE, save_outputs
+from ..execution.oracle import FAILURE_FILE, RESULT_FILE, output_file
 from ..execution.pytorch_dispatch import try_capture_dispatch
-from ..execution.sdpa_dropout import find_rng_dumps, synthesize_rng_dumps
+from ..execution.sdpa_dropout import find_rng_dump
 from ..execution.timing import MixedModeFallbackError, StallFallbackError
 from ..execution.tuned_cleanup import dispatch_failure, release_tuned_memory, serve_cli
 from ..execution.tuned_validation import (
@@ -57,25 +58,23 @@ def _run(args, *, persistent=False) -> bool:
 
 
 def _measure(args, graph, infos, input_data, frontend, handle, validation, persistent):
-    with ExitStack() as buffer_stack:
-        dump_graph = None
-        executor = CudnnExecutor(graph, args.timing_policy, frontend, handle, infos)
+    from ..execution.pytorch_buffer_manager import PyTorchCudaBufferManager
+
+    with ExitStack() as stack:
+        executor = CudnnExecutor(graph, args.timing_policy, frontend, handle)
         bm = None
         ring = None
-        rotated_bytes = None
-        if args.rotate_count > 1:
-            storage_bytes = None
-            if any(info.is_ragged for info in infos):
-                from ..execution.cudnn_buffer_manager import packed_storage_bytes
-
-                storage_bytes = packed_storage_bytes
-            rotated_bytes = args.rotate_count * buffer_set_bytes(infos, storage_bytes)
+        rotated_bytes = (
+            args.rotate_count * buffer_set_bytes(infos)
+            if args.rotate_count > 1
+            else None
+        )
 
         def load_ring():
             nonlocal bm, ring
             buffers = [
-                buffer_stack.enter_context(
-                    executor.buffer_manager(infos, device=executor.device)
+                stack.enter_context(
+                    PyTorchCudaBufferManager(infos, device=executor.device)
                 )
                 for _ in range(args.rotate_count)
             ]
@@ -107,17 +106,16 @@ def _measure(args, graph, infos, input_data, frontend, handle, validation, persi
         if message := dispatch_failure(warning):
             raise RuntimeError(message)
         correctness = None
-        if validation is not None:
-            bm.zero_outputs()
+        if validation is not None or args.save_outputs:
+            dump = find_rng_dump(graph)
+            bm.zero_outputs(nan_uids={dump.uid} if dump is not None else ())
             executor.execute_once()
+        if validation is not None:
             correctness = asdict(validation.check(bm, infos))
         elif args.save_outputs:
-            dump_graph = synthesize_rng_dumps(graph)
-            if dump_graph is None:
-                bm.zero_outputs(nan_uids={dump.uid for dump in find_rng_dumps(graph)})
-                executor.execute_once()
-                save_outputs(args.out_dir, bm)
-        result = {
+            for t in bm.get_output_tensors():
+                np.save(output_file(args.out_dir, t.uid), bm.get_output_data(t.uid))
+        return {
             "measurement": asdict(m),
             "build_ms": executor.build_time_ms,
             "workspace_bytes": executor.workspace_size,
@@ -127,19 +125,6 @@ def _measure(args, graph, infos, input_data, frontend, handle, validation, persi
             "dispatch_warning": warning,
             "correctness": correctness,
         }
-        if dump_graph is not None:
-            buffer_stack.close()
-            try:
-                with executor.rng_dump_pass(
-                    dump_graph.graph,
-                    [*infos, *dump_graph.outputs],
-                    input_data,
-                    {dump.uid for dump in find_rng_dumps(dump_graph.graph)},
-                ) as buffers:
-                    save_outputs(args.out_dir, buffers)
-            except UnsupportedGraphError as e:
-                result["validation_skip_reason"] = f"validation skipped: {e}"
-        return result
 
 
 def _request(argv, *, persistent):

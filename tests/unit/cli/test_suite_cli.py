@@ -26,7 +26,6 @@ from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
 from dnn_benchmarking.common.engine_ids import engine_name_id
-from dnn_benchmarking.common.exceptions import sticky_device_message
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
 from dnn_benchmarking.config import SuiteConfig
 from dnn_benchmarking.execution import suite_runner
@@ -187,7 +186,7 @@ _DEVICE_FAULTS = [
 
 @given(fault=st.sampled_from(_DEVICE_FAULTS), prefix=st.text(max_size=30))
 def test_sticky_fault_classification(fault, prefix):
-    assert sticky_device_message(f"{prefix}\n{fault}")
+    assert suite_runner_cli._sticky_message(f"{prefix}\n{fault}")
 
 
 @given(
@@ -196,7 +195,7 @@ def test_sticky_fault_classification(fault, prefix):
     )
 )
 def test_other_cuda_status_codes_are_not_sticky(code):
-    assert not sticky_device_message(f"CUDA error: {code}")
+    assert not suite_runner_cli._sticky_message(f"CUDA error: {code}")
 
 
 @given(n=st.integers(min_value=1, max_value=10), data=st.data())

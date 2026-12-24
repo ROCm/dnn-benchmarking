@@ -24,7 +24,7 @@ from dnn_benchmarking.config.benchmark_config import (
     ValidationConfig,
 )
 from dnn_benchmarking.execution import oracle as oracle_mod
-from dnn_benchmarking.execution import timing, tuned_validation
+from dnn_benchmarking.execution import pytorch_buffer_manager, timing, tuned_validation
 from dnn_benchmarking.execution.timing import (
     STALL_RERUN_REASON,
     Measurement,
@@ -396,20 +396,6 @@ def test_tuned_child_validates_zeroed_outputs_without_saving_them(fake, tmp_path
     assert row.oracle.correctness.tolerance_match
 
 
-def test_tuned_plan_remains_unchecked_without_a_reference(fake, tmp_path):
-    unchecked = CorrectnessResult(
-        tolerance_match=None,
-        rtol=1e-5,
-        atol=1e-6,
-        error_message="The reference cannot replay the Philox dropout mask.",
-    )
-    row = _run(tmp_path, row=_row(unchecked))
-
-    assert row.oracle.timing is not None
-    assert row.oracle.correctness.tolerance_match is None
-    assert row.oracle.correctness.error_message == unchecked.error_message
-
-
 @pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])
 def test_tuned_result_without_required_verdict_is_an_oracle_error(
     runtime, tmp_path, monkeypatch
@@ -501,9 +487,8 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
         build_time_ms = 3.0
         workspace_size = 4096
         selection = {"search_timing_mode": "staged", "candidates_timed": 2}
-        buffer_manager = Buffers
 
-        def __init__(self, graph, policy, frontend, handle, tensor_infos):
+        def __init__(self, graph, policy, frontend, handle):
             self.execution_value = 1
 
         def tune(self, load_ring, *, rotated_bytes, validate, decline_oom):
@@ -531,6 +516,7 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
         monkeypatch.setattr(cudnn_tuned_child, name, getattr(hipdnn_tuned_child, name))
     monkeypatch.setattr(cudnn_tuned_child, "require_cuda_frontend", lambda: frontend)
     monkeypatch.setattr(cudnn_tuned_child, "CudnnExecutor", Executor)
+    monkeypatch.setattr(pytorch_buffer_manager, "PyTorchCudaBufferManager", Buffers)
     monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
     if final_matches:
         _fail_reference_close(monkeypatch, "cuDNN reference close failure")

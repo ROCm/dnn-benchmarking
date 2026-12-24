@@ -37,9 +37,7 @@ from ..common.exceptions import (
     InputGenerationError,
     InvalidKnobError,
     KnobConstraintError,
-    ReferenceDeviceFault,
     UnsupportedGraphError,
-    sticky_device_message,
 )
 from ..config.benchmark_config import (
     AiterRows,
@@ -59,11 +57,7 @@ from ..execution.buffer_manager import (
     input_fingerprint,
     make_input_spec,
 )
-from ..execution.executor import (
-    Executor,
-    hipdnn_rng_dump_pass,
-    is_graph_capture_opt_out,
-)
+from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
 from ..execution.timing import (
     MIXED_MODE_RERUN_REASON,
@@ -76,9 +70,8 @@ from ..execution.timing import (
     _detect_flush_bytes,
     query_free_vram_bytes,
 )
-from ..graph.loader import tensors_by_uid
 from ..graph.tensor_info import TensorInfo
-from ..graph.varlen import resolve_varlen_layouts, sdpa_varlen_alibi_skip_reason
+from ..graph.varlen import resolve_varlen_layouts
 from ..metrics import GpuSmiProbe, compute_flops, compute_io_bytes, derive_throughputs
 from ..metrics.analytical import ANALYTICAL_FORMULA_VERSION
 from ..metrics._diagnostic import warn_once
@@ -116,13 +109,7 @@ from .rocke_sdpa import (
     catalog_kernels,
     sdpa_problem,
 )
-from .sdpa_dropout import (
-    RngDump,
-    RngDumpGraph,
-    backward_philox_skip_reason,
-    find_rng_dumps,
-    synthesize_rng_dumps,
-)
+from .sdpa_dropout import RngDump, find_rng_dump, philox_without_dump
 from .sdpa_graph import DenseSdpa
 
 
@@ -142,13 +129,11 @@ class _GraphContext:
     io_bytes: Optional[int] = None
     reference_outputs: Optional[Dict[int, ReferenceOutput]] = None
     reference_error: Optional[str] = None
-    reference_fault: Optional[str] = None
     # Set when validation was skipped on purpose (rows stay unchecked).
     validation_skip_reason: Optional[str] = None
     # The rng_dump output of a Philox dropout graph: each engine row is graded
     # against a reference built from its own dump.
-    philox: Tuple[RngDump, ...] = ()
-    rng_dump_graph: Optional[RngDumpGraph] = None
+    philox: Optional[RngDump] = None
     graph_json_str: str = ""  # hipDNN runs only
     resources: ExitStack = field(default_factory=ExitStack)
     pytorch_worker: Optional[PyTorchWorker] = None
@@ -175,15 +160,7 @@ class _GraphContext:
         return prepare()
 
     def buffer_ring(
-        self,
-        stack,
-        manager,
-        device,
-        count=None,
-        *,
-        timer="hip",
-        warnings=None,
-        storage_bytes=None,
+        self, stack, manager, device, count=None, *, timer="hip", warnings=None
     ):
         keep_inputs = (
             not self.config.fast
@@ -197,18 +174,17 @@ class _GraphContext:
         if self._input_buffer_key != key:
             self.release_inputs()
         if count is None:
-            retained = 0
-            if self._input_buffer is not None:
-                retained = buffer_set_bytes(
-                    [info for info in self.tensor_infos if not info.is_output],
-                    storage_bytes,
+            retained = (
+                sum(
+                    info.size_bytes
+                    for info in self.tensor_infos
+                    if not (info.is_output or info.is_virtual or info.is_pass_by_value)
                 )
+                if self._input_buffer is not None
+                else 0
+            )
             count = _rotate_count(
-                self,
-                timer=timer,
-                retained_bytes=retained,
-                warnings=warnings,
-                storage_bytes=storage_bytes,
+                self, timer=timer, retained_bytes=retained, warnings=warnings
             )
         first = self._input_buffer
         reuse_first = first is not None
@@ -238,20 +214,6 @@ class _GraphContext:
             self._input_buffer_key = key
         return ring
 
-    @property
-    def validation_graph(self) -> Dict[str, Any]:
-        return self.rng_dump_graph.graph if self.rng_dump_graph else self.graph_json
-
-    @property
-    def validation_infos(self) -> List[TensorInfo]:
-        if self.rng_dump_graph is not None:
-            return [*self.tensor_infos, *self.rng_dump_graph.outputs]
-        return self.tensor_infos
-
-    @property
-    def dump_uids(self) -> Set[int]:
-        return {dump.uid for dump in self.philox}
-
     def prepare_references(self) -> None:
         if self.reference_pending:
             self.reference_pending = False
@@ -260,10 +222,6 @@ class _GraphContext:
                 if self.pytorch_worker is not None
                 else _prepare_references(self)
             )
-            if self.reference_fault is not None:
-                raise ReferenceDeviceFault(
-                    f"PyTorch reference caused a GPU context fault: {self.reference_fault}"
-                )
 
     def child_input_spec(self) -> Optional[Path]:
         if self.input_spec_path is None and isinstance(self.input_data, InputSpec):
@@ -292,7 +250,6 @@ def _rotate_count(
     reserve_bytes: int = 0,
     retained_bytes: int = 0,
     warnings: Optional[List[str]] = None,
-    storage_bytes=None,
 ) -> int:
     """Number of independent I/O buffer sets for ``--cache-mode rotate``.
 
@@ -303,7 +260,7 @@ def _rotate_count(
     """
     if ctx.config.cache_mode != "rotate":
         return 1
-    per_set = buffer_set_bytes(ctx.tensor_infos, storage_bytes)
+    per_set = buffer_set_bytes(ctx.tensor_infos)
     free_vram = query_free_vram_bytes(timer)
     if free_vram is not None:
         free_vram += retained_bytes
@@ -598,17 +555,9 @@ def _graph_context(
         config=config,
         reporter=reporter,
         input_data=input_data,
-        philox=find_rng_dumps(graph_json) if config.validation.enabled else (),
+        philox=find_rng_dump(graph_json),
         input_fingerprint=fp,
     )
-    if config.validation.enabled:
-        try:
-            ctx.rng_dump_graph = synthesize_rng_dumps(graph_json)
-        except UnsupportedGraphError as e:
-            ctx.validation_skip_reason = f"validation skipped: {e}"
-            warn_once("validation", f"{graph_name}: {ctx.validation_skip_reason}")
-        if ctx.rng_dump_graph is not None:
-            ctx.philox = find_rng_dumps(ctx.validation_graph)
     if config.metrics.basic:
         try:
             ctx.flops = compute_flops(graph_json, input_data.controls)
@@ -843,8 +792,6 @@ def _time_pytorch_row(
                 ctx.graph_json
             )
         _add_pytorch_oracle(ctx, row)
-    except ReferenceDeviceFault:
-        raise
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except InputGenerationError as e:
@@ -852,7 +799,7 @@ def _time_pytorch_row(
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
-        fatal = role == "engine" or strict or sticky_device_message(str(e))
+        fatal = role == "engine" or strict
         message = _failure_message(e, memory_at_start)
         return _failed_pytorch_row(row, fatal, message, role, stage), None
     return row, outputs
@@ -912,7 +859,6 @@ def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineRes
         )
     ctx.reference_outputs = reply.get("outputs")
     ctx.reference_error = reply.get("reference_error")
-    ctx.reference_fault = reply.get("reference_fault")
     ctx.validation_skip_reason = reply.get("validation_skip_reason")
     row = reply.get("row")
     if row is not None:
@@ -1044,30 +990,10 @@ def run_single_provider_engine(
                     row, lambda: executor.capture_dispatch(handle, variant_pack)
                 )
 
-            if ctx.rng_dump_graph is None:
-                _validate_row(
-                    row, ctx, bm, lambda: executor.execute_once(handle, variant_pack)
-                )
-        if ctx.rng_dump_graph is not None:
-            del executor
-            _validate_row(
-                row,
-                ctx,
-                None,
-                validation_pass=lambda: hipdnn_rng_dump_pass(
-                    ctx.validation_graph,
-                    ctx.validation_infos,
-                    ctx.input_data,
-                    ctx.dump_uids,
-                    config.timing_policy,
-                    handle,
-                    engine_id,
-                    row.knobs,
-                    buf_dev,
-                ),
-            )
-    except ReferenceDeviceFault:
-        raise
+            def execute() -> None:
+                executor.execute_once(handle, variant_pack)
+
+            _validate_row(row, ctx, bm, execute)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except KnobConstraintError as e:
@@ -1121,8 +1047,6 @@ def _validate_row(
     ctx: _GraphContext,
     bm: Any,
     execute_once: Optional[Callable[[], None]] = None,
-    *,
-    validation_pass: Optional[Callable] = None,
 ) -> None:
     """Set ``row.ootb.correctness`` for one engine row.
 
@@ -1139,26 +1063,17 @@ def _validate_row(
     run again and the row is unchecked.
     """
     config = ctx.config
-    if ctx.validation_skip_reason is not None:
-        row.ootb.correctness = unchecked(config, ctx.validation_skip_reason)
-    elif ctx.philox and config.validation.enabled and ctx.reference_error is None:
+    if (
+        ctx.philox is not None
+        and config.validation.enabled
+        and ctx.reference_error is None
+    ):
         skip_reason = _rng_dump_skip_reason(ctx)
         if skip_reason is not None:
             row.ootb.correctness = unchecked(config, skip_reason)
             return
-        if ctx.rng_dump_graph is not None:
-            try:
-                if validation_pass is None:
-                    raise UnsupportedGraphError(f"{row.runtime} cannot add rng_dump")
-                with validation_pass() as outputs:
-                    row.ootb.correctness = _check_philox_outputs(ctx, outputs)
-            except UnsupportedGraphError as e:
-                row.ootb.correctness = unchecked(config, f"validation skipped: {e}")
-            except Exception as e:
-                row.ootb.correctness = mismatch(config, f"rng_dump validation: {e}")
-            return
         if execute_once is not None:
-            bm.zero_outputs(nan_uids=ctx.dump_uids)
+            bm.zero_outputs(nan_uids={ctx.philox.uid})
             execute_once()
         row.ootb.correctness = _check_philox_outputs(ctx, bm)
     elif ctx.reference_outputs is not None:
@@ -1172,6 +1087,8 @@ def _validate_row(
             config.validation.provider.value,
             config,
         )
+    elif ctx.validation_skip_reason is not None:
+        row.ootb.correctness = unchecked(config, ctx.validation_skip_reason)
     elif config.validation.enabled:
         row.ootb.correctness = mismatch(
             config, ctx.reference_error or "Reference outputs unavailable"
@@ -1183,10 +1100,9 @@ def _tuned_philox_validator(
 ) -> Optional[Callable[[Any], CorrectnessResult]]:
     config = ctx.config
     if (
-        ctx.philox
+        ctx.philox is not None
         and config.validation.enabled
         and ctx.reference_error is None
-        and ctx.validation_skip_reason is None
         and _rng_dump_skip_reason(ctx) is None
     ):
         return lambda outputs: _check_philox_outputs(ctx, outputs)
@@ -1200,9 +1116,10 @@ def _rng_dump_skip_reason(ctx: _GraphContext) -> Optional[str]:
     holds the copied bytes, a vector and the decoded array at once. The peak
     is thus 3 x ``size_bytes``; the fill is freed before the read.
     """
-    dump_uids = ctx.dump_uids
-    dump_bytes = sum(t.size_bytes for t in ctx.validation_infos if t.uid in dump_uids)
-    shortfall = _host_bytes_shortfall(3 * dump_bytes, "the rng_dump check")
+    dump = next((t for t in ctx.tensor_infos if t.uid == ctx.philox.uid), None)
+    if dump is None:
+        return None
+    shortfall = _host_bytes_shortfall(3 * dump.size_bytes, "the rng_dump check")
     if shortfall is None:
         return None
     reason = f"validation skipped: {shortfall}"
@@ -1218,40 +1135,35 @@ def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult
     first. Then the reference applies this dump as its dropout mask, and
     every output except the dump is compared.
     """
-    config = ctx.config
-    dumps = {}
-    for spec in ctx.philox:
-        dump = outputs.get_output_data(spec.uid)
-        if dump is None:
-            return mismatch(
-                config, f"rng_dump output (tensor UID {spec.uid}) is missing"
-            )
-        bad_dump = check_rng_dump(dump, spec.probability, config)
-        if bad_dump is not None:
-            return bad_dump
-        dumps[spec.uid] = dump
+    config, philox = ctx.config, ctx.philox
+    dump = outputs.get_output_data(philox.uid)
+    if dump is None:
+        return mismatch(config, f"rng_dump output (tensor UID {philox.uid}) is missing")
+    bad_dump = check_rng_dump(dump, philox.probability, config)
+    if bad_dump is not None:
+        return bad_dump
     reference = None
     try:
         if ctx.pytorch_worker is not None:
             try:
-                reply = _pytorch_request(ctx, "philox", dumps=dumps)
+                reply = _pytorch_request(ctx, "philox", dump=dump)
             except WorkerError as e:
                 return mismatch(config, str(e))
             reference, failure = reply.get("outputs"), reply.get("failure")
         else:
-            provider, error = _reference_provider(config, ctx.validation_graph)
+            provider, error = _reference_provider(config, ctx.graph_json)
             if provider is None:
                 return mismatch(config, error or "Reference outputs unavailable")
-            reference, failure = _philox_reference(ctx, provider, dumps)
+            reference, failure = _philox_reference(ctx, provider, dump)
         if failure is not None:
             return failure
         return check_correctness(
             outputs,
-            ctx.validation_infos,
+            ctx.tensor_infos,
             reference,
             config.validation.provider.value,
             config,
-            ignore_uids=ctx.dump_uids,
+            ignore_uids={philox.uid},
         )
     finally:
         # Drop the reference before the release, so its VRAM is returned.
@@ -1260,7 +1172,7 @@ def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult
 
 
 def _philox_reference(
-    ctx: _GraphContext, provider: ReferenceProvider, dumps: Dict[int, Any]
+    ctx: _GraphContext, provider: ReferenceProvider, dump: Any
 ) -> Tuple[Optional[Dict[int, ReferenceOutput]], Optional[CorrectnessResult]]:
     """The reference outputs for ``dump``, or the verdict when there are none.
 
@@ -1273,11 +1185,11 @@ def _philox_reference(
 
     def compute(device: Optional[str]) -> Dict[int, ReferenceOutput]:
         return provider.compute_reference(
-            ctx.validation_graph,
+            ctx.graph_json,
             ctx.input_data,
             precision=ReferencePrecision.NATIVE,
             device=device,
-            philox_dumps=dumps,
+            philox_dumps={ctx.philox.uid: dump},
         )
 
     if torch_support.gpu_available():
@@ -1290,7 +1202,7 @@ def _philox_reference(
                 return None, mismatch(config, str(e))
         # Outside the except block: its traceback holds the failed attempt.
         _release_torch_cache()
-    shortfall = _host_memory_shortfall(provider, ctx.validation_graph)
+    shortfall = _host_memory_shortfall(provider, ctx.graph_json)
     if shortfall is not None:
         reason = f"validation skipped: {shortfall}"
         warn_once("validation", f"{ctx.graph_name}: {reason}")
@@ -1377,8 +1289,11 @@ def _prepare_references(
     PyTorch SDPA selection never falls back to the CPU reference after the
     timed native path fails. The CPU reference is skipped when its estimated
     host memory does not fit (``ctx.validation_skip_reason``): the engine rows
-    are then unchecked, not failed. Each Philox engine row builds its own
-    reference from its dump. A dump that is not FLOAT fails validation.
+    are then unchecked, not failed. A graph with Philox dropout and no
+    ``rng_dump`` gets no reference: its engine rows fail. A graph with an
+    ``rng_dump`` gets no reference row either: each engine row builds its
+    own reference from its dump (:func:`_check_philox_outputs`). An
+    ``rng_dump`` that is not a FLOAT graph tensor fails the engine rows.
 
     With ``--reference-precision float64`` (the default), a graph the provider
     can compute in float64 gets a float64 reference: on the GPU after the
@@ -1386,29 +1301,21 @@ def _prepare_references(
     fit, the native reference serves and the reference row gets a note.
     """
     config = ctx.config
-    if ctx.validation_skip_reason is not None:
-        return None
-    provider, ctx.reference_error = _reference_provider(config, ctx.validation_graph)
+    provider, ctx.reference_error = _reference_provider(config, ctx.graph_json)
     if provider is None:
         warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
         return None
-    if ctx.philox:
+    # Decide before the host-memory check: a large graph must fail here too,
+    # not become unchecked.
+    philox_error = philox_without_dump(ctx.graph_json)
+    if philox_error is not None:
+        ctx.reference_error = philox_error
+        warn_once("validation", f"{ctx.graph_name}: {philox_error}")
+        return None
+    if ctx.philox is not None:
         ctx.reference_error = _rng_dump_type_error(ctx)
         if ctx.reference_error is not None:
             warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
-            return None
-    tensors = tensors_by_uid(ctx.graph_json)
-    skip = backward_philox_skip_reason(ctx.graph_json)
-    if skip is None:
-        for node in ctx.graph_json.get("nodes", []):
-            skip = sdpa_varlen_alibi_skip_reason(node, tensors)
-            if skip is not None:
-                break
-    if skip is not None:
-        ctx.validation_skip_reason = ctx.reference_error = skip
-        warn_once("validation", f"{ctx.graph_name}: {skip}")
-        return None
-    if ctx.philox:
         return None
 
     outputs: Optional[Dict[int, ReferenceOutput]] = None
@@ -1419,10 +1326,6 @@ def _prepare_references(
         return row
 
     row = _report_row(ctx.reporter, "pytorch reference", run)
-    reason = row.error_message or row.skip_reason
-    if sticky_device_message(reason):
-        ctx.reference_fault = reason
-        return row
     float64 = (
         config.validation.precision is ReferencePrecision.FLOAT64
         and provider.supports_float64(ctx.graph_json)
@@ -1483,16 +1386,15 @@ def _rng_dump_type_error(ctx: _GraphContext) -> Optional[str]:
     The NaN fill before the validation run and the 0/1 check need a FLOAT
     graph tensor.
     """
-    infos = {t.uid: t for t in ctx.validation_infos}
-    for spec in ctx.philox:
-        dump = infos.get(spec.uid)
-        if dump is None or dump.dtype.name != "float":
-            found = "no graph tensor" if dump is None else f"data type {dump.data_type}"
-            return (
-                f"rng_dump output (tensor UID {spec.uid}) has {found}; validation "
-                "needs a FLOAT rng_dump"
-            )
-    return None
+    uid = ctx.philox.uid
+    dump = next((t for t in ctx.tensor_infos if t.uid == uid), None)
+    if dump is not None and dump.dtype.name == "float":
+        return None
+    found = "no graph tensor" if dump is None else f"data type {dump.data_type}"
+    return (
+        f"rng_dump output (tensor UID {uid}) has {found}; validation needs a "
+        "FLOAT rng_dump"
+    )
 
 
 def _use_float64_reference(
@@ -1516,12 +1418,6 @@ def _use_float64_reference(
         device,
     )
     if outputs is None:
-        if device is not None and sticky_device_message(error):
-            ctx.reference_fault = error
-            ctx.reference_outputs = None
-            row.status = "error"
-            row.error_message = error
-            return False
         _release_torch_cache()
         _note_native_reference(ctx, row, error or "no outputs")
         return False
@@ -1788,18 +1684,11 @@ def _run_graph(
         ctx.reference_pending = config.validation.enabled
         if ctx.reference_pending and pytorch_worker is not None:
             resources.callback(pytorch_worker.release_references)
-    try:
-        for plan in plans:
-            graph.results.extend(plan.rows(ctx))
-        if ctx is not None:
-            ctx.release_inputs()
-            ctx.prepare_references()
-    except ReferenceDeviceFault as e:
-        graph.error = "; ".join([*errors, str(e)])
-        if ctx.reference_row is not None:
-            graph.results.insert(0, ctx.reference_row)
-        return graph
+    for plan in plans:
+        graph.results.extend(plan.rows(ctx))
     if ctx is not None:
+        ctx.release_inputs()
+        ctx.prepare_references()
         if ctx.reference_row is not None:
             graph.results.insert(0, ctx.reference_row)
         if pytorch_worker is not None:
@@ -2082,23 +1971,13 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
         def run(ctx):
             def make_executor():
                 executor = CudnnExecutor(
-                    graph_json, config.timing_policy, frontend, handle, ctx.tensor_infos
+                    graph_json, config.timing_policy, frontend, handle
                 )
                 executor.build()
                 return executor
 
             row = _run_executor_row(
-                ctx,
-                "cudnn",
-                "cudnn",
-                frontend.__version__,
-                make_executor,
-                lambda executor: executor.rng_dump_pass(
-                    ctx.validation_graph,
-                    ctx.validation_infos,
-                    ctx.input_data,
-                    ctx.dump_uids,
-                ),
+                ctx, "cudnn", "cudnn", frontend.__version__, make_executor
             )
             if row.status == "success" and config.oracle:
                 ctx.release_inputs()
@@ -2250,7 +2129,6 @@ def _run_executor_row(
     name: str,
     version: str,
     make_executor: Callable[[], Any],
-    make_validation_pass: Optional[Callable] = None,
 ) -> ProviderEngineResult:
     """Prepare, time and validate one row of a runtime that launches on torch tensors.
 
@@ -2270,28 +2148,18 @@ def _run_executor_row(
 
         rot_warnings: List[str] = []
         executor = ctx.prepare_with_input_cache(make_executor)
-        storage_bytes = None
         if runtime == "cudnn":
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
-            if any(info.is_ragged for info in ctx.tensor_infos):
-                from .cudnn_buffer_manager import packed_storage_bytes
-
-                storage_bytes = packed_storage_bytes
         ctx.prepare_references()
         with ExitStack() as stack:
             bms = ctx.buffer_ring(
                 stack,
-                (
-                    executor.buffer_manager
-                    if runtime == "cudnn"
-                    else PyTorchCudaBufferManager
-                ),
+                PyTorchCudaBufferManager,
                 executor.device,
                 timer="torch",
                 warnings=rot_warnings,
-                storage_bytes=storage_bytes,
             )
             if rot_warnings:
                 row.warnings = (row.warnings or []) + rot_warnings
@@ -2301,7 +2169,7 @@ def _run_executor_row(
             row.ootb.cpu_build_time_ms = executor.build_time_ms
             if n_rot > 1:
                 ring = [m.get_tensors() for m in bms]
-                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos, storage_bytes)
+                rot_bytes = n_rot * buffer_set_bytes(ctx.tensor_infos)
                 _measure_row(
                     row,
                     ctx,
@@ -2313,21 +2181,7 @@ def _run_executor_row(
                 _measure_row(row, ctx, executor.benchmark)
             if runtime == "cudnn":
                 _record_dispatch(row, executor.capture_dispatch)
-            if ctx.rng_dump_graph is None:
-                _validate_row(row, ctx, bm, executor.execute_once)
-        if ctx.rng_dump_graph is not None:
-            _validate_row(
-                row,
-                ctx,
-                None,
-                validation_pass=(
-                    (lambda: make_validation_pass(executor))
-                    if make_validation_pass is not None
-                    else None
-                ),
-            )
-    except ReferenceDeviceFault:
-        raise
+            _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except UnsupportedGraphError as e:

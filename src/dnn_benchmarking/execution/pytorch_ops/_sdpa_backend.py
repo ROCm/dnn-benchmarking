@@ -351,8 +351,6 @@ def fused_logsumexp(output: torch.Tensor, q_len: int) -> Optional[torch.Tensor]:
     for name in _SAVED_LOGSUMEXP_ATTRS:
         lse = getattr(grad_fn, name, None)
         if isinstance(lse, torch.Tensor):
-            if lse.ndim == 4 and lse.shape[-1] == 1:
-                return lse.detach()[..., :q_len, :]
             # The memory-efficient kernel may pad the query axis.
             return lse.detach()[..., :q_len].unsqueeze(-1)
     return None
