@@ -783,8 +783,15 @@ def initialize_buffer_ring(buffers, input_data, *, reuse_first=False):
     first.zero_outputs()
     for buffer in buffers[1:]:
         buffer.allocate_all()
-        buffer.copy_inputs_from(first)
+        try:
+            buffer.copy_inputs_from(first)
+        except _HipCopyUnavailable:
+            buffer.load_input_data(input_data)
         buffer.zero_outputs()
+
+
+class _HipCopyUnavailable(Exception):
+    pass
 
 
 @functools.cache
@@ -793,7 +800,7 @@ def _hip_device_copy():
 
     hip = _loaded_hip_runtime()
     if hip is None:
-        raise ExecutionError("Cannot find the loaded HIP runtime for device copies")
+        raise _HipCopyUnavailable
     copy = hip.hipMemcpy
     copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
     copy.restype = ctypes.c_int
