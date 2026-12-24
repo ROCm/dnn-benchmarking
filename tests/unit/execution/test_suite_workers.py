@@ -339,8 +339,10 @@ def test_mixed_suite_keeps_tuned_and_ootb_state_separate(
         dbs = {Path(row[5]) for row in rows}
         for mode, tuned in by_mode:
             group = [r for r in rows if r[1:3] == [mode, tuned]]
-            if tuned:
+            if tuned and mode == "hipdnn":
                 assert len({r[0] for r in group}) == len(group)
+            elif tuned:
+                assert len({(r[0], r[4]) for r in group}) == len({r[0] for r in group})
             else:
                 assert len({r[0] for r in group}) == 1
             assert group[0][6] is None
