@@ -11,10 +11,27 @@ this process imports torch and supplies the arguments for one timed row.
 
 import sys
 
-import torch
+from ..execution.tuned_cleanup import release_tuned_memory, serve_cli
 
-from .main import main
+
+def _run(argv=None, *, persistent=False):
+    import torch
+
+    from .main import main
+
+    torch.backends.cudnn.benchmark = True
+    return main(argv, tuned_child=True, tuned_worker=persistent)
+
+
+def _request(argv):
+    code = _run(argv, persistent=True)
+    retire = not code and release_tuned_memory()
+    return {"returncode": code, "retire": retire}
+
+
+def serve_stdin(reply):
+    serve_cli(_request, reply)
+
 
 if __name__ == "__main__":
-    torch.backends.cudnn.benchmark = True
-    sys.exit(main(tuned_child=True))
+    sys.exit(_run())

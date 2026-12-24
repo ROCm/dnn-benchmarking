@@ -44,8 +44,8 @@ the keys below.
 | Key | Type | Meaning |
 |---|---|---|
 | `started_at` | string | UTC ISO 8601 time of suite start. |
-| `finished_at` | string or null | UTC ISO 8601 time of suite end. `null` in a partial file. |
-| `complete` | bool | `true` only when every graph ran. See [Partial files](#partial-files). |
+| `finished_at` | string or null | UTC ISO 8601 time of suite end. `null` for an interrupted or in-progress run. A GPU fault stop records the end time. |
+| `complete` | bool | `true` only when every graph ran without an unrecoverable GPU context fault. See [Partial files](#partial-files). |
 | `argv` | array of string | The command line. |
 | `config` | object | The effective configuration. See [run.config](#runconfig). |
 

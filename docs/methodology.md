@@ -138,8 +138,9 @@ first `enqueue()`, so `first_call_ms` includes it and `kernel_med` does not:
   `--pytorch-sdpa-backend math`, `efficient`, `cudnn` or `overrideable`. Those
   strict backends can reject `enable_gqa`, and a row that does not use it
   still runs.
-- Sliding-window and bottom-right masks, where a graph needs one, are built
-  once. The dense per-sequence K and V of paged graphs are also built once. A
+- Diagonal band masks, including forward-looking and bottom-right bounds,
+  are built once when a graph needs one. The dense per-sequence K and V of
+  paged graphs are also built once. A
   timed paged iteration does one SDPA call per sequence. A packed Q (one
   batch row for all sequences) then gets one `torch.cat` along the query
   axis. A Q with one batch row per sequence, padded or ragged, gets a scatter
@@ -180,7 +181,7 @@ as unsupported and does not time them. On ROCm, Flash rejects any
 `attn_mask` and memory-efficient rejects GQA, so the skipped rows are the
 GQA graphs that need a mask tensor:
 
-- a sliding window (any `left_bound`);
+- a sliding window (any `left_bound` or positive `right_bound`);
 - bottom-right causal with a query length above 1 that differs from the KV
   length;
 - an explicit `attn_mask` input;
@@ -416,6 +417,11 @@ seeded, versioned recipe (`run.config.input_recipe` and
 - `legacy`: uniform `U[0, 1)` distribution (`U[-1, 1)` for fp16 convolution).
 - `zeros`: zero fill where the data type can represent zero. Positive
   normalization values and E8M0 scales remain `1.0`.
+
+For MoE grouped matrix multiplication, the benchmark divides routed rows
+evenly among expert groups. It generates valid token indices for `GATHER`
+and unique output slots for `SCATTER`. These routing values are the same on
+the CPU and GPU and do not change with `--input-recipe`.
 
 Version 2 draws 65,536 samples per recipe, data type, and operand role or
 distribution parameter. It encodes these samples once on the host.
@@ -706,9 +712,11 @@ and for each set of MIOpen Find settings. See
 [Work directory](usage.md#work-directory---benchmark-work-dir) for the layout.
 When hipDNN and PyTorch are co-scheduled, the suite runs PyTorch in a separate
 worker. hipDNN can reuse its own records, but never uses the PyTorch Find database.
-Each `--oracle` tuned row runs in a fresh child process. Only kept tuned
-records can carry over between tuned rows. First-call time includes search
-only when the runtime needs it.
+Tuned hipDNN and ROCm PyTorch rows use a fresh process for each graph.
+Consecutive MIOpen searches in one process can deadlock.
+With kept state, CUDA PyTorch can reuse in-memory tuning results within a suite.
+cuDNN reuses its process but searches candidate plans for each row.
+First-call time includes search only when the runtime needs it.
 
 When a mode reuses state, the Find results and rankings of earlier commands
 can skip setup work. In such a warm run:
@@ -719,8 +727,8 @@ can skip setup work. In such a warm run:
   compares with a cold run when both select the same kernel.
 
 Use `--fresh-state` for a cold start. Each OOTB runtime starts on empty
-state and can reuse its own records within the suite. Each tuned child gets
-a separate empty state.
+state and can reuse its own records within the suite. Each tuned hipDNN
+and PyTorch row starts with a separate empty state.
 
 ## Dropout validation
 

@@ -4,6 +4,7 @@
 """Suite CLI: config, startup checks, the per-graph loop, result writes, exit codes."""
 
 import argparse
+import ctypes
 import os
 import signal
 import sys
@@ -15,7 +16,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
+from ..common.exceptions import (
+    ExecutionError,
+    InvalidKnobError,
+    UnsupportedGraphError,
+    is_gpu_context_fault,
+)
 from ..common.pytorch_tuning import apply_pytorch_environment
 from ..common.work_dir import (
     MIOPEN_FIND_ENV,
@@ -30,8 +36,9 @@ from ..config.benchmark_config import (
     ReferenceProviderName,
     SuiteConfig,
 )
+from ..execution.timing import StallFallbackError
 from ..graph.loader import GraphLoader
-from ..metrics.gpu_smi import is_amdsmi_available
+from ..metrics.gpu_smi import _loaded_hip_runtime, is_amdsmi_available
 from ..metrics.machine_info import collect_environment_info
 from ..metrics.profiling_orchestrator import check_requested_tools
 from ..reporting.reporter import Reporter
@@ -115,6 +122,7 @@ def run_suite_cli(
     argv: Optional[List[str]] = None,
     *,
     tuned_child: bool = False,
+    tuned_worker: bool = False,
 ) -> int:
     """Build the config, run startup checks, run the suite; return the exit code.
 
@@ -127,6 +135,7 @@ def run_suite_cli(
         return 2
     if tuned_child:
         config.tuned_child_input_spec = getattr(args, "internal_input_spec", None)
+        config.tuned_worker = tuned_worker
     if (
         config.oracle
         and RuntimeName.HIPDNN in config.runtimes
@@ -330,7 +339,9 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
     }
 
 
-def _run_one_graph(graph_path: Path, run_graph: GraphRunner) -> GraphResult:
+def _run_one_graph(
+    graph_path: Path, run_graph: GraphRunner, *, propagate_stall: bool = False
+) -> GraphResult:
     """Load and run one graph; any failure becomes a graph-level error.
 
     An unsupported graph (e.g. a tensor data type this tool cannot allocate)
@@ -354,6 +365,8 @@ def _run_one_graph(graph_path: Path, run_graph: GraphRunner) -> GraphResult:
             message=str(e),
         )
     except Exception as e:
+        if propagate_stall and isinstance(e, StallFallbackError):
+            raise
         return GraphResult(
             graph_name=graph_path.stem,
             graph_path=str(graph_path),
@@ -375,11 +388,58 @@ def _run_suite(
     environment = collect_environment_info()
     environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
     items = (
-        (path.stem, partial(_run_one_graph, path, run_graph)) for path in graph_paths
+        (
+            path.stem,
+            partial(
+                _run_one_graph, path, run_graph, propagate_stall=config.tuned_worker
+            ),
+        )
+        for path in graph_paths
     )
     return _run_items(
         items, len(graph_paths), config, output_path, reporter, argv, environment
     )
+
+
+def _probe_device_fault() -> Optional[str]:
+    torch = sys.modules.get("torch")
+    cuda = getattr(torch, "cuda", None)
+    if cuda is not None and getattr(cuda, "is_initialized", lambda: False)():
+        try:
+            cuda.synchronize()
+        except Exception as e:
+            message = f"{type(e).__name__}: {e}"
+            if is_gpu_context_fault(message):
+                return message
+
+    hip = _loaded_hip_runtime()
+    if hip is not None:
+        try:
+            context = ctypes.c_void_p()
+            status = hip.hipCtxGetCurrent(ctypes.byref(context))
+            if status == 0 and context.value:
+                status = hip.hipDeviceSynchronize()
+            if is_gpu_context_fault(status):
+                return f"HIP device health probe returned status {status}"
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
+def _graph_device_fault(graph: GraphResult) -> Optional[str]:
+    messages = [graph.error, graph.message]
+    for row in graph.results:
+        messages.extend((row.error_message, row.skip_reason))
+        if row.ootb.correctness is not None:
+            messages.append(row.ootb.correctness.error_message)
+    for message in messages:
+        if is_gpu_context_fault(message):
+            return message
+    if graph.error or any(
+        row.status == "error" or row.oracle_error for row in graph.results
+    ):
+        return _probe_device_fault()
+    return None
 
 
 def _run_items(
@@ -411,6 +471,7 @@ def _run_items(
 
     interrupted: Optional[int] = None
     invalid_knob: Optional[str] = None
+    device_fault: Optional[str] = None
     previous_sigterm = (
         signal.signal(signal.SIGTERM, _raise_terminated)
         if signal.getsignal(signal.SIGTERM) is not None
@@ -424,11 +485,18 @@ def _run_items(
             gr = run_one()
             suite.graphs.append(gr)
             reporter.print_graph_table(gr)
+            device_fault = _graph_device_fault(gr)
+            if device_fault:
+                reporter.error(
+                    f"GPU context fault after graph {gr.graph_name}: {device_fault}; "
+                    "stopping the suite"
+                )
+                break
             if time.monotonic() - last_write >= WRITE_INTERVAL_S:
                 write()  # a failure is reported; the final write decides
                 last_write = time.monotonic()
         suite.run.finished_at = _now()
-        suite.run.complete = True
+        suite.run.complete = device_fault is None
     except InvalidKnobError as e:
         invalid_knob = str(e)
     except KeyboardInterrupt:
@@ -474,7 +542,7 @@ def _run_items(
     )
     if config.oracle:
         reporter.print_oracle_summary(suite.graphs)
-    return _exit_code(suite, write_ok)
+    return max(_exit_code(suite, write_ok), 1 if device_fault else 0)
 
 
 def _exit_code(suite: SuiteResult, write_ok: bool) -> int:

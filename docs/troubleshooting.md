@@ -21,6 +21,14 @@ The checks exercise the mapped signal, device watchdog, output validation,
 and both runtimes' OOTB and tuned rows. The deviceless tests do not prove
 the driver can run the gate or that any plan runs on a particular GPU.
 
+## NVIDIA runtime compilation
+
+The input-fill and synthetic kernels use NVIDIA Runtime Compilation (NVRTC).
+When NVRTC comes from a CUDA wheel, the tool loads its matching builtins
+library from the same directory. If compilation still reports a missing
+`libnvrtc-builtins` library, check that the NVRTC installation contains the
+builtins library for the same major and minor release.
+
 ## Using ROCm libraries from the venv
 
 Prefer the venv ROCm SDK libraries first to avoid LLVM symbol mismatches:

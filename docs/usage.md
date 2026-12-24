@@ -165,6 +165,13 @@ These rows do not fail validation (no exit code 3).
 A Philox forward graph has no `reference` row: each engine row gets its own
 reference (see [SDPA dropout](#sdpa-dropout)).
 
+The PyTorch reference supports grouped matrix multiplication for
+Mixture-of-Experts (MoE) graphs. The forward operation supports `NONE`,
+`GATHER`, and `SCATTER` routing. Data-gradient graphs use this operation
+with transposed expert weights. The backward operation computes weight
+gradients for each expert. Both operations use the
+`first_token_offset_tensor_uid` input to select active rows.
+
 #### SDPA dropout
 
 `--validate pytorch` validates two forms of SDPA dropout:
@@ -562,6 +569,10 @@ timing policy. The child validates non-Philox outputs and returns the
 verdict to the parent. For Philox dropout, the parent validates the saved
 outputs.
 
+The suite reuses one tuned cuDNN process while its environment stays the
+same. Each request creates its own handle and plans and releases its graph
+buffers and reference mappings before the next graph.
+
 To benchmark both runtimes without correctness checks, use
 `--runtime pytorch,cudnn --oracle` and omit `--validate pytorch`.
 
@@ -650,10 +661,14 @@ row and the `--validate pytorch` reference row) also gets a tuned run: MIOpen
 exhaustive conv search (`torch.backends.cudnn.benchmark=True`) and TunableOp
 GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 
-- Each tuned row runs in a fresh child process. PyTorch does not share its
-  convolution algorithm cache or TunableOp results between tuned rows.
-- Each child uses a temporary TunableOp file. MIOpen can reuse its own
+- With kept state, CUDA PyTorch reuses a tuned process. Its convolution
+  algorithm cache and TunableOp results stay separate from the OOTB process.
+- ROCm PyTorch starts a fresh tuned process for each graph. Consecutive
+  MIOpen searches in one process can deadlock.
+- Each process uses a temporary TunableOp file. MIOpen can reuse its own
   records under `<work>/tuned/pytorch`, separate from tuned hipDNN.
+- With `--fresh-state`, every tuned PyTorch row starts in a fresh process.
+  No in-memory selection results carry over.
 - The child uses the same timing policy as the OOTB row. On a cache miss,
   the search runs in the untimed first launch.
 - The tool does not validate tuned PyTorch outputs. PyTorch rows have no plan
@@ -661,8 +676,8 @@ GEMM tuning (`PYTORCH_TUNABLEOP_ENABLED=1`, `PYTORCH_TUNABLEOP_TUNING=1`).
 - `tuning_available` is `true` only when the graph has a convolution or
   matmul node. The child searches no other op, so for example SDPA and
   pointwise graphs report `no-search`.
-- `--oracle-timeout` bounds each child. A timeout sets `oracle_error` and
-  leaves the OOTB result intact.
+- `--oracle-timeout` bounds each request. A timeout sets `oracle_error` and
+  leaves the OOTB result intact. A failed worker is discarded.
 - These settings also apply to the `--validate pytorch` reference kernels.
 
 The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`. Both
@@ -894,8 +909,8 @@ The work directory holds the caches and the kernel-selection state:
 - hipDNN can reuse its own Find records, including with `--fast`. Installed
   Find records and caller Find settings still apply. Compile caches are shared.
 - `--fresh-state` starts the suite process and OOTB PyTorch worker with
-  separate empty selection states. Each tuned child gets its own empty
-  state. The tool removes each temporary state when its process exits.
+  separate empty selection states. Each tuned hipDNN or PyTorch row gets
+  its own empty state. Tuned cuDNN searches again for each row.
 - A profiling child (see [Profiling](#profiling)) uses the timed row's
   selection state. It creates no new state.
 - The selection state replaces inherited `HIPDNN_CACHE_DIR` and
@@ -1216,12 +1231,21 @@ After Ctrl-C or SIGTERM the file holds every completed graph and has
 30 seconds after SIGTERM (for example, blocked in a hung GPU kernel) exits
 with code 143 without it. The file then holds the last periodic write.
 
+If a graph reports an unrecoverable fault in the suite's GPU context, the
+tool stops the suite. The final file includes that graph and has
+`run.complete = false`. The diagnostic names the graph and fault.
+Start a new process to run the remaining graphs.
+
+A tuned child fault alone does not stop the suite. The tool records
+`oracle_error` and stops only if the parent context check also finds an
+unrecoverable fault.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. A run where every row is skipped also exits 0. |
-| 1 | An engine row error, a graph error, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
+| 1 | An engine row error, a graph error, an unrecoverable GPU context fault, a failed final result write (a failed periodic write alone does not count), no graph files found, no graph that matches `--tag`, an unreadable tarball or graph store, or a runtime that cannot start. |
 | 2 | Usage error: a bad flag (a `--tag` without `KEY=VALUE`, a store URL without a bucket), a bad config file, an option that the runtime does not support, an unknown `--engine`, an unknown `--knob` ID or wrong `--knob` value type, an unreadable or malformed `--knob-candidates` file, an output path or a `--profiling-output-dir` that cannot be written, or a missing profiler tool. If `-o` is set and a fatal `--knob` fails mid-run, the written file holds the graphs finished so far with `run.complete = false`. Per-graph `--knob` domain or range mismatches skip that row instead. |
 | 3 | At least one engine row failed validation. |
 | 130 | Interrupted by SIGINT (Ctrl-C). |

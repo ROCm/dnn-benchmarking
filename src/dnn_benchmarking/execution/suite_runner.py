@@ -92,7 +92,12 @@ from ..reporting.suite_results import (
 from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRegistry
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
-from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
+from .oracle import (
+    TunedWorkerPool,
+    run_cudnn_tuned,
+    run_hipdnn_tuned,
+    run_pytorch_tuned,
+)
 from .pytorch_dispatch import DISPATCH_NOTICE, preload_torch, try_capture_dispatch
 from .pytorch_worker import PyTorchWorker
 from .worker_process import WorkerError
@@ -132,6 +137,7 @@ class _GraphContext:
     graph_json_str: str = ""  # hipDNN runs only
     resources: ExitStack = field(default_factory=ExitStack)
     pytorch_worker: Optional[PyTorchWorker] = None
+    tuned_workers: Optional[TunedWorkerPool] = None
     input_spec_path: Optional[Path] = None
     reference_row: Optional[ProviderEngineResult] = None
     reference_pending: bool = False
@@ -804,6 +810,8 @@ def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
         return
     ctx.release_inputs()
     extra: Dict[str, Any] = {}
+    if ctx.tuned_workers is not None:
+        extra["pool"] = ctx.tuned_workers
     if row.ootb.timing.rotated_buffers > 1:
         extra["rotate_count"] = row.ootb.timing.rotated_buffers
     if (path := ctx.child_input_spec()) is not None:
@@ -1567,6 +1575,7 @@ def run_graph(
     *,
     pytorch_worker: Optional[PyTorchWorker] = None,
     cuda_worker: bool = False,
+    tuned_workers: Optional[TunedWorkerPool] = None,
 ) -> GraphResult:
     """Run one graph through every planner's runtime, in order.
 
@@ -1594,7 +1603,11 @@ def run_graph(
                 resources,
                 pytorch_worker,
                 cuda_worker,
+                tuned_workers,
             )
+
+    if config.tuned_worker:
+        return attempt(config)
 
     return _with_stall_fallback(
         attempt,
@@ -1613,6 +1626,7 @@ def _run_graph(
     resources: ExitStack,
     pytorch_worker: Optional[PyTorchWorker],
     cuda_worker: bool,
+    tuned_workers: Optional[TunedWorkerPool],
 ) -> GraphResult:
     """One attempt of :func:`run_graph` with ``config``'s policy."""
     graph = GraphResult(
@@ -1664,6 +1678,7 @@ def _run_graph(
         ctx.graph_json_str = json.dumps(graph_json)
         ctx.resources = resources
         ctx.pytorch_worker = pytorch_worker
+        ctx.tuned_workers = tuned_workers
         ctx.input_spec_path = path
         graph.input_fingerprint = ctx.input_fingerprint
         ctx.reference_pending = config.validation.enabled
@@ -1976,6 +1991,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                     reference_outputs=ctx.reference_outputs,
                     input_spec_path=ctx.child_input_spec(),
                     host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
+                    pool=ctx.tuned_workers,
                 )
             return row
 

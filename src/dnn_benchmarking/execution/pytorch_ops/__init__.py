@@ -38,6 +38,7 @@ from .handlers import (  # noqa: F401
     batchnorm,
     conv,
     matmul,
+    moe_grouped_matmul,
     norm,
     pointwise,
     reduction,
