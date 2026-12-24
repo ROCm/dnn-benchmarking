@@ -44,17 +44,34 @@ __device__ u32 philox_word(u64 seed, u64 uid, u64 index) {{
     return c0;
 }}
 
+struct Region {{
+    u64 end_block, dst, table, count, base, uid, mask, axes, rank;
+}};
+static_assert(sizeof(Region) == 9 * sizeof(u64), "fill metadata layout");
+
 template <class Word>
-__device__ void fill(Word* dst, const Word* table, const u64* axes, u32 rank,
-                     u64 count, u64 base, u64 seed, u64 uid, u32 mask) {{
-    const u64 step = u64(gridDim.x) * blockDim.x;
-    for (u64 i = u64(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += step) {{
-        u64 to = i, from = base + i;
-        if (rank) {{
+__device__ void fill(const u64* metadata, u32 size, u64 seed) {{
+    const auto* regions = reinterpret_cast<const Region*>(metadata);
+    const u64 blocks = regions[size - 1].end_block;
+    for (u64 block = blockIdx.x; block < blocks; block += gridDim.x) {{
+        // Find the first region whose block range ends after this block.
+        u32 lo = 0, hi = size - 1;
+        while (lo < hi) {{
+            u32 mid = lo + (hi - lo) / 2;
+            if (block < regions[mid].end_block) hi = mid;
+            else lo = mid + 1;
+        }}
+        const Region& region = regions[lo];
+        const u64 first = lo ? regions[lo - 1].end_block : 0;
+        const u64 i = (block - first) * blockDim.x + threadIdx.x;
+        if (i >= region.count) continue;
+        u64 to = i, from = region.base + i;
+        if (region.rank) {{
+            const u64* axes = metadata + region.axes;
             to = 0;
-            from = base;
+            from = region.base;
             u64 rest = i;
-            for (u32 axis = 0; axis < rank; ++axis) {{
+            for (u32 axis = 0; axis < region.rank; ++axis) {{
                 u64 extent = axes[3 * axis];
                 u64 coord = rest % extent;
                 rest /= extent;
@@ -62,14 +79,16 @@ __device__ void fill(Word* dst, const Word* table, const u64* axes, u32 rank,
                 from += coord * axes[3 * axis + 2];
             }}
         }}
-        dst[to] = table[mask ? (philox_word(seed, uid, from) & mask) : 0];
+        auto* dst = reinterpret_cast<Word*>(region.dst);
+        const auto* table = reinterpret_cast<const Word*>(region.table);
+        u32 mask = region.mask;
+        dst[to] = table[mask ? (philox_word(seed, region.uid, from) & mask) : 0];
     }}
 }}
 
 #define ENTRY(N, Word) \\
-extern "C" __global__ void {INPUT_FILL_PREFIX}##N(Word* dst, const Word* table, const u64* axes, \\
-    u32 rank, u64 count, u64 base, u64 seed, u64 uid, u32 mask) {{ \\
-    fill(dst, table, axes, rank, count, base, seed, uid, mask); \\
+extern "C" __global__ void {INPUT_FILL_PREFIX}##N(const u64* metadata, u32 size, u64 seed) {{ \\
+    fill<Word>(metadata, size, seed); \\
 }}
 ENTRY(1, unsigned char)
 ENTRY(2, unsigned short)
