@@ -1,232 +1,117 @@
+<div align="center">
+
 # dnn-benchmarking
 
-Benchmarking and validation tool for hipDNN graphs.
+**Unified benchmarking and numerical validation for hipDNN graphs across ROCm and CUDA runtimes.**
 
-> **Caution**: This tool is in early development and can change. Do not use
-> it in build workflows or CI gating.
+[![Unit Tests](https://github.com/ROCm/dnn-benchmarking/actions/workflows/unit-tests.yml/badge.svg)](https://github.com/ROCm/dnn-benchmarking/actions/workflows/unit-tests.yml)
+[![Graph Deserialize](https://github.com/ROCm/dnn-benchmarking/actions/workflows/check-deserialize.yml/badge.svg)](https://github.com/ROCm/dnn-benchmarking/actions/workflows/check-deserialize.yml)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Backends](https://img.shields.io/badge/runtimes-hipDNN%20%7C%20PyTorch%20%7C%20cuDNN%20%7C%20rocKE%20%7C%20AITER-ED1C24)](#runtimes)
 
-dnn-benchmarking loads serialized hipDNN graphs (JSON). It runs each graph
-through the installed hipDNN engine plugins, through PyTorch with
-`--runtime pytorch`, through cuDNN Frontend with `--runtime cudnn`, through
-rocKE SDPA kernels with `--runtime rocke`, or through AITER SDPA kernels with
-`--runtime aiter`.
-A comma list such as `--runtime hipdnn,rocke` puts the rows of each runtime
-in the same run. For each engine it measures the device time of one launch
-and, if you ask, compares the output with a PyTorch reference.
+[Quick Start](#quick-start) · [Runtimes](#runtimes) · [Commands](#command-forms) · [Documentation](#documentation) · [Graph Validation](#validating-graphs) · [Tests](#tests)
 
-- One timed loop for all runtimes. The headline number is the median device
-  time per launch (`kernel_med`). For per-launch timing, hipDNN uses a stall
-  gate only for engines that advertise `SUPPORTS_GRAPH_CAPTURE` and on devices
-  that support the gate. Other hipDNN engines use plain events. Their GPU
-  times can include host launch gaps and are not directly comparable with
-  stall-gated times. The benchmark labels these rows and does not rank them
-  against staged rows.
-- Each result records how it was measured: timing mode, cache mode, warmup,
-  sample count, seed and first-call cost.
-- Results go to stdout as tables, progress goes to stderr, and `-o` writes a
-  versioned JSON or CSV file.
-- `dnn-benchmark compare` compares two result files, for example two builds
-  or a ROCm host and a CUDA host.
+</div>
 
-## Requirements
+> [!CAUTION]
+> **Early development:** Interfaces, schemas, and defaults can change. Do not use `dnn-benchmarking` for CI gating or release workflows.
 
-- Python 3.12 or newer.
-- hipDNN backend: an AMD GPU with ROCm, the hipDNN Python bindings
-  (`hipdnn_frontend`) and the engine plugins. `setup_env.py` builds them.
-- PyTorch runtime: a ROCm or CUDA build of PyTorch. hipDNN is not necessary.
-- cuDNN runtime: an NVIDIA GPU, CUDA PyTorch, and cuDNN Frontend. Use
-  `setup_env.py --mode cuda`. See [CUDA benchmarks](docs/usage.md#cudnn-runtime).
-- rocKE runtime: a ROCm build of PyTorch and the rocKE Python packages
-  (`setup_env.py` installs them on Linux). See
-  [docs/usage.md](docs/usage.md#rocke-runtime).
-- AITER runtime: a ROCm build of PyTorch and AITER from the `aiter`
-  submodule (`setup_env.py` installs it on Linux). See
-  [docs/usage.md](docs/usage.md#aiter-runtime).
-- `--validate pytorch`: any PyTorch build. A CPU build is sufficient.
-- Optional: amdsmi for GPU clocks and throttle status; `rocprofv3`, `perf`
-  and `rocprof-compute` for the profiling flags.
+## Runtimes
 
-With ROCm torch and a separate `--rocm-prefix`, two hipDNN backends can be
-visible in one process. Read the
-[mixed-prefix guidance](docs/setup.md#mixed-rocm-torch-and-hipdnn-prefixes)
-before using `--validate pytorch` with that setup.
+Runs serialized hipDNN graphs (`.json`) through one or more runtimes in a single pass (`--runtime hipdnn,rocke`), measures median kernel time (`kernel_med`), and optionally validates outputs against a PyTorch reference. Timing is stall-gated where the engine and device support it. Other rows can include host launch gaps, so the tool labels them and does not rank them against stall-gated rows.
+
+| Runtime | Flag | Platform | Requirements |
+|---|---|---|---|
+| **hipDNN** | `hipdnn` *(default)* | AMD ROCm | `hipdnn_frontend` + engine plugins (`setup_env.py` builds both) |
+| **PyTorch** | `--runtime pytorch` | AMD ROCm / NVIDIA CUDA | ROCm or CUDA PyTorch >= 2.5 (no hipDNN required) |
+| **cuDNN** | `--runtime cudnn` | NVIDIA CUDA | CUDA PyTorch + cuDNN Frontend (`setup_env.py --mode cuda`). See [cuDNN runtime](docs/usage.md#cudnn-runtime) |
+| **rocKE** | `--runtime rocke` | AMD ROCm (Linux) | See [rocKE runtime](docs/usage.md#rocke-runtime) |
+| **AITER** | `--runtime aiter` | AMD ROCm (Linux) | See [AITER runtime](docs/usage.md#aiter-runtime) |
+| **Synthetic** | `--runtime synthetic` | AMD ROCm / NVIDIA CUDA | GPU driver and runtime compiler only; no graphs. See [Synthetic runtime](docs/usage.md#synthetic-runtime) |
+| **Validation** | `--validate pytorch` | Any | Any PyTorch >= 2.5 (CPU build is sufficient) |
+| **Profiling** | `--pmc` / `--trace` / `--perf` / `--roofline` | AMD ROCm (Linux) | Optional: `amdsmi`, `rocprofv3`, `perf`, `rocprof-compute` |
+
+> [!WARNING]
+> **Mixed-prefix hazard:** Using ROCm PyTorch with a separate `--rocm-prefix` can expose two `libhipdnn_backend.so` builds in one process. Read [Mixed ROCm torch and hipDNN prefixes](docs/setup.md#mixed-rocm-torch-and-hipdnn-prefixes) before combining them with `--validate pytorch`.
 
 ## Quick start
 
-1. Set up the environment (ROCm host). See [docs/setup.md](docs/setup.md)
-   for CUDA hosts, CPU-only PyTorch and Docker.
-
-   ```bash
-   python3 setup_env.py --mode rocm --workspace .workspace
-   source .workspace/.venv/bin/activate
-   ```
-
-2. Benchmark one graph with all engines that support it:
-
-   ```bash
-   dnn-benchmark -g graphs/sample_conv_fwd.json
-   ```
-
-   ```text
-   sample_conv_fwd (sample_conv_fwd_16x16x16x16_k16_3x3)  [c6ab89a41cb4]
-     engine                       verdict    kernel_med  iqr%    submit  tflops  gbps  vs_best
-     MIOPEN_ENGINE                unchecked   25.44 µs    1.9  11.55 µs    0.74  21.0    1.00x
-     MIOPEN_ENGINE_DETERMINISTIC  unchecked   25.60 µs    1.3  11.47 µs    0.74  20.8    0.99x
-   ```
-
-3. Run the same graph through PyTorch:
-
-   ```bash
-   dnn-benchmark -g graphs/sample_conv_fwd.json --runtime pytorch
-   ```
-
-4. Benchmark a set of graphs, validate the outputs and write the results:
-
-   ```bash
-   dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.json
-   dnn-benchmark -g 'graphs/*.json' -o results.csv
-   ```
-
-5. Compare two result files. `speedup = A / B`; more than 1 means B is
-   faster:
-
-   ```bash
-   dnn-benchmark compare base.json results.json
-   ```
-
-   To compare hipDNN rows in a mixed-runtime result with a separate
-   PyTorch baseline, add `--hipdnn-vs-pytorch`:
-
-   ```bash
-   dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
-   ```
-
-More examples:
+**1. Bootstrap environment** *(Python 3.12+; see [docs/setup.md](docs/setup.md) for CUDA, CPU-only, or Docker)*
 
 ```bash
-# Select engines by name, hex ID or decimal ID, in order
-dnn-benchmark -g graphs/sample_conv_fwd.json -e MIOPEN_ENGINE -v
-
-# Cold cache, at least 200 iterations and 100 ms of kernel time
-dnn-benchmark -g graphs/sample_conv_fwd.json -i 200 --min-time-ms 100 --cache-mode cold
-
-# rocKE block timing: each of 100 samples times 50 back-to-back launches
-dnn-benchmark -g 'graphs/*.json' --iters 100 --timing-block 50
-
-# Run every headline convolution of the public graph store (see docs/graph-store.md)
-dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ \
-  --tag workload=headline --tag operation=convolution -o conv.json
-
-# Repeatable recipe; CLI flags override the file
-dnn-benchmark --config sample_configs/basic.toml.example -g graphs/sample_conv_fwd.json
+python3 setup_env.py --mode rocm --workspace .workspace
+source .workspace/.venv/bin/activate
 ```
 
-## Exit codes
+**2. Benchmark a graph** *(hipDNN or PyTorch)*
 
-| Code | Meaning |
-|---|---|
-| 0 | Success. |
-| 1 | Engine row error, graph error, failed final result write, no graph files, or runtime not available. |
-| 2 | Usage or config error. |
-| 3 | An engine row failed validation. |
-| 130 / 143 | Interrupted by SIGINT / SIGTERM. A partial result file has `run.complete = false`. |
+```bash
+dnn-benchmark -g graphs/sample_conv_fwd.json
+dnn-benchmark -g graphs/sample_conv_fwd.json --runtime pytorch
+```
+
+**3. Validate a suite and save results**
+
+```bash
+dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.json
+dnn-benchmark -g 'graphs/*.json' --validate pytorch -o results.csv
+```
+
+**4. Compare two runs** *(`speedup = A / B`; `> 1.0` means `B` is faster)*
+
+```bash
+dnn-benchmark compare base.json results.json
+dnn-benchmark compare pytorch.json hipdnn.json --hipdnn-vs-pytorch --by default
+```
+
+## Command forms
+
+```text
+dnn-benchmark -g PATH [PATH ...] [options]
+dnn-benchmark --runtime synthetic [options]
+dnn-benchmark --config FILE [options]
+dnn-benchmark compare A.json B.json [options]
+```
+
+> [!TIP]
+> `python -m dnn_benchmarking` is equivalent to `dnn-benchmark`. Run `dnn-benchmark --help`, `dnn-benchmark compare --help`, or `python3 setup_env.py --help` for the authoritative CLI option reference.
 
 ## Documentation
 
-| Document | Content |
+| Doc | Scope |
 |---|---|
-| [docs/setup.md](docs/setup.md) | `setup_env.py`: installation modes, CMake defines, rocm-libraries source, CUDA hosts, Docker. |
-| [docs/usage.md](docs/usage.md) | All CLI options, engine selection, config files, console output, exit codes, `compare`, profiling. |
-| [docs/graph-store.md](docs/graph-store.md) | The graph store: object keys, the tag vocabulary, `--tag` queries, the upload procedure. |
-| [docs/methodology.md](docs/methodology.md) | What `kernel_med` measures, warmup, cache modes, stop rule, statistics, parity with rocKE and PyTorch, known limits. |
-| [docs/results-schema.md](docs/results-schema.md) | Result file schema version 3 (JSON and CSV). |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | ROCm library paths, profiler requirements, profiling artefacts. |
-| [AGENTS.md](AGENTS.md) | Architecture and development rules. |
+| [docs/setup.md](docs/setup.md) | `setup_env.py` installation modes, Quartz/nightly pins, CMake defines, AITER, CUDA, Docker |
+| [docs/usage.md](docs/usage.md) | Engine selection, runtimes, `--fast`, `--oracle`, config files, [exit codes](docs/usage.md#exit-codes), `compare` |
+| [docs/graph-store.md](docs/graph-store.md) | S3 object keys, tag vocabulary, `--tag` queries, upload workflow |
+| [docs/methodology.md](docs/methodology.md) | `kernel_med`, stall-gating, cache modes, stop rules, statistics, parity, limits |
+| [docs/results-schema.md](docs/results-schema.md) | Result schema v3 contract (JSON and CSV) |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | ROCm library paths, profiler permissions, artefacts |
+| [AGENTS.md](AGENTS.md) | Architecture and development rules |
 
-`dnn-benchmark --help` is the authoritative option list.
+## Validating graphs
 
-## Graph store
+Run `tools/check_deserialize.py` before uploading graphs to the store (accepts globs, directories, and tarball trees; exits non-zero on failure):
 
-The benchmark graphs are in a public graph store, one JSON object for each
-graph. The tags in each graph select it. Anyone can read the store without
-credentials:
+| Command | hipDNN build | Purpose |
+|---|---|---|
+| `python tools/check_deserialize.py --level json --src src graphs` | No | Pure-Python loader check |
+| `python tools/check_deserialize.py --level opgraph graphs` | Yes | Full backend opgraph deserialize + finalize |
+| `python tools/check_deserialize.py --level json --src src <work>/graph-store/therock-dvc/dnn-benchmarking-graphs` | No | Local graph store copy |
 
-```bash
-# Every headline graph; the first run copies the store into the work directory
-dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ --tag workload=headline
-```
+<details>
+<summary><strong>SDPA validation warning codes</strong> (<code>NOSCALE</code>, <code>DECODE</code>)</summary>
 
-The `workload` tag groups the graphs:
+- **`NOSCALE`** *(exit 0; `--strict-scale` fails)*: SDPA forward/backward node has neither `attn_scale_value` nor `scale_tensor_uid` (hipDNN defaults to `1.0`, matching cuDNN).
+- **`DECODE`** *(exit 0; `--strict-decode-mask` fails)*: Causal SDPA node has `Sq = 1` with a top-left effective diagonal (attends only key 0). Other effective top-left causal nodes with `Sq != Skv` also warn; bottom-right is standard for decode and chunked prefill.
 
-- `workload=headline`: the small, curated set for regression monitoring.
-  `operation` splits it into `convolution`, `batchnorm`, `sdpa`, `matmul`,
-  `moe` and `norm`. No ROCm engine implements RMSNorm or LayerNorm yet, so
-  the `operation=norm` graphs have no applicable engines today.
-- `workload=microbench`: larger shape sweeps and per-source collections
-  (`source=aiter`, `source=rocke`, ...).
-- `workload=model`: workloads for each model (`model=...`).
-- `workload=corpus`: reference collections across models with minimal graph
-  overlap inside each collection: convolution, SDPA forward and SDPA
-  backward.
-
-[docs/graph-store.md](docs/graph-store.md) gives the tag vocabulary, the
-query for each old `Workloads/` set, and the upload procedure.
+</details>
 
 ## Tests
 
-```bash
-pytest -m "not gpu"        # unit tests, any host
-pytest                     # GPU host (ROCm or CUDA): unit + GPU tests
-```
+- **Unit tests (any host):** `pytest -m "not gpu"`
+- **Full suite (ROCm / CUDA GPU):** `pytest` — see [AGENTS.md#tests](AGENTS.md#tests)
 
-See [AGENTS.md](AGENTS.md#tests) for the test tiers and markers.
+### Related tools
 
-### Validating graphs
-
-`tools/check_deserialize.py` checks that graph JSON files deserialize and validate
-without building a plan or running a kernel. It has two validation levels:
-
-```bash
-# Pure-Python loader only (no hipDNN build required)
-python tools/check_deserialize.py --level json --src src graphs
-
-# Full deserialize + build/finalize the backend operation graph (needs a built hipDNN)
-python tools/check_deserialize.py --level opgraph graphs
-
-# The local copy of the graph store (after one dnn-benchmark -g s3://... run)
-python tools/check_deserialize.py --level json --src src \
-  <work>/graph-store/therock-dvc/dnn-benchmarking-graphs
-```
-
-Run this before you upload new graphs to the store, to confirm hipDNN can load them. Paths may
-be globs, directories, or tarball-extracted trees; the script exits non-zero on any
-failure and prints the first failures with their error messages.
-
-Both levels also report an SDPA node (forward or backward) that sets neither
-`attn_scale_value` nor `scale_tensor_uid`. hipDNN reads an absent scale as 1.0,
-the same as cuDNN, so the graph is valid; it just measures 1.0 instead of the
-scale its source used, usually `1/sqrt(head_dim)`. Such nodes print as
-`NOSCALE` and still exit 0; pass `--strict-scale` to make them failures.
-A causal SDPA node with Sq = 1 whose effective diagonal is top-left attends
-only to key 0, which no decode step means (a decode step is unmasked or
-bottom-right). 131 graphs of the graph store are written that way (57 of
-them `workload=corpus direction=bwd`), so the
-check prints them as `DECODE` and still exits 0; pass `--strict-decode-mask`
-to make them failures once those graphs are regenerated. Other effective
-top-left causal nodes with Sq != Skv print a warning, because decode and
-chunked prefill workloads almost always use bottom-right alignment.
-
-"Effective" is the mask hipDNN resolves, which is not always the one the JSON
-names. A deprecated causal flag acts as `right_bound = 0` when `right_bound`
-is unset, and the stored `left_bound` and `diagonal_alignment` still apply
-(hipDNN's `resolveDiagonalBand`). Thus `causal_mask: true` with
-`BOTTOM_RIGHT` runs bottom-right, and `causal_mask_bottom_right: true` forces
-bottom-right.
-Setting both causal flags fails the check, as hipDNN rejects that pair. Only
-`right_bound >= 0` masks the right side, so a node carrying a `left_bound`
-alone is a window that stays open on the right, which is never causal.
-
-## Related tools
-
-For the MIOpen shape conversion tool, see
-[`dnn-convert-shapes`](https://github.com/ROCm/rocm-libraries/tree/develop/projects/hipdnn/tools/dnn-convert-shapes).
+- [`dnn-convert-shapes`](https://github.com/ROCm/rocm-libraries/tree/develop/projects/hipdnn/tools/dnn-convert-shapes)
