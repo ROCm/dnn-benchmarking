@@ -42,6 +42,7 @@ jobs:
       matrix:
         include:
           - os: aws-linux-scale-rocm-small
+            runner: az-linux-scale-rocm-small-prod
             platform: linux
           - os: aws-windows-scale-rocm-prod
             runner: az-windows-scale-rocm-default-prod
