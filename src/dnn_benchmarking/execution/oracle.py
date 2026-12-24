@@ -3,29 +3,24 @@
 
 """Oracle pass: time a tuned run next to a row's OOTB run.
 
-Every tuned run is a child process, so it can use the tuned selection state
-of the work dir (``common.work_dir``: hipDNN cache and MIOpen user database,
-kept across commands) while the row's OOTB run, in this process, uses the
-OOTB state: MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. A
-hipDNN row's tuned run builds the same engine with the
-``global.benchmarking`` knob in ``cli/hipdnn_tuned_child.py``
-(:func:`run_hipdnn_tuned`); a PyTorch row's tuned run is the normal CLI in
-``cli/pytorch_tuned_child.py`` (:func:`run_pytorch_tuned`). A failed tuned
-run sets ``row.oracle_error`` and never fails the row.
+Every tuned row gets a fresh child process. hipDNN and PyTorch use separate
+tuned selection states and never write the OOTB state. A fresh process also
+avoids MIOpen tuning deadlocks and reuse of PyTorch's in-memory results.
+A failed tuned run sets ``row.oracle_error`` without failing the OOTB row.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Collection, Dict, List, Optional
 
 import numpy as np
 
-from ..common.work_dir import SelectionState, tuned_state, work_dir
+from ..common.rocm_runtime import profiler_child_env
+from ..common.work_dir import SelectionRuntime, SelectionState, kept_state, work_dir
 from ..config.benchmark_config import SuiteConfig
 from ..metrics._diagnostic import warn_once
 from ..metrics._subprocess import run_capped
@@ -36,13 +31,16 @@ from ..reporting.suite_results import (
     OracleResult,
     ProviderEngineResult,
 )
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from ..validation import ReferenceOutput
+from .pytorch_dispatch import DISPATCH_NOT_RECORDED, DISPATCH_NOTICE
 from .timing import (
     STALL_RERUN_REASON,
     Measurement,
+    MixedModeFallbackError,
     StallFallbackError,
     release_flush_buffers,
 )
+from .tuned_validation import IPC_FAILURE, ReferenceIpcUnavailable, run_with_references
 
 #: hipDNN knob that makes a provider sample its candidate kernels on the first
 #: execute() and keep the fastest (kernel ingestor, MIOpen).
@@ -65,13 +63,13 @@ _PYTORCH_TUNABLE_OPS = frozenset(
 
 
 def output_file(out_dir: Path, uid: int) -> Path:
-    """Path of the tuned child's saved output tensor ``uid``."""
+    """Path of a child's saved output tensor ``uid``."""
     return out_dir / f"output_{uid}.npy"
 
 
 @dataclass(frozen=True)
 class _SavedOutputs:
-    """The tuned child's saved outputs, as a ``validate`` callable reads them."""
+    """A child's saved outputs, exposed through the validation interface."""
 
     out_dir: Path
 
@@ -97,20 +95,21 @@ def _set_throughputs(oracle: OracleResult, row: ProviderEngineResult) -> None:
 
 
 def _tuned_state(
-    config: SuiteConfig, fresh_root: Optional[Path] = None
+    config: SuiteConfig, runtime: SelectionRuntime, fresh_root: Path
 ) -> SelectionState:
     """The tuned selection state, created.
 
-    When ``config.fresh_state`` is set and ``fresh_root`` is supplied, create
-    an isolated empty selection state inside the child's temporary directory
-    instead of reusing the persistent ``<work>/tuned`` state.
+    Fresh runs use the child's temporary directory. Other runs keep state
+    across commands for that runtime and Find policy.
     """
-    if config.fresh_state and fresh_root is not None:
+    if config.fresh_state:
         return SelectionState.under(fresh_root / "tuned-state").create()
-    return tuned_state(work_dir(config.benchmark_work_dir)).create()
+    return kept_state(work_dir(config.benchmark_work_dir), runtime, tuned=True).create()
 
 
-def _child_failure(proc: "subprocess.CompletedProcess[str]") -> str:
+def _child_failure(
+    proc: subprocess.CompletedProcess[str] | subprocess.TimeoutExpired,
+) -> str:
     """The child's last error line, or its last line, for an error message."""
     lines = [
         line.strip()
@@ -130,6 +129,7 @@ def _hipdnn_tuned_argv(
     save_outputs: bool,
     *,
     rotate_count: int = 1,
+    knobs: Optional[Dict[str, Any]] = None,
 ) -> List[str]:
     """Argv of ``cli/hipdnn_tuned_child.py``, with the full timing policy."""
     argv = [
@@ -155,6 +155,8 @@ def _hipdnn_tuned_argv(
         argv.append("--save-outputs")
     if rotate_count > 1:
         argv += ["--rotate-count", str(rotate_count)]
+    if knobs:
+        argv += ["--knobs", json.dumps(knobs)]
     return argv
 
 
@@ -164,15 +166,13 @@ def _hipdnn_tuned_argv(
 TUNED_CHILD_ENV = {"HIPDNN_FORCE_BENCHMARKING": "1"}
 
 
-def _hipdnn_tuned_env(
-    config: SuiteConfig, fresh_root: Optional[Path] = None
-) -> Dict[str, str]:
+def _hipdnn_tuned_env(config: SuiteConfig, fresh_root: Path) -> Dict[str, str]:
     """The tuned child's environment: :data:`TUNED_CHILD_ENV` and the tuned
     selection state (``HIPDNN_CACHE_DIR``, ``MIOPEN_USER_DB_PATH``). An
     inherited ``HIPDNN_DISABLE_CACHE`` stays as it is."""
-    env = dict(os.environ)
+    env = profiler_child_env()
     env.update(TUNED_CHILD_ENV)
-    env.update(_tuned_state(config, fresh_root).env())
+    env.update(_tuned_state(config, "hipdnn", fresh_root).env())
     return env
 
 
@@ -184,16 +184,18 @@ def run_hipdnn_tuned(
     engine_id: int,
     plugin_path: Optional[Path],
     config: SuiteConfig,
-    validate: Optional[Callable[[Any], CorrectnessResult]],
+    validate_philox: Optional[Callable[[Any], CorrectnessResult]],
     rotate_count: int = 1,
+    input_spec_path: Optional[Path] = None,
+    reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
+    host_uids: Collection[int] = (),
 ) -> None:
     """Time the engine's tuned plan in a child; attach it as ``row.oracle``.
 
-    Call after the row's OOTB buffers and plans are released, so the child's
-    VRAM does not stack on them. With ``validate``, the child saves its
-    outputs and this process grades them with ``validate(outputs)``, where
-    ``outputs`` reads the saved files (:class:`_SavedOutputs`). The child's
-    first, untimed launch runs the search, so the search cost lands in
+    Do not overlap this measurement with other GPU timing or retain OOTB
+    buffers during it. The child validates against the supplied references.
+    For Philox dropout, the parent validates the child's outputs against
+    its own RNG dump. On a cache miss, the search contributes to
     ``timing.first_call_ms``.
 
     Raises:
@@ -208,14 +210,25 @@ def run_hipdnn_tuned(
             child_extra: Dict[str, Any] = {}
             if rotate_count > 1:
                 child_extra["rotate_count"] = rotate_count
-            result = _run_hipdnn_tuned_child(
-                graph_path,
-                engine_id,
-                plugin_path,
-                config,
+            if input_spec_path is not None:
+                child_extra["input_spec_path"] = input_spec_path
+            if row.knobs:
+                child_extra["knobs"] = row.knobs
+            result = run_with_references(
+                lambda: _run_hipdnn_tuned_child(
+                    graph_path,
+                    engine_id,
+                    plugin_path,
+                    config,
+                    out_dir,
+                    save_outputs=validate_philox is not None,
+                    **child_extra,
+                ),
                 out_dir,
-                save_outputs=validate is not None,
-                **child_extra,
+                config.validation,
+                reference_outputs,
+                host_uids,
+                FAILURE_FILE,
             )
             m = Measurement(**result["measurement"])
             oracle = OracleResult(
@@ -227,22 +240,43 @@ def run_hipdnn_tuned(
                 workspace_bytes=(
                     result["workspace_bytes"] if config.metrics.basic else None
                 ),
+                dispatch=result.get("dispatch"),
             )
             _set_throughputs(oracle, row)
-            if validate is not None:
-                oracle.correctness = validate(_SavedOutputs(out_dir))
-                if oracle.correctness.explicitly_failed:
-                    warn_once(
-                        "oracle_correctness",
-                        f"tuned plan for {what} failed validation; no speedup "
-                        "is reported",
-                    )
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
+            if oracle.correctness is not None and oracle.correctness.explicitly_failed:
+                warn_once(
+                    "oracle_correctness",
+                    f"tuned plan for {what} failed validation; no speedup "
+                    "is reported",
+                )
         except StallFallbackError:
             raise  # The suite runner remeasures the whole graph unstalled.
         except Exception as e:
             _record_error(row, what, e)
             return
     row.oracle = oracle
+    _record_tuned_dispatch_warning(row, result)
+
+
+def _set_tuned_correctness(oracle, result, reference_outputs, validate_philox, out_dir):
+    if result.get("correctness") is not None:
+        oracle.correctness = CorrectnessResult(**result["correctness"])
+    elif reference_outputs is not None:
+        raise RuntimeError("tuned child returned no verdict")
+    elif validate_philox is not None:
+        oracle.correctness = validate_philox(_SavedOutputs(out_dir))
+
+
+def _record_tuned_dispatch_warning(
+    row: ProviderEngineResult, result: Dict[str, Any]
+) -> None:
+    warning = result.get("dispatch_warning")
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [f"tuned run: {warning}"]
 
 
 def _run_hipdnn_tuned_child(
@@ -254,6 +288,8 @@ def _run_hipdnn_tuned_child(
     save_outputs: bool,
     *,
     rotate_count: int = 1,
+    input_spec_path: Optional[Path] = None,
+    knobs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run ``cli/hipdnn_tuned_child.py``; return its ``result.json``.
 
@@ -275,7 +311,10 @@ def _run_hipdnn_tuned_child(
         out_dir,
         save_outputs,
         rotate_count=rotate_count,
+        knobs=knobs,
     )
+    if input_spec_path is not None:
+        argv += ["--input-spec", str(input_spec_path)]
     try:
         proc = run_capped(argv, timeout_s, env=_hipdnn_tuned_env(config, out_dir))
     except subprocess.TimeoutExpired:
@@ -287,11 +326,109 @@ def _run_hipdnn_tuned_child(
         failure = json.loads(failure_path.read_text())
         if failure["kind"] == "stall":
             raise StallFallbackError(failure["message"])
+        if failure["kind"] == IPC_FAILURE:
+            raise ReferenceIpcUnavailable(failure["message"])
         raise RuntimeError(failure["message"])
     result_path = out_dir / RESULT_FILE
     if proc.returncode != 0 or not result_path.is_file():
         raise RuntimeError(
             f"tuned hipDNN child exited {proc.returncode}: {_child_failure(proc)}"
+        )
+    return json.loads(result_path.read_text())
+
+
+def run_cudnn_tuned(
+    *,
+    row: ProviderEngineResult,
+    graph_path: Path,
+    config: SuiteConfig,
+    validate_philox: Optional[Callable[[Any], CorrectnessResult]],
+    rotate_count: int,
+    reference_outputs: Optional[Dict[int, ReferenceOutput]] = None,
+    input_spec_path: Optional[Path] = None,
+    host_uids: Collection[int] = (),
+) -> None:
+    """Attach one independently measured cuDNN tuning winner."""
+    with tempfile.TemporaryDirectory(prefix="dnn-bench-cudnn-tuned-") as state:
+        out_dir = Path(state)
+        timeout_s = config.oracle_timeout_s or None
+        try:
+            release_flush_buffers()
+            argv = [
+                sys.executable,
+                "-m",
+                "dnn_benchmarking.cli.cudnn_tuned_child",
+                "--graph",
+                str(graph_path),
+                "--seed",
+                str(config.seed),
+                "--input-recipe",
+                config.input_recipe,
+                "--timing-policy",
+                json.dumps(asdict(config.timing_policy)),
+                "--out-dir",
+                str(out_dir),
+                "--rotate-count",
+                str(rotate_count),
+            ]
+            if input_spec_path is not None:
+                argv += ["--input-spec", str(input_spec_path)]
+            if validate_philox is not None:
+                argv.append("--save-outputs")
+            result = run_with_references(
+                lambda: _run_cudnn_tuned_child(argv, timeout_s, out_dir),
+                out_dir,
+                config.validation,
+                reference_outputs,
+                host_uids,
+                FAILURE_FILE,
+            )
+            m = Measurement(**result["measurement"])
+            oracle = OracleResult(
+                tuning_available=result["tuning_available"],
+                cpu_build_time_ms=result["build_ms"],
+                timing=TimingInfo.from_measurement(m),
+                gpu_kernel_stats=BenchmarkStats.from_timings(m.kernel_ms),
+                host_stats=BenchmarkStats.from_timings(m.host_ms),
+                workspace_bytes=(
+                    result["workspace_bytes"] if config.metrics.basic else None
+                ),
+                dispatch=result.get("dispatch"),
+                selection=result["selection"],
+            )
+            _set_throughputs(oracle, row)
+            _set_tuned_correctness(
+                oracle, result, reference_outputs, validate_philox, out_dir
+            )
+            row.oracle = oracle
+            _record_tuned_dispatch_warning(row, result)
+        except StallFallbackError:
+            raise
+        except Exception as e:
+            _record_error(row, f"cuDNN on {graph_path.stem}", e)
+
+
+def _run_cudnn_tuned_child(argv, timeout_s, out_dir):
+    try:
+        proc = run_capped(argv, timeout_s)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"tuned cuDNN child timed out after {timeout_s} s (--oracle-timeout)"
+        ) from None
+    failure_path = out_dir / FAILURE_FILE
+    if failure_path.is_file():
+        failure = json.loads(failure_path.read_text())
+        if failure["kind"] == "mixed":
+            raise MixedModeFallbackError(failure["message"])
+        if failure["kind"] == "stall":
+            raise StallFallbackError(failure["message"])
+        if failure["kind"] == IPC_FAILURE:
+            raise ReferenceIpcUnavailable(failure["message"])
+        raise RuntimeError(failure["message"])
+    result_path = out_dir / RESULT_FILE
+    if proc.returncode or not result_path.is_file():
+        raise RuntimeError(
+            f"tuned cuDNN child exited {proc.returncode}: {_child_failure(proc)}"
         )
     return json.loads(result_path.read_text())
 
@@ -348,8 +485,6 @@ def _pytorch_tuned_argv(
     ]
     if config.pytorch_rocm_fa_library is not None:
         argv += ["--pytorch-rocm-fa-library", config.pytorch_rocm_fa_library]
-    if config.pytorch_dispatch:
-        argv.append("--pytorch-dispatch")
     if config.fresh_state:
         argv.append("--fresh-state")
     if not config.timing_policy.stall_gate:
@@ -362,6 +497,7 @@ def _run_pytorch_tuned_child(
     config: SuiteConfig,
     *,
     rotate_count: Optional[int] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Time tuned PyTorch in a fresh process and return its result row.
 
@@ -380,14 +516,17 @@ def _run_pytorch_tuned_child(
     with tempfile.TemporaryDirectory(prefix="dnn-bench-pytorch-tuned-") as state_dir:
         output = Path(state_dir) / "result.json"
         timeout_s = config.oracle_timeout_s or None
+        argv = _pytorch_tuned_argv(
+            graph_path, config, output, rotate_count=rotate_count
+        )
+        if input_spec_path is not None:
+            argv += ["--internal-input-spec", str(input_spec_path)]
         try:
             proc = run_capped(
-                _pytorch_tuned_argv(
-                    graph_path, config, output, rotate_count=rotate_count
-                ),
+                argv,
                 timeout_s,
                 env=tuned_subprocess_env(
-                    state_dir, _tuned_state(config, Path(state_dir))
+                    state_dir, _tuned_state(config, "pytorch", Path(state_dir))
                 ),
             )
         except subprocess.TimeoutExpired:
@@ -432,6 +571,7 @@ def run_pytorch_tuned(
     graph_name: str,
     config: SuiteConfig,
     rotate_count: Optional[int] = None,
+    input_spec_path: Optional[Path] = None,
 ) -> None:
     """Attach a tuned PyTorch run as ``row.oracle``; never fails the row.
 
@@ -449,11 +589,19 @@ def run_pytorch_tuned(
             ``row.oracle_error``.
     """
     try:
-        child = _run_pytorch_tuned_child(graph_path, config, rotate_count=rotate_count)
+        extra = (
+            {"input_spec_path": input_spec_path} if input_spec_path is not None else {}
+        )
+        child = _run_pytorch_tuned_child(
+            graph_path, config, rotate_count=rotate_count, **extra
+        )
         plan = child["ootb"]
+        timing = TimingInfo(**plan["timing"])
+        kernel = _stats(plan["kernel"], timing.samples)
+        host = _stats(plan["host"], timing.samples)
         if (
             config.timing_policy.stall_gate
-            and plan["timing"]["fallback_reason"] == STALL_RERUN_REASON
+            and timing.fallback_reason == STALL_RERUN_REASON
         ):
             raise StallFallbackError("stall gate failed in the tuned PyTorch child")
         oracle = OracleResult(
@@ -461,9 +609,9 @@ def run_pytorch_tuned(
                 node.get("type") in _PYTORCH_TUNABLE_OPS
                 for node in graph_json.get("nodes") or []
             ),
-            timing=(timing := TimingInfo(**plan["timing"])),
-            gpu_kernel_stats=_stats(plan["kernel"], timing.samples),
-            host_stats=_stats(plan["host"], timing.samples),
+            timing=timing,
+            gpu_kernel_stats=kernel,
+            host_stats=host,
             dispatch=plan["dispatch"],
         )
         _set_throughputs(oracle, row)

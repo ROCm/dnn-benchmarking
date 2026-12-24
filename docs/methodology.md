@@ -8,9 +8,8 @@ CLI options: `dnn-benchmark --help`. Code: `src/dnn_benchmarking/execution/timin
 
 - The headline number is `kernel_med`: the median device time of one launch
   of the graph. It is in the table and in `ootb.kernel.median_ms`.
-- One loop (`timing.measure`) times hipDNN engines, the PyTorch runtime, the
-  rocKE runtime and the AITER runtime. All runtimes share the warmup, stop
-  rule, cache mode and statistics.
+- One loop (`timing.measure`) times hipDNN engines, cuDNN, PyTorch, rocKE, AITER and
+  the synthetic runtime. All share the warmup, stop rule, cache mode and statistics.
 - rocKE rows launch with `rocke.runtime.no_fence`. A fenced rocKE launch
   syncs the host after each call. AITER rows launch on the torch default stream.
 - Each plan records its method in `timing`: mode, timer, cache mode, warmup
@@ -20,9 +19,9 @@ CLI options: `dnn-benchmark --help`. Code: `src/dnn_benchmarking/execution/timin
 
 ## What `kernel_med` measures
 
-The default mode is `staged`. Each timed iteration:
+The default mode is `staged`, when available. Each timed iteration:
 
-1. Arms a stall gate (`hipStreamWaitValue32`). The stream stops at the gate.
+1. Arms a stall gate. The stream stops at the gate.
 2. Records the start event.
 3. Reads the host clock, calls `enqueue()` (one launch), reads the clock again.
 4. Records the stop event.
@@ -32,20 +31,33 @@ The default mode is `staged`. Each timed iteration:
 The span is device time of one launch. The host enqueues all work before the
 gate opens, so no host launch gap falls inside a multi-kernel graph.
 
-`staged` needs the HIP timer (`hipdnn_frontend` with the `HipStallGate`
-binding, including `timed_out`) and stream wait-value support. If either is
-missing, the tool uses `events` mode and records the reason in `timing.fallback_reason`:
+Requirements for `staged`:
+
+- **ROCm:** the HIP timer, the `HipStallGate` binding with watchdog state (`timed_out`),
+  and device support for `hipStreamWaitValue32`.
+- **NVIDIA:** PyTorch CUDA events and a one-thread CUDA gate kernel before the start
+  event. The gate polls mapped host memory and exits on release or after 250 ms of device
+  time. It needs compute capability 7.0 or later, host memory mapping and `cuda-bindings`.
+- **Synthetic runtime:** native HIP or CUDA events and a polling GPU gate with the same
+  250 ms limit. No framework bindings.
+- **hipDNN:** the engine must also advertise `SUPPORTS_GRAPH_CAPTURE`. The note tells
+  whether the engine can queue work on a stalled stream. The tool captures no graph.
+
+Otherwise the tool uses `events` mode and records the reason in `timing.fallback_reason`:
 
 | Reason | Cause |
 |---|---|
-| `staged timing requires the hip timer` | PyTorch runtime on CUDA, or ROCm without `hipdnn_frontend`. |
+| `staged timing requires the hip timer` | No usable HIP timer and no NVIDIA CUDA stream. |
+| `CUDA stall gate unavailable: ...` | CUDA bindings, capability, module loading or signal allocation are unavailable. |
 | `hipdnn_frontend is missing staging bindings: ...` | Old `hipdnn_frontend` (for example, without `HipStallGate.timed_out`). |
 | `device does not support hipStreamWaitValue32` | Device or driver has no stream wait-value support. |
+| `engine does not advertise SUPPORTS_GRAPH_CAPTURE; ...` | The hipDNN engine does not report the note. |
+| `could not query SUPPORTS_GRAPH_CAPTURE; ...` | The hipDNN binding cannot read the engine's notes. |
 | `host sync in enqueue: ...` | The PyTorch graph reads a device value on the host. A stalled stream would never complete. |
 | `stall gate failed in this graph; every row remeasured unstalled` | Watchdog rule (below). |
 | `another row in this graph fell back to events; every row remeasured in events mode` | Mixed-row rule (below). |
 
-**Fallback rules.** All rows of a graph share one timing mode.
+**Fallback rules:**
 
 - **Watchdog.** If the gate cannot arm or be created, or the watchdog releases
   it before the enqueue finishes, the sample includes host gaps and is invalid.
@@ -58,8 +70,13 @@ missing, the tool uses `events` mode and records the reason in `timing.fallback_
 
 **Modes can still differ across rows:**
 
-- With `--oracle`, the tuned child can use another mode than the OOTB plan.
-  The oracle verdict is then `mixed-timing` (see `docs/usage.md`).
+- A hipDNN engine without a readable `SUPPORTS_GRAPH_CAPTURE` note uses `events` and does
+  not force a rerun of the other rows. The tool warns about host launch gaps and does not
+  rank these rows against staged rows. `compare --by best` also excludes such graphs for
+  the kernel metric. Use `compare --by engine`.
+- On ROCm, the tuned child of `--oracle` can use another mode than the OOTB plan. The
+  oracle label is then `mixed-timing` (see [Oracle](usage.md#oracle)). On CUDA, the whole
+  graph reruns in `events` mode, including the tuned search.
 - `--timing-block N` (N > 1) times every row of the run in `block` mode.
 
 Read `timing.mode` and `timing.launch_mode` of each row before you compare rows.
@@ -198,8 +215,13 @@ computes one of these inputs, the row does not run. Its setup could not stay out
 the timed region.
 
 **Timed iteration.** One backward kernel call. With `enable_gqa`, Flash backward writes
-dK and dV at the K/V head count, and that is all the work. With expanded K and V, the
-iteration also sums dK and dV over each head group.
+dK and dV at the K/V head count. With expanded K and V, the iteration also sums dK and dV
+over each head group.
+
+For Flash, PyTorch pads the Q, K and V head dims to multiples of 8. Setup reuses the padded
+tensors of the forward probe and pads O to match. Each timed call pads dO when necessary,
+as a PyTorch training step does, and the timing record then lists `head_padding`. The
+gradients are sliced back as views, with no added kernel launch.
 
 - Default selection: the backward kernel is the one the forward dispatches to. If
   default dispatch picks neither Flash nor memory-efficient (math, or cuDNN on CUDA),
@@ -315,8 +337,18 @@ kernel is unchanged. `--input-recipe` selects a named, seeded, versioned recipe
 | `centered` (default) | Seeded `N(0, 1)` for unconstrained float operands (GEMM, activations). `N(0, d^-0.25)` for SDPA Q/K, which keeps `Q @ K^T` unit-variance, also when `attn_scale_value` is omitted and hipDNN uses `scale = 1.0`. `U[0, 1)` for SDPA V, which keeps `O` centered near 0.5 instead of cancelling near zero under bf16 tolerance. Signed `U[-1, 1)` for fp16-output convolutions. `U[0, 1)` for fp32/fp64-output convolutions, which avoids near-zero cancellation against the float64 reference's fixed `atol`. Strictly positive `U[0.5, 1.5)` for normalization variances, inverse variances, inverse RMS, scales and epsilons. |
 | `llm` | Role-aware heavy-tailed distributions fitted to measured LLM checkpoints. Student-t weights (`std ~ 0.03`), heavy-tailed activations and Q/K, Laplace V, positive norm gains centered near `1.0`. |
 | `heavy_tail` | 99 % `N(0, 0.8^2)` + 1 % `N(0, 6^2)`, clipped to `±16`. |
-| `legacy` | Historical `U[0, 1)` (with `U[-1, 1)` for fp16 conv). |
-| `zeros` | Diagnostic all-zero float fill. Positive norm variances and scales stay at `1.0`. |
+| `legacy` | `U[0, 1)` (with `U[-1, 1)` for fp16 conv). |
+| `zeros` | Zero fill where the data type can represent zero. Positive norm values and E8M0 scales stay at `1.0`. |
+
+Recipe version 2:
+
+- The host draws one table of 65,536 samples per recipe, data type and operand role.
+  Philox-4x32-10 selects the entry from the seed, tensor ID and element index.
+- GPU and CPU fills give the same bytes. The GPU fills the buffers when its runtime
+  compiler is available. Child processes regenerate them from the version, seed and
+  control values.
+- Control values (lengths, offset tables, page tables, scalars) stay on the host.
+- Versions 1 and 2 give different values for the same seed.
 
 ## Stop rule
 
@@ -404,7 +436,7 @@ seed. They are not uniform floats.
     by `ragged_offset_multiplier`.
 - **Head-major ragged tensors** (for example `[H, T, D]`) store the token range in the
   head stride. Its capacity limits the lengths and gaps. The tool reduces them to fit.
-  It keeps one gap before each batch except the last, when capacity allows. A graph that
+  It keeps one gap before one batch other than the last, when capacity allows. A graph that
   cannot fit one aligned block per batch is not served.
 - **`cu_seq_len`** tensors hold running totals: `0, l0, l0 + l1, ...`, `B + 1` entries, in
   the tensor dtype. A side uses `seq_len` or `cu_seq_len`, not both. The two sides can
@@ -471,19 +503,22 @@ It samples once more right after the loop (`metrics.clocks_after`). The row gets
 warning `throttled` when either the post-loop `throttle_status` is nonzero or
 `throttle_any` is `true`. The tool does not set or lock clocks.
 
-## PyTorch dispatch record
+## Dispatch record
 
-With `--pytorch-dispatch`, a PyTorch row records the SDPA backend and the GPU kernels of
-its timed path in the plan's `dispatch` object (see
-[results-schema.md](results-schema.md#dispatch)). The option is off by default, and
-`dispatch` is then `null`. After the timed loop, the tool runs the graph once more under
-`torch.profiler` (CPU and GPU activities):
+hipDNN, cuDNN and PyTorch plans record their GPU kernel names by default in the plan's
+`dispatch` object (see [results-schema.md](results-schema.md#dispatch)). PyTorch plans also
+record the SDPA backend and the Flash Attention library. `--fast` records nothing and does
+not load PyTorch. If PyTorch cannot use the GPU, hipDNN still runs and the row gets a
+warning.
+
+On ROCm, an empty profiler session registers Kineto before hipDNN creates a handle, so
+that Kineto sees the kernel names when GPU code loads. After the timed loop, the tool
+records one launch with `torch.profiler`:
 
 1. Synchronize the device. No input-fill, warmup or flush kernel is then in the trace.
-2. Run one launch with the inputs that the timed loop primed. The first-call setup
-   (fused-kernel probes, layout copies, host reads) does not run again, so its kernels
-   are not in the trace.
-3. Synchronize the stream and stop the profiler.
+2. Launch the same built plan with the inputs that the timed loop primed. The first-call
+   setup does not run again.
+3. Synchronize the GPU work and stop the profiler.
 
 The launch is not timed and gives no sample. `elapsed_s` of the row includes it. The
 first profiler start in a process can take about one second.
@@ -501,8 +536,8 @@ first profiler start in a process can take about one second.
   second one. Kineto runs one session at a time, and a second one stops the first. The
   row then has no `dispatch` and gets a warning. The check detects a session on the same
   thread. It detects a session on another thread only through the private flag
-  `torch.autograd.profiler._is_profiler_enabled`. PyTorch has no public check for this
-  case, so the capture is opt-in.
+  `torch.autograd.profiler._is_profiler_enabled`. To profile a caller of the Python API,
+  run the benchmark in a separate process.
 
 ## Profiling child process
 
@@ -512,7 +547,7 @@ tensors are released), the tool starts one child process per pass:
 
 ```text
 python -m dnn_benchmarking --internal-profiling-run --graph G --engine E \
-    --warmup W --iters 5 --seed S [--plugin-path P] [--input-recipe R] [--cache-mode rotate --rotate-buffers N]
+    --warmup W --iters 5 --seed S [--plugin-path P] [--input-recipe R] [--cache-mode rotate --rotate-buffers N] [--knobs-json JSON]
 ```
 
 The child builds one engine and fills the inputs with the same seed and recipe as the
@@ -526,22 +561,23 @@ them. The child then drains the device once. It does not use the timed loop, for
 - A profiler scopes its counters to a process. A new process gives a clean process tree
   and address space.
 
-Before each child starts, the parent frees the engine buffers. The child therefore has
-the same free VRAM as the timed run. Counter values come from this child, not from the
-timed loop.
+The child uses the selection state of the timed row. Before each child starts, the parent
+frees the engine buffers, so the child has the same free VRAM as the timed run. Counter
+values come from this child, not from the timed loop.
 
-The child also launches input-fill kernels, and a graph can launch more than one kernel.
-For an SDPA backward graph, the input fill includes the PyTorch attention forward that
-computes O and `stats` (see [SDPA backward inputs](#sdpa-backward-inputs)). Its matmul,
-`exp` and `logsumexp` kernels run before the graph executes, and the profiler records
-them. Use `pmc.per_kernel[...].dispatches` and the kernel name to find the engine kernel.
+A graph can launch more than one kernel. Use the kernel name and
+`pmc.per_kernel[...].dispatches` to find the engine kernel:
+
+- Raw traces and counter databases can include the input-fill kernels
+  `dnn_benchmark_fill{1,2,4,8}`. The reported counters exclude them.
+- For an SDPA backward graph, input setup computes O and `stats` with PyTorch (see
+  [SDPA backward inputs](#sdpa-backward-inputs)). The report includes its matmul, `exp`
+  and `logsumexp` kernels.
 
 ## Fast mode
 
-With `--fast`, every graph of the run uses the same hipDNN handle, the same loaded plugin
-and the kept OOTB selection state of the work directory (the tuned state with
-`--autotune`; see [usage.md](usage.md#fast-mode---fast)). Some numbers of a graph then
-include different work:
+`--fast` keeps the hipDNN handle, plugin and selection state across graphs (see
+[usage.md](usage.md#fast-mode---fast)). This changes what some numbers include:
 
 - `build_ms`: a normal run primes before every graph, so each `build_ms` is the second
   build of that graph. A `--fast` run primes before the first graph only. Its `build_ms`
@@ -566,14 +602,10 @@ when the database has no record for the problem. The find can take minutes per p
 One gfx1151 host took 475 s for 7 convolution graphs on an empty database, and 46 s on the
 database of an earlier run.
 
-The work directory keeps two selection states (see
-[usage.md](usage.md#work-directory---benchmark-work-dir)):
-
-- `<work>/tuned` is read and extended by `--autotune` runs, by runs with
-  `HIPDNN_FORCE_BENCHMARKING` set to true in the environment, and by the tuned runs of
-  `--oracle`.
-- `<work>/ootb` is read and extended by every other run, `--fast` included.
-- No tuned run writes to `<work>/ootb`.
+The work directory keeps separate `ootb` and `tuned` selection states, each split by
+runtime and by MIOpen Find settings (see
+[Work directory](usage.md#work-directory---benchmark-work-dir)). No tuned run writes to
+the OOTB state. hipDNN never uses the PyTorch Find database.
 
 Find results and rankings of earlier commands remove that setup work. In such a warm run:
 
@@ -582,8 +614,8 @@ Find results and rankings of earlier commands remove that setup work. In such a 
 - `kernel_med` measures the kernel the stored result selects. It compares with a cold run
   when both select the same kernel.
 
-Use `--fresh-state` for cold first-run numbers. The command then runs on a new, empty
-state, which the tool removes when the command ends.
+Use `--fresh-state` for cold first-run numbers. Each OOTB runtime then starts on an empty
+state, which its graphs share. Each tuned child gets its own empty state.
 
 ## Dropout validation
 
@@ -666,11 +698,11 @@ below about the output relative tolerance: 0.03 for bf16, 0.001 for fp16.
 An SDPA backward node reads Q, K, V, the forward output O, the incoming gradient dO and
 the forward log-sum-exp `stats`.
 
-- The tool draws Q, K, V and dO from U[0, 1), like other inputs. It then scales dO
+- The input recipe generates Q, K, V and dO. The tool then scales dO
   (see [dO scaling](#do-scaling)).
-- It computes O and `stats` as the exact float32 forward of Q, K and V, with the graph's
-  scale, mask, bounds, additive bias, ALiBi and GQA layout. The forward runs in PyTorch,
-  on the GPU when one is visible. Without PyTorch, a NumPy fallback gives the same values.
+- It computes O and `stats` as the float32 forward of Q, K and V, with the graph's
+  scale, mask, bounds, additive bias, ALiBi and GQA layout. The forward runs in PyTorch on
+  the GPU, else on the CPU. The two can differ slightly for the same operands.
 - O is rounded to its graph type. Both runtimes and the reference read these values.
 - The forward adds host time to input generation. The time is proportional to the
   attention FLOPs of the graph. It has no dropout, so O of a dropout graph is the forward
@@ -712,8 +744,8 @@ A graph with sequence lengths (`seq_len_q` and `seq_len_kv`, or ragged tensors) 
 forward of each batch on its first `lq` query rows over its first `lkv` keys, with the
 generated lengths (see [Input data for variable-length SDPA](#input-data-for-variable-length-sdpa)).
 The engines and the reference read these rows. A bottom-right band follows the live
-lengths. Rows past `lq` keep the forward of the full shape. The dO scale uses the largest
-dV element of the per-batch forwards.
+lengths. The GPU path computes O and `stats` for live rows only. The dO scale uses the
+largest dV element of the per-batch forwards.
 
 ## SDPA backward engines
 
@@ -772,6 +804,12 @@ ends. The tool measures one isolated launch.
   [Reference precision](usage.md#reference-precision). Other graphs (matmul, normalization,
   SDPA) use the graph data types. For fp16 and bf16, the reference then has the precision
   of the result under test, so tolerances must be loose.
+- **Large fp16 SDPA backward.** Correct gradients can fail validation on the fp16
+  `aotriton_test_perf` graphs (B4, H48, D128, S 1024 to 4096). dK reaches about 440, and a
+  few cancelled elements round to opposite fp16 neighbors. Against float64, the engines and
+  the reference have the same error.
+- **Sliding-window SDPA backward timing.** PyTorch has no fused window backward. Its row
+  uses an explicit mask and can be 140 times slower. Do not use it as a speed baseline.
 - **SDPA mask coverage.** The PyTorch reference supports:
   - top-left and bottom-right causal bands;
   - bounded left windows with `right_bound = 0`;
@@ -796,7 +834,7 @@ ends. The tool measures one isolated launch.
   - other masks that hipDNN references decline.
 
   With `--validate`, the engine rows of these graphs fail, or get `unchecked` when a CPU
-  reference does not fit in host memory (see [SDPA dropout](usage.md#sdpa-dropout)).
+  reference does not fit in host memory (see [Validation](usage.md#validation)).
 - **Dropout reference coverage.** The reference supports an explicit dropout mask (forward
   and backward), `dropout_probability` 0 in backward, and Philox forward graphs with an
   `rng_dump` output. See [Dropout validation](#dropout-validation). It declines:

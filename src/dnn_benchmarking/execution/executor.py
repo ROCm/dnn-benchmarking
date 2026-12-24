@@ -9,7 +9,25 @@ from typing import Any, Dict, List, Optional, Sequence
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from ..config.benchmark_config import TimingPolicy
 from ..reporting.suite_results import engine_id_hex
+from .knob_sweep import validate_knobs_strict
+from .pytorch_dispatch import capture_plan_kernels
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
+
+
+GRAPH_CAPTURE_NOT_ADVERTISED = (
+    "engine does not advertise SUPPORTS_GRAPH_CAPTURE; GPU times may include "
+    "host launch gaps and are not directly comparable with stall-gated times"
+)
+GRAPH_CAPTURE_QUERY_FAILED_PREFIX = (
+    "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include host launch gaps"
+)
+
+
+def is_graph_capture_opt_out(reason: Optional[str]) -> bool:
+    """Return True when a hipDNN row opted out of staging before arming a gate."""
+    return reason == GRAPH_CAPTURE_NOT_ADVERTISED or (
+        reason is not None and reason.startswith(GRAPH_CAPTURE_QUERY_FAILED_PREFIX)
+    )
 
 
 def _get_handle_stream(handle: Any) -> int:
@@ -38,6 +56,8 @@ class Executor:
         self._workspace_ptr: int = 0
         self._workspace_size: int = 0
         self._build_time_ms: float = 0.0
+        self._plan_name: Optional[str] = None
+        self._validated_knobs: Optional[Dict[str, Any]] = None
 
     def _build_through_operation_graph(self, handle: Any) -> Any:
         """Create the hipdnn graph and run it up to ``build_operation_graph``.
@@ -151,11 +171,36 @@ class Executor:
         self._build_plan(hipdnn, engine_id, None)
         self._graph = None
 
+    def _get_exposed_knobs(self, engine_id: int) -> Any:
+        """Query knobs for ``engine_id``, mapping inapplicable engines to ``UnsupportedGraphError``."""
+        try:
+            return self._graph.get_knobs_for_engine(engine_id)
+        except RuntimeError as e:
+            raise UnsupportedGraphError(
+                f"Forced engine {engine_id_hex(engine_id)} not applicable "
+                f"to this graph: {e}"
+            ) from e
+
+    def validate_knobs(
+        self, handle: Any, engine_id: int, knobs: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Validate ``knobs`` against ``engine_id`` without priming or building a plan."""
+        if not knobs:
+            return {}
+        self._build_through_operation_graph(handle)
+        try:
+            exposed = self._get_exposed_knobs(engine_id)
+            return validate_knobs_strict(exposed, knobs)
+        finally:
+            self._graph = None
+
     def _build_plan(
         self,
         hipdnn: Any,
         engine_id: Optional[int],
         knobs: Optional[Dict[str, Any]],
+        *,
+        strict_knobs: bool = False,
     ) -> None:
         """Create, support-check, and compile the execution plan."""
         if engine_id is not None:
@@ -163,9 +208,14 @@ class Executor:
             # create_execution_plan_ext reports a bad result if the engine is
             # not valid/applicable, so it can never silently fall back to a
             # different engine the way the soft preferred-engine path could.
+            effective_knobs = knobs or {}
+            if strict_knobs and effective_knobs:
+                exposed = self._get_exposed_knobs(engine_id)
+                effective_knobs = validate_knobs_strict(exposed, effective_knobs)
+            self._validated_knobs = dict(effective_knobs) if effective_knobs else None
             settings = [
                 hipdnn.KnobSetting(knob_id, value)
-                for knob_id, value in (knobs or {}).items()
+                for knob_id, value in effective_knobs.items()
             ]
             result = self._graph.create_execution_plan_ext(engine_id, settings)
             if result.is_bad():
@@ -174,6 +224,7 @@ class Executor:
                     f"to this graph: {result.get_message()}"
                 )
         else:
+            self._validated_knobs = None
             result = self._graph.create_execution_plans()
             if result.is_bad():
                 raise ExecutionError(
@@ -195,6 +246,8 @@ class Executor:
         handle: Any,
         engine_id: Optional[int] = None,
         knobs: Optional[Dict[str, Any]] = None,
+        *,
+        strict_knobs: bool = False,
     ) -> None:
         """Build the operation graph and one execution plan.
 
@@ -206,11 +259,14 @@ class Executor:
             engine_id: Build the plan for exactly this engine. When None, the
                 backend heuristic picks the engine.
             knobs: Knob settings for the ``engine_id`` plan, keyed by knob id.
+                With ``strict_knobs=True``, unknown or out-of-domain knobs
+                raise ``UnsupportedGraphError`` instead of being dropped.
+            strict_knobs: Enforce strict knob validation before plan creation.
 
         Raises:
             ValueError: If ``knobs`` is given without ``engine_id``.
             ExecutionError: If graph building fails.
-            UnsupportedGraphError: If support check fails.
+            UnsupportedGraphError: If strict knob validation or support fails.
         """
         if knobs and engine_id is None:
             raise ValueError("knobs require an explicit engine_id")
@@ -218,10 +274,18 @@ class Executor:
         hipdnn = self._build_through_operation_graph(handle)
 
         with Timer() as build_timer:
-            self._build_plan(hipdnn, engine_id, knobs)
+            self._build_plan(hipdnn, engine_id, knobs, strict_knobs=strict_knobs)
         self._build_time_ms = build_timer.elapsed_ms
 
         self._check_selected_engine(engine_id)
+        get_plan_name = getattr(self._graph, "get_plan_name", None)
+        if callable(get_plan_name):
+            try:
+                name = get_plan_name()
+                self._plan_name = str(name) if name else None
+            except Exception:
+                self._plan_name = None
+
         workspace_size = self._graph.get_workspace_size()
         self._workspace_size = int(workspace_size)
         if workspace_size > 0:
@@ -278,11 +342,32 @@ class Executor:
         except RuntimeError as e:
             raise ExecutionError(str(e)) from e
 
+    def capture_dispatch(
+        self, handle: Any, variant_pack: Dict[int, int]
+    ) -> Dict[str, Any]:
+        self._get_execution_stream(handle)
+        return capture_plan_kernels(
+            lambda: self.enqueue(handle, variant_pack), lambda: device_sync("hip")
+        )
+
     def enqueue(self, handle: Any, variant_pack: Dict[int, int]) -> None:
         """Submit one graph execution: no workspace reset, no device sync."""
         result = self._graph.execute(handle, variant_pack, self._workspace_ptr)
         if result.is_bad():
             raise ExecutionError(f"Graph execution failed: {result.get_message()}")
+
+    def _graph_capture_unavailable_reason(self) -> Optional[str]:
+        """Return why the engine backing the active plan cannot opt in."""
+        try:
+            from hipdnn_frontend import BehaviorNote
+
+            engine_id = self._graph.get_execution_plan_engine_id()
+            notes = self._graph.get_behavior_notes_for_engine(engine_id)
+            if BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
+                return GRAPH_CAPTURE_NOT_ADVERTISED
+            return None
+        except (ImportError, AttributeError, RuntimeError) as e:
+            return f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} ({e})"
 
     def benchmark(
         self,
@@ -324,11 +409,22 @@ class Executor:
                 timer="hip",
                 rotated_buffers=n_rot,
                 rotated_bytes=rotated_bytes if n_rot > 1 else None,
+                hip_staging_unavailable_reason=self._graph_capture_unavailable_reason,
             )
         except StallFallbackError:
             raise
         except RuntimeError as e:
             raise ExecutionError(str(e)) from e
+
+    @property
+    def plan_name(self) -> Optional[str]:
+        """Resolved plan/descriptor name reported by hipDNN, if available."""
+        return self._plan_name
+
+    @property
+    def validated_knobs(self) -> Optional[Dict[str, Any]]:
+        """Validated, type-coerced knobs applied during ``prepare()``."""
+        return self._validated_knobs
 
     @property
     def build_time_ms(self) -> float:

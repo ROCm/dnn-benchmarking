@@ -18,6 +18,7 @@ hipDNN MIOpen plugin reads them too, so they would also change hipDNN rows.
 import os
 from typing import Dict, Tuple
 
+from .rocm_runtime import profiler_child_env
 from .work_dir import SelectionState
 
 # Always on for both OOTB and tuned PyTorch.
@@ -73,13 +74,10 @@ def tuned_subprocess_env(state_dir: str, tuned: SelectionState) -> Dict[str, str
 
     TunableOp tunes GEMMs on first use, into a results file in ``state_dir``
     that is deleted with it. MIOpen's exhaustive conv search uses the tuned
-    selection state that every tuned run shares (``common.work_dir``). The
-    child's CLI sets the same state again (``cli.pytorch_tuned_child``); it is
-    also set here, so nothing in the child reads an inherited path first.
-    These are forced, not defaulted: an inherited value would change what the
-    child tunes.
+    selection state for PyTorch. Set the state before the child imports torch.
+    These settings override inherited values.
     """
-    env = dict(os.environ)
+    env = profiler_child_env()
     env.update(
         {
             "PYTORCH_TUNABLEOP_ENABLED": "1",

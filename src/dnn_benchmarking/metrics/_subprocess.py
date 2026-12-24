@@ -27,6 +27,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..common.rocm_runtime import profiler_child_env
 from ._diagnostic import warn_once
 
 # Lines of captured output kept in ``error_tail``.
@@ -92,7 +93,8 @@ def run_capped(
     Args:
         argv: Command to run.
         timeout_s: Wall-clock budget in seconds; ``None`` disables it.
-        env: Child environment; ``None`` passes a copy of ``os.environ``.
+        env: Child environment; ``None`` starts with clean profiler state.
+            Explicit environments must not inherit native ``setenv()`` changes.
 
     Returns:
         The completed process with ``stdout``/``stderr`` as text.
@@ -108,11 +110,7 @@ def run_capped(
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
-        # Explicit env, deliberately not inherited: ``os.environ`` is the
-        # Python-startup snapshot, while the C-level environ also holds the
-        # variables HIP set with setenv() during its init in this process.
-        # Passing those to the profiled child makes rocprofv3 abort (rc=-6).
-        env=env if env is not None else dict(os.environ),
+        env=env if env is not None else profiler_child_env(),
     ) as proc:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_s)

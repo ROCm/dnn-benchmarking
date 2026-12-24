@@ -113,12 +113,16 @@ def test_benchmark_measures_and_writes_output(
     assert m.cache_mode == policy.cache_mode
     assert m.warmup_iters == policy.warmup_iters
     assert m.first_call_ms > 0
-    # The default stall-gated mode must engage where the device supports it;
-    # elsewhere events mode is legitimate only with a recorded reason.
-    if hipdnn.hip_can_use_stream_wait_value():
-        assert m.mode == "staged", m
+    engine_id = executor._graph.get_execution_plan_engine_id()
+    notes = executor._graph.get_behavior_notes_for_engine(engine_id)
+    if not hipdnn.hip_can_use_stream_wait_value():
+        assert m.mode == "events", m
+        assert m.fallback_reason == "device does not support hipStreamWaitValue32"
+    elif hipdnn.BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
+        assert m.mode == "events", m
+        assert "does not advertise SUPPORTS_GRAPH_CAPTURE" in m.fallback_reason
     else:
-        assert m.fallback_reason, m
+        assert m.mode == "staged", m
     assert output.shape == (16, 16, 16, 16)
     assert not np.allclose(output, 0)
 
@@ -220,11 +224,16 @@ def test_sdpa_validation_grades_with_repeatable_math_on_gpu(hipdnn, torch_gpu) -
         assert ctx.reference_outputs is not None
         output = ctx.reference_outputs[4].device_data
         assert output is not None and output.is_cuda
+        inputs = {
+            info.uid: ctx.input_data.logical(info)
+            for info in ctx.tensor_infos
+            if info.uid in (1, 2, 3)
+        }
         if first_inputs is None:
-            first_inputs = ctx.input_data
+            first_inputs = inputs
         else:
             for uid in (1, 2, 3):
-                np.testing.assert_array_equal(ctx.input_data[uid], first_inputs[uid])
+                np.testing.assert_array_equal(inputs[uid], first_inputs[uid])
         reference_outputs.append(output)
     assert torch_gpu.equal(reference_outputs[0], reference_outputs[1])
     assert torch_gpu.equal(reference_outputs[1], reference_outputs[2])
@@ -333,7 +342,7 @@ def test_validation_compares_on_device(
     sample_conv_fwd_json: Dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With a device reference, engine buffers live in torch and compare on GPU."""
+    """In-process rows use torch buffers and compare on the GPU."""
     compared = []
     real_compare = correctness.compare
 
@@ -350,13 +359,15 @@ def test_validation_compares_on_device(
         lambda refs: devices.append(pick(refs)) or devices[-1],
     )
 
+    handle = hipdnn.Handle()
+    config = _validate_config()
     result = run_graph(
         Path("graph.json"),
         sample_conv_fwd_json,
         GraphLoader().extract_tensor_info(sample_conv_fwd_json),
-        _validate_config(),
+        config,
         Reporter(output=io.StringIO()),
-        [hipdnn_planner(hipdnn.Handle())],
+        [hipdnn_planner(handle)],
     )
 
     _assert_engines_match_reference(result, require_engine=True)

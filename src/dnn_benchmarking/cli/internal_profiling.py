@@ -12,10 +12,10 @@ is how kernel-trace / PMC counters scope what they record.
 Argv (built by ``profiling_orchestrator.build_inner_argv``):
 ``--internal-profiling-run --graph G --engine E --warmup W --iters I
 --seed S [--plugin-path P] [--input-recipe R]
-[--cache-mode rotate --rotate-buffers N]``. The child builds the one
-engine, fills the inputs exactly as the timed pass did, and dispatches
-``W + I`` plain executions (cycling ``N`` independent buffer sets when
-``--cache-mode rotate`` is set so L2/MALL counters match rotated timings
+[--cache-mode rotate --rotate-buffers N] [--knobs-json JSON]``. The child
+builds the one engine, fills the inputs exactly as the timed pass did, and
+dispatches ``W + I`` plain executions (cycling ``N`` independent buffer sets
+when ``--cache-mode rotate`` is set so L2/MALL counters match rotated timings
 without adding extra flush kernels). It prints nothing on success so
 profiler log capture stays clean.
 """
@@ -25,9 +25,14 @@ from contextlib import ExitStack
 import json
 import sys
 from pathlib import Path
+
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import TimingPolicy
-from ..execution.buffer_manager import BufferManager, generate_input_data
+from ..execution.buffer_manager import (
+    BufferManager,
+    hipdnn_input_device,
+    load_input_spec,
+)
 from ..execution.executor import Executor
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import device_sync
@@ -79,19 +84,28 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
         tensor_infos = loader.extract_tensor_info(graph_json)
 
         executor = Executor(json.dumps(graph_json), policy)
-        executor.prepare(handle, engine_id=engine_id)
-        # sequence lengths need valid integers, not uniform noise.
-        recipe = getattr(args, "input_recipe", "centered")
-        if recipe == "centered":
-            input_data = generate_input_data(tensor_infos, args.seed, graph_json)
+        knobs_json = getattr(args, "knobs_json", None)
+        if knobs_json:
+            knobs = json.loads(knobs_json)
         else:
-            input_data = generate_input_data(
-                tensor_infos, args.seed, graph_json, recipe=recipe
-            )
-        tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+            knobs = getattr(args, "knob", None)
+        executor.prepare(handle, engine_id=engine_id, knobs=knobs)
+        recipe = getattr(args, "input_recipe", "centered")
+        input_data = load_input_spec(
+            tensor_infos,
+            args.seed,
+            graph_json,
+            recipe,
+            getattr(args, "internal_input_spec", None),
+        )
+        tensor_infos = resolve_varlen_layouts(
+            tensor_infos, graph_json, input_data.controls
+        )
+        device = hipdnn_input_device(input_data)
         with ExitStack() as stack:
             bms = [
-                stack.enter_context(BufferManager(tensor_infos)) for _ in range(n_rot)
+                stack.enter_context(BufferManager(tensor_infos, device=device))
+                for _ in range(n_rot)
             ]
             for bm in bms:
                 bm.allocate_all()

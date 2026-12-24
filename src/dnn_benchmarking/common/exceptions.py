@@ -16,6 +16,10 @@ class ExecutionError(Exception):
     pass
 
 
+class InputGenerationError(ExecutionError):
+    pass
+
+
 class UnsupportedGraphError(ExecutionError):
     """Raised when a graph/engine combination is unsupported rather than broken.
 
@@ -24,5 +28,17 @@ class UnsupportedGraphError(ExecutionError):
     errors surface. The PyTorch reference normalizes every unsupported condition
     to this type.
     """
+
+    pass
+
+
+class InvalidKnobError(ExecutionError):
+    """Raised when a requested hipDNN knob ID or value type is invalid for an engine."""
+
+    pass
+
+
+class KnobConstraintError(InvalidKnobError):
+    """Raised when a hipDNN knob value violates a per-graph domain or range constraint."""
 
     pass

@@ -3,10 +3,10 @@
 `setup_env.py` creates a venv, installs PyTorch, builds hipDNN and provider plugins, and installs `dnn-benchmarking`. Run `python3 setup_env.py --help` for all options.
 
 - **Prerequisites:** Python 3.12+; source builds require `cmake >= 3.26` and `ninja` on `PATH`.
-- **Quick setup (ROCm):** Default `--torch-mode rocm` uses PyTorch's bundled ROCm SDK (no system ROCm required).
+- **Quick setup (ROCm):** Default `--mode rocm` uses PyTorch's bundled ROCm SDK (no system ROCm required).
 
 ```bash
-python3 setup_env.py --workspace .workspace
+python3 setup_env.py --mode rocm --workspace .workspace
 source .workspace/.venv/bin/activate
 dnn-benchmark -g graphs/sample_conv_fwd.json
 ```
@@ -14,30 +14,29 @@ dnn-benchmark -g graphs/sample_conv_fwd.json
 ## Options and non-obvious rules
 
 - Pass `-y` in non-interactive shells (setup prompts before source builds, `--clean`, or replacing a non-git `rocm-libraries/`).
-- `--clean` is invalid with `--torch-mode existing`.
 - `--rocm-libraries-ref` requires a full 40-char SHA; defaults to the commit matched to `--rocm-version`, else `rocm-pin.json`.
 - `--torch-index-url` without `--rocm-version` (in `rocm` mode) installs the newest build on that index without reading `rocm-pin.json` or Quartz.
 - `--rocm-prefix` overrides the venv ROCm SDK.
-- `--reuse-artifacts` keeps an existing venv, PyTorch, and `hipdnn_frontend` (checks package presence only, does not import it) and reinstalls `dnn-benchmarking`. Rejects `--clean` or mismatched torch mode/source flags before modifying the workspace.
+- `--reuse-artifacts` keeps an existing venv, PyTorch, and `hipdnn_frontend` (checks package presence only, does not import it) and reinstalls `dnn-benchmarking`. Rejects a fresh workspace, `--clean`, or a mismatched PyTorch build or source flag before modifying the workspace.
 - Workspace selection order: `--workspace` -> `$DNN_BENCH_WORKSPACE` -> writable `/workspace` (Linux) -> `.workspace`.
 - Linux venv activation exports `ROCM_PATH`, `LD_LIBRARY_PATH` (`$ROCM_PATH/lib` then toolchain `lib`), `DNN_BENCH_WORKSPACE`, `PYTHONPYCACHEPREFIX`, and `AITER_JIT_DIR`. Engine plugins load from `$ROCM_PATH/lib/hipdnn_plugins/engines/`.
 
-## Torch modes
+## Installation modes
 
 | Mode | PyTorch | hipDNN / providers | Use |
 |---|---|---|---|
 | `rocm` (default) | ROCm nightly (`rocm-pin.json` or Quartz) | Built against wheel ROCm SDK | AMD GPU benchmarks. |
-| `cuda` | CUDA PyTorch (PyPI or `--torch-index-url`) | Not built; no bindings/amdsmi/`ROCM_PATH` | `--runtime pytorch` on NVIDIA GPUs (`timing.mode = "events"`). |
-| `cpu` | CPU-only PyTorch | Built against `--rocm-prefix` / `$ROCM_PATH` / `/opt/rocm` | CI and `--validate pytorch` (no `--runtime pytorch`). |
-| `existing` | Kept from venv | Follows installed torch flavor | Reuse prepared venv (skips version/source checks). |
-| `none` | Not installed | Same prefix as `cpu` | hipDNN backend without PyTorch. |
+| `cuda` | CUDA PyTorch (PyPI on Linux, `cu124` index on Windows) | Not built; installs cuDNN Frontend and CUDA bindings | `--runtime pytorch` and `--runtime cudnn` on NVIDIA GPUs. |
+| `cpu` | CPU-only PyTorch | Built against `--rocm-prefix` / `$ROCM_PATH` / `/opt/rocm` | `--validate pytorch` (no `--runtime pytorch`). |
 
-- All PyTorch modes require PyTorch >= 2.5 (`enable_gqa` in SDPA).
+- PyTorch >= 2.5 is required (`enable_gqa` in SDPA).
+- `--runtime cudnn` needs `nvidia-cudnn-frontend==1.33.0` and a loadable cuDNN 9 backend, normally the one from CUDA PyTorch.
+- Use one workspace per mode. `--mode` replaces `--torch-mode`; the `existing` and `none` modes are gone. To reuse a venv, select the mode that matches its PyTorch build.
 - GPU arch detection uses `rocm_agent_enumerator` / `rocminfo` on Linux (default `gfx1151` on Windows); pass `--gpu-arch` (`gfx90a`, `gfx942`, `gfx950`) on multi-GPU hosts or when detection fails.
 
 ### Mixed ROCm torch and hipDNN prefixes
 
-ROCm torch wheels bundle `libhipdnn_backend.so`, HIP, and COMGR. When `--rocm-prefix` selects a different hipDNN install, the hipDNN CLI imports `hipdnn_frontend` before probing PyTorch so the selected prefix binds first; `--runtime pytorch` imports torch first. Import order does not make mismatched HIP/COMGR versions compatible:
+ROCm torch wheels bundle `libhipdnn_backend.so`, HIP, and COMGR. When `--rocm-prefix` selects a different hipDNN install, the hipDNN CLI imports `hipdnn_frontend` before PyTorch so the selected prefix binds first; `--runtime pytorch` imports torch first. Import order does not make mismatched HIP/COMGR versions compatible:
 
 - Verify loaded `.so` paths via `/proc/self/maps` (`libhipdnn_backend`, `libamdhip64`, `libamd_comgr`).
 - Prefer matching ROCm torch and hipDNN versions.
@@ -45,7 +44,7 @@ ROCm torch wheels bundle `libhipdnn_backend.so`, HIP, and COMGR. When `--rocm-pr
 
 ## ROCm nightly selection
 
-By default `--torch-mode rocm` uses the pinned build in `rocm-pin.json` (updated via `tools/bump_rocm_pin.py`), never querying Quartz.
+By default `--mode rocm` uses the pinned build in `rocm-pin.json` (updated via `tools/bump_rocm_pin.py`), never querying Quartz.
 
 - `--rocm-version latest` scans [Quartz](https://github.com/ROCm/Quartz) (`nightly/latest.json`, up to 14 days back) and selects the first nightly where `summary.<platform>.{rocm,pytorch}.build.status == "success"`, the target arch/family (`gfx94X-dcgpu`, `gfx110X-all`, etc.) and `urls.wheels` exist, and any present `pipelines.{rocm,pytorch}.test.<platform>.<target>.status` is `success`. Missing test entries are allowed and recorded as untested; any non-`success` status rejects the nightly. Stops if `status.json` schema major != 2 or no nightly qualifies.
 - `--rocm-version <ver>` installs that build even if Quartz marks it failed (logs a warning).
@@ -53,13 +52,14 @@ By default `--torch-mode rocm` uses the pinned build in `rocm-pin.json` (updated
 
 ## rocm-libraries source
 
-`rocm-libraries/` is a gitignored sparse blobless clone (`.dvc`, `cmake`, `shared/ctest`, `projects/hipdnn`, `dnn-providers`) fetched on demand at the resolved commit (`--rocm-libraries-ref` -> build record -> `rocm-pin.json`). An existing checkout is used as-is (with a warning if at another commit). To benchmark another checkout, add it as a git worktree at `rocm-libraries/`.
+`rocm-libraries/` is a gitignored sparse blobless clone (`.dvc`, `cmake`, `shared/ctest`, `projects/hipdnn`, `dnn-providers`) fetched on demand at the resolved commit (`--rocm-libraries-ref` -> build record -> `rocm-pin.json`). An existing checkout is used as-is (with a warning if at another commit). To benchmark another checkout, add it as a git worktree at `rocm-libraries/`. Each run replaces the build and install, so comparing two revisions needs two `dnn-benchmarking` checkouts.
 
 ## Extra CMake defines
 
 `--cmake-arg NAME=VALUE` appends after setup defaults (use `=` with `-D`: `--cmake-arg=-DFOO=ON`, otherwise argparse treats `-D...` as a flag).
 
 - Linux enables `HIPKERNELPROVIDER_ENABLE_ROCKE`, `HIPKERNELPROVIDER_ENABLE_FLYDSL`, `HIPDNN_ENABLE_KERNEL_INGESTOR`, and `HIPKERNELPROVIDER_REQUIRE_DVC_DESCRIPTORS=ON` (fails configure if stage 6 `dvc pull` did not populate descriptors). Windows disables them.
+- Turning an engine option off still installs the plugin. Graphs that only that engine supports then report `no engines applicable`.
 - SDPA backward engines at the pinned commit: `hipkernel:flydsl_sdpa_bwd_split` (`gfx950/942/90a/11`, bf16/fp16/fp32), `hipkernel:flydsl_sdpa_bwd_merged` (`gfx950`, bf16/fp16), `ASM_SDPA_ENGINE` (`gfx942`, bf16/fp16, `ENABLE_ASM_SDPA_ENGINE`).
 - On Linux, setup also installs `rocke`, `kernels`, `builders`, `dispatch` from `rocm-libraries/dnn-providers/hip-kernel-provider/rocke` for `--runtime rocke` (use `--no-editable` for portable venvs).
 
@@ -72,8 +72,8 @@ On Linux with ROCm torch (skip with `--no-aiter`), setup fetches the pinned `ait
 
 ## Reusing a venv
 
-- Setup records torch index/arch in `<workspace>/.venv/dnn-bench-torch.json` and rejects conflicting `--gpu-arch`, `--torch-index-url`, `--rocm-version`, `--torch-mode`, or undetected recorded arch until `--clean` is passed.
-- Shared CMake build dirs (`rocm-libraries/build`, `rocm-libraries/projects/hipdnn/python/build`) record configure args in `dnn-bench-prefixes.json` and wipe/rebuild automatically when args change.
+- Setup records torch index/arch in `<workspace>/.venv/dnn-bench-torch.json` and rejects conflicting `--gpu-arch`, `--torch-index-url`, `--rocm-version`, `--mode`, or undetected recorded arch until `--clean` is passed.
+- Shared CMake build dirs (`rocm-libraries/build`, `rocm-libraries/bindings/python/hipdnn-frontend/build`) record configure args in `dnn-bench-prefixes.json` and wipe/rebuild automatically when args change.
 - Full reset: `python3 setup_env.py --clean -y`.
 - Manual package-only install (no torch/hipDNN): `pip install -e ".[test]"`.
 

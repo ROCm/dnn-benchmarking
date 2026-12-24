@@ -10,7 +10,7 @@ loads JSON-serialized hipDNN graphs, runs them through hipDNN engine plugins,
 measures each engine, and optionally compares the outputs with a PyTorch
 reference.
 
-`--runtime pytorch` runs the same graphs through PyTorch on ROCm or CUDA. Both
+`--runtime pytorch` runs the same graphs through PyTorch on ROCm or CUDA. The
 runtimes share the suite path, the timed loop (`execution/timing.measure`)
 and the result schema. A CUDA host without hipDNN can thus produce a result
 file that `dnn-benchmark compare` can compare with a ROCm result. The package
@@ -33,7 +33,7 @@ engines, or why none applies. `suite_runner.run_graph` composes any planners:
 one input set and one reference per graph, then the rows of each runtime. To
 add a runtime, add a `RuntimeName` member, its options in
 `benchmark_config.RUNTIME_OPTIONS`, a planner, and a starter in
-`runtimes._STARTERS`.
+`runtimes.start_runtime`.
 
 User documentation:
 
@@ -50,8 +50,8 @@ option, a result key, the timing method or an exit code.
 ## Setup
 
 ```bash
-python3 setup_env.py --workspace .workspace     # ROCm host: venv, ROCm torch, hipDNN, plugins
-python3 setup_env.py --torch-mode cuda          # CUDA host: PyTorch runtime only
+python3 setup_env.py --mode rocm --workspace .workspace  # ROCm torch, hipDNN, plugins
+python3 setup_env.py --mode cuda                          # CUDA torch and cuDNN
 pip install -e ".[test]"                         # package only, into an existing env
 source .workspace/.venv/bin/activate             # sets ROCM_PATH and LD_LIBRARY_PATH
 ```
@@ -77,7 +77,7 @@ package, run `PYTHONPATH=src python -m dnn_benchmarking ...`.
 |---|---|
 | 0 | Success. An all-skipped run is also 0. |
 | 1 | Engine row error, graph error, failed final result write (not a periodic one), no graph files, or runtime not available at startup. |
-| 2 | Usage error: argparse, config file, runtime-incompatible option, unknown `--engine`, unwritable `-o` or `--profiling-output-dir`, missing profiler tool. |
+| 2 | Usage error: argparse, config file, runtime-incompatible option, unknown `--engine`, unknown `--knob` ID or wrong `--knob` value type, unreadable or malformed `--knob-candidates`, unwritable `-o` or `--profiling-output-dir`, missing profiler tool. If `-o` is set and a fatal `--knob` fails mid-run, the written file is partial (`run.complete = false`). Per-graph `--knob` domain or range mismatches skip the row instead. |
 | 3 | At least one engine row failed validation. 3 wins over 1, and 1 wins over 0. Only `role == "engine"` rows count, as in `summary()`. |
 | 130 / 143 | SIGINT / SIGTERM. The result file is partial (`run.complete = false`). |
 
@@ -180,24 +180,16 @@ Rules that keep the design intact:
   `create_execution_plan_ext(engine_id, knobs)` -> `check_support()` ->
   `build_plans()`. Prime each engine with `Executor.prime` before its timed
   OOTB build.
-- Run every tuned run in a child process: hipDNN in
-  `cli/hipdnn_tuned_child.py`, PyTorch in `cli/pytorch_tuned_child.py`
-  (`execution/oracle.py` starts both). MIOpen reads `MIOPEN_USER_DB_PATH`
-  once per process, and PyTorch's conv algorithm cache is process-wide.
-  Each tuned run gets its own child: two MIOpen tuning searches in one
-  process can deadlock (seen on MI210), and `--oracle-timeout` then costs
-  one row, not the run.
+- Each `--oracle` tuned row gets a fresh child. Two MIOpen tuning searches
+  in one process can deadlock (seen on MI210). PyTorch also keeps convolution
+  and GEMM tuning results in memory. `--oracle-timeout` limits a hang to one row.
 - `common/work_dir.py` owns the work-directory layout. `cli.main` sets
-  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` for the process: `--autotune`,
-  a true `HIPDNN_FORCE_BENCHMARKING` in the environment and the PyTorch tuned
-  child use the kept `<work>/tuned` state; every other
-  run, `--fast` included, uses the kept `<work>/ootb` state. `--fresh-state`
-  replaces both with a new, empty state in the system temp dir, removed at
-  exit. A `--internal-profiling-run` child makes no state: it keeps the
-  inherited values and stops with exit code 2 when one is missing. The only
-  other setters build a tuned child's environment before it starts:
-  `execution/oracle._hipdnn_tuned_env` and
-  `common/pytorch_tuning.tuned_subprocess_env`. Do not add more.
+  `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH` before GPU startup. The kept
+  `ootb/` and `tuned/` states are separate by runtime and MIOpen Find policy.
+  `--fresh-state` replaces kept state for the command. When hipDNN and
+  PyTorch are co-scheduled, a separate worker owns the PyTorch state.
+  A profiling child uses the timed row's state and stops with exit code 2
+  when either selection variable is missing.
 
 ## Tests
 
@@ -234,6 +226,38 @@ Test rules:
 - A test defends an observable contract. Do not pin message wording,
   defaults, `hasattr` checks or mock wiring.
 - Keep unit tests free of GPU and network access.
+
+## Agent skills
+
+`tools/ai/skills/` holds agent skills for this repository. Each skill is a
+directory with a `SKILL.md`.
+
+- `dnn-benchmarking-review`: review a dnn-benchmarking pull request or
+  branch. `SKILL.md` lists the inputs it asks for.
+
+To install a skill, copy its directory into the skills directory of your
+agent:
+
+1. Remove the old copy, if there is one.
+2. Copy the skill directory.
+
+```bash
+# Claude Code
+rm -rf ~/.claude/skills/dnn-benchmarking-review
+mkdir -p ~/.claude/skills
+cp -r tools/ai/skills/dnn-benchmarking-review ~/.claude/skills/
+
+# Codex
+rm -rf ~/.codex/skills/dnn-benchmarking-review
+mkdir -p ~/.codex/skills
+cp -r tools/ai/skills/dnn-benchmarking-review ~/.codex/skills/
+```
+
+The copy is a snapshot. Copy the skill again after it changes. Do not copy a
+`__pycache__` directory into the skills directory.
+
+Install from a checkout of `main` (for example `origin/main`), not from a pull-request branch: a
+pull request can change the skill itself.
 
 ## Workflow
 

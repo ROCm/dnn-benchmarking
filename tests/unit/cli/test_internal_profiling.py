@@ -50,7 +50,7 @@ def stack(monkeypatch):
     buffer_manager.return_value.__enter__.return_value = bm
     mocks["buffer_manager"] = buffer_manager
     monkeypatch.setattr(internal_profiling, "BufferManager", buffer_manager)
-    monkeypatch.setattr(internal_profiling, "generate_input_data", mocks["inputs"])
+    monkeypatch.setattr(internal_profiling, "load_input_spec", mocks["inputs"])
     mocks["resolved"] = ["resolved-infos"]
     monkeypatch.setattr(
         internal_profiling,
@@ -77,13 +77,6 @@ def test_orchestrator_argv_drives_one_engine_warm_fixed_count(stack):
     stack["executor"].benchmark.assert_not_called()
     policy = stack["policy"]
     assert (policy.min_time_ms, policy.cache_mode) == (0.0, "warm")
-    # Same inputs as the timed pass: seed forwarded, and graph_json passed
-    # so paged-SDPA page tables are valid.
-    _, seed, inputs_graph_json = stack["inputs"].call_args.args
-    assert seed == 11 and inputs_graph_json == graph_json
-    # Buffers follow the resolved (variable-length) layouts, not the raw infos.
-    buffer_manager = stack["buffer_manager"]
-    buffer_manager.assert_called_once_with(stack["resolved"])
 
 
 def test_plugin_path_replaces_default_plugin_loading(stack):

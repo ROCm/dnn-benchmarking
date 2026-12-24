@@ -1,4 +1,4 @@
-# Complete dnn-benchmark config example: every config key is listed here.
+# dnn-benchmark config example: every config key.
 #
 # Explicit CLI flags override config values (booleans too: --no-verbose,
 # --no-autotune, ...), so this file works as a base recipe:
@@ -29,7 +29,12 @@ timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (wa
 seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
-runtime = "hipdnn"   # "hipdnn" or "pytorch"
+runtime = "hipdnn"
+exclude_engine = []
+# Case-sensitive glob example: exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
+
+synthetic_op = []
+synthetic_size = []
 
 # Plugin directory, or a list matching the [[engines]] order. setup_env.py
 # prints the selected prefix; defaults to $ROCM_PATH/lib/hipdnn_plugins/engines
@@ -37,6 +42,8 @@ runtime = "hipdnn"   # "hipdnn" or "pytorch"
 # plugin_path = "<selected-prefix>/lib/hipdnn_plugins/engines"
 
 autotune = false     # benchmark candidate kernels and cache the winner
+sweep_knobs = false  # sweep exact candidate knob tuples for explicit engines
+# knob_candidates = "/tmp/candidates.json"  # exact candidate tuples for sweep_knobs
 # runs that do not tune, fast included, kept) and tuned/ (the same for
 # autotune and oracle tuned runs, kept). Default: $DNN_BENCH_WORKSPACE/work,
 # else $XDG_CACHE_HOME/dnn-benchmark/work, else a directory in the system
@@ -51,11 +58,8 @@ fresh_state = false
 fast = false
 
 pytorch_sdpa_backend = "default"  # default, flash, math, efficient, cudnn, overrideable
-# pytorch_rocm_fa_library = "aotriton"  # requires pytorch_sdpa_backend = "flash"
-# Record the SDPA backend and GPU kernels of each PyTorch row (one untimed
-# torch.profiler launch). Off: it would cancel a torch.profiler session that
-# another thread of the process runs.
-pytorch_dispatch = false
+# pytorch_rocm_fa_library = "ck"  # requires default, flash, or efficient
+pytorch_dispatch = true
 
 # --- Validation --------------------------------------------------------------
 validate = "none"    # "none" or "pytorch"
@@ -68,10 +72,9 @@ reference_precision = "float64"
 
 # --- Comparison --------------------------------------------------------------
 # Also build and time a global.benchmarking=1 plan per engine, and a tuned
-# PyTorch run, each in its own child process. Significantly slower. Not with
-# autotune.
+# PyTorch run. Each tuned row gets a fresh child process. Not with autotune.
 oracle = false
-oracle_timeout = 1800  # seconds for each tuned child process; 0 disables
+oracle_timeout = 1800  # seconds per tuned child or OOTB PyTorch request; 0 disables
 
 # --- Output ------------------------------------------------------------------
 output = "/tmp/dnn-benchmark-results.json"  # .csv writes CSV
@@ -90,10 +93,11 @@ roofline = false
 profiling_timeout = 600  # seconds per profiler subprocess; 0 disables
 
 # --- Engine matrix -------------------------------------------------------------
-# Ordered engine selections: id is an engine name, a decimal ID, or a "0x..."
-# hex ID. If any entry sets plugin_path, every entry must, and top-level
-# plugin_path must be unset. --engine or --plugin-path on the CLI replaces the
-# whole matrix; a top-level plugin_path is kept when only --engine is given.
+# Ordered engine selections: id is an engine name, a decimal or "0x..."
+# hex ID, or a case-sensitive glob. If any entry sets plugin_path, every
+# entry must, and top-level plugin_path must be unset.
+# --engine or --plugin-path on the CLI replaces the whole matrix. A top-level
+# plugin_path is kept when only --engine is given.
 #
 # [[engines]]
 # id = "MIOPEN_ENGINE"
@@ -102,3 +106,10 @@ profiling_timeout = 600  # seconds per profiler subprocess; 0 disables
 # [[engines]]
 # id = "MIOPEN_ENGINE"
 # plugin_path = "/path/to/alternate/hipdnn_plugins/engines"
+#
+# [[engines]]
+# id = "hipkernel:flydsl_*"
+#
+# [[engines]]
+# id = "hipkernel:Gfx*Attention*"
+# knobs = { "global.workspace_size_limit" = 1048576 }

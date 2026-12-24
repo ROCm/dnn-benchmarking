@@ -8,14 +8,13 @@ import json
 import os
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-from dnn_benchmarking.cli import hipdnn_tuned_child
+from dnn_benchmarking.cli import cudnn_tuned_child, hipdnn_tuned_child
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common.exceptions import ExecutionError
 from dnn_benchmarking.config.benchmark_config import (
@@ -25,13 +24,13 @@ from dnn_benchmarking.config.benchmark_config import (
     ValidationConfig,
 )
 from dnn_benchmarking.execution import oracle as oracle_mod
-from dnn_benchmarking.execution import timing
-from dnn_benchmarking.execution.correctness import check_correctness
+from dnn_benchmarking.execution import pytorch_buffer_manager, timing, tuned_validation
 from dnn_benchmarking.execution.timing import (
     STALL_RERUN_REASON,
     Measurement,
     StallFallbackError,
 )
+from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.graph.tensor_info import TensorInfo
 from dnn_benchmarking.reporting.statistics import BenchmarkStats, TimingInfo
 from dnn_benchmarking.reporting.suite_results import (
@@ -100,6 +99,7 @@ class _Fake:
         self.outputs = {}  # uid -> output; the others are ``output``
         self.graph = {"nodes": []}
         self.tensor_infos = [OUT]
+        self.controls = {}
         self.prepare_error = None
         self.benchmark_error = None
         self.calls = []  # (call, engine_id, knobs) in order
@@ -137,11 +137,14 @@ def fake(monkeypatch):
                 raise f.benchmark_error
             return _m(f.kernel_ms, host_ms=0.2)
 
+        def capture_dispatch(self, handle, variant_pack):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned"]}
+
         def execute_once(self, handle, variant_pack):
             f.calls.append(("execute_once", None, None))
 
     class BufferManager:
-        def __init__(self, tensor_infos):
+        def __init__(self, tensor_infos, device=None):
             self.written = False
 
         def __enter__(self):
@@ -178,9 +181,9 @@ def fake(monkeypatch):
         def extract_tensor_info(self, graph_json):
             return list(f.tensor_infos)
 
-    def generate_input_data(tensor_infos, seed, graph_json):
+    def load_input_spec(tensor_infos, seed, graph_json, recipe, path):
         f.seeds.append(seed)
-        return {}
+        return SimpleNamespace(controls=f.controls)
 
     def run_capped(argv, timeout_s, env=None):
         """The child script, in this process, with the env the parent built."""
@@ -198,13 +201,15 @@ def fake(monkeypatch):
     monkeypatch.setattr(child, "Executor", Executor)
     monkeypatch.setattr(child, "BufferManager", BufferManager)
     monkeypatch.setattr(child, "GraphLoader", Loader)
-    monkeypatch.setattr(child, "generate_input_data", generate_input_data)
+    monkeypatch.setattr(child, "load_input_spec", load_input_spec)
     monkeypatch.setattr(child, "initialize_pip_rocm_runtime", lambda: None)
     monkeypatch.setattr(
         child, "set_plugin_path", lambda hipdnn, path: f.plugin_paths.append(path)
     )
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", SimpleNamespace(Handle=SimpleNamespace)
+        sys.modules,
+        "hipdnn_frontend",
+        SimpleNamespace(Handle=SimpleNamespace, destroy_handle=lambda handle: None),
     )
     monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
     return f
@@ -228,7 +233,9 @@ def _row(correctness=None):
     )
 
 
-def _run(tmp_path, row=None, validate=None, config=None, plugin_path=None):
+def _run(
+    tmp_path, row=None, refs=None, validate_philox=None, config=None, plugin_path=None
+):
     row = row or _row()
     oracle_mod.run_hipdnn_tuned(
         row=row,
@@ -237,15 +244,14 @@ def _run(tmp_path, row=None, validate=None, config=None, plugin_path=None):
         engine_id=5,
         plugin_path=plugin_path,
         config=config or _config(),
-        validate=validate,
+        reference_outputs=refs,
+        validate_philox=validate_philox,
     )
     return row
 
 
-def _validate():
-    """Grade the saved outputs against a zero reference, as the suite runner does."""
-    refs = {1: ReferenceOutput(data=np.zeros(2, np.float32), tensor_uid=1)}
-    return lambda outputs: check_correctness(outputs, [OUT], refs, "pytorch", _config())
+def _zero_reference():
+    return {1: ReferenceOutput(data=np.zeros(2, np.float32), tensor_uid=1)}
 
 
 # --- run_hipdnn_tuned -------------------------------------------------------
@@ -273,7 +279,30 @@ def test_tuned_run_is_a_benchmarking_build_of_the_row_engine_with_the_run_policy
     assert fake.plugin_paths == [tmp_path / "libmiopen_plugin.so"]
 
 
-def test_tuned_child_runs_benchmarking_on_the_shared_tuned_state(
+@pytest.mark.parametrize("outcome", ["success", "error"])
+def test_tuned_dispatch_travels_with_its_timing(fake, tmp_path, monkeypatch, outcome):
+    monkeypatch.setattr(hipdnn_tuned_child, "preload_torch", lambda: None)
+    dispatch = {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned-kernel"]}
+
+    def capture(self, handle, variant_pack):
+        assert fake.calls[-1][0] == "benchmark"
+        if outcome == "error":
+            raise RuntimeError("no profiler")
+        return dispatch
+
+    monkeypatch.setattr(hipdnn_tuned_child.Executor, "capture_dispatch", capture)
+    row = _run(tmp_path)
+
+    assert row.oracle_error is None
+    assert row.oracle.gpu_kernel_stats.median_ms == 0.5
+    assert row.oracle.dispatch == (dispatch if outcome == "success" else None)
+    assert row.ootb.dispatch is None
+    assert any(
+        w.startswith("tuned run: dispatch not recorded") for w in row.warnings or []
+    ) is (outcome == "error")
+
+
+def test_tuned_hipdnn_child_keeps_its_own_selection_state(
     fake, tmp_path, monkeypatch, tuned
 ):
     """An inherited HIPDNN_FORCE_BENCHMARKING=0 would make the tuned run
@@ -287,8 +316,8 @@ def test_tuned_child_runs_benchmarking_on_the_shared_tuned_state(
 
     assert fake.child_env == {
         "HIPDNN_FORCE_BENCHMARKING": "1",
-        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn-cache"),
-        "MIOPEN_USER_DB_PATH": str(tuned / "miopen-user-db"),
+        "HIPDNN_CACHE_DIR": str(tuned / "hipdnn" / "hipdnn-cache"),
+        "MIOPEN_USER_DB_PATH": str(tuned / "hipdnn" / "miopen-user-db"),
     }
     assert os.environ["HIPDNN_CACHE_DIR"] == str(tmp_path / "ootb-cache")
     assert os.environ["MIOPEN_USER_DB_PATH"] == str(tmp_path / "ootb-db")
@@ -298,7 +327,7 @@ def test_the_tuned_state_follows_the_work_dir(fake, tmp_path):
     _run(tmp_path, config=_config(benchmark_work_dir=str(tmp_path / "w")))
 
     assert fake.child_env["HIPDNN_CACHE_DIR"] == str(
-        tmp_path / "w" / "tuned" / "hipdnn-cache"
+        tmp_path / "w" / "tuned" / "hipdnn" / "hipdnn-cache"
     )
 
 
@@ -355,8 +384,8 @@ def test_workspace_is_not_reported_with_metrics_off(fake, tmp_path):
     assert _run(tmp_path, config=config).oracle.workspace_bytes is None
 
 
-def test_tuned_outputs_are_saved_from_zeroed_buffers_and_validated_here(fake, tmp_path):
-    row = _run(tmp_path, validate=_validate())
+def test_tuned_child_validates_zeroed_outputs_without_saving_them(fake, tmp_path):
+    row = _run(tmp_path, refs=_zero_reference())
 
     assert fake.calls[2:] == [
         ("zero_outputs", None, None),
@@ -367,6 +396,148 @@ def test_tuned_outputs_are_saved_from_zeroed_buffers_and_validated_here(fake, tm
     assert row.oracle.correctness.tolerance_match
 
 
+@pytest.mark.parametrize("runtime", ["hipdnn", "cudnn"])
+def test_tuned_result_without_required_verdict_is_an_oracle_error(
+    runtime, tmp_path, monkeypatch
+):
+    def run_capped(argv, timeout_s, **kwargs):
+        root = Path(argv[argv.index("--out-dir") + 1])
+        result = {
+            "measurement": dataclasses.asdict(_m([0.5])),
+            "build_ms": 3.0,
+            "workspace_bytes": 4096,
+            "tuning_available": True,
+            "selection": {},
+            "correctness": None,
+        }
+        (root / oracle_mod.RESULT_FILE).write_text(json.dumps(result))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
+    if runtime == "hipdnn":
+        row = _run(tmp_path, refs=_zero_reference())
+    else:
+        row = ProviderEngineResult("cudnn", None, "success")
+        oracle_mod.run_cudnn_tuned(
+            row=row,
+            graph_path=tmp_path / "g.json",
+            config=_config(),
+            reference_outputs=_zero_reference(),
+            validate_philox=None,
+            rotate_count=1,
+        )
+
+    assert row.oracle is None
+    assert row.oracle_error.startswith("RuntimeError:")
+    assert row.status == "success"
+
+
+def _fail_reference_close(monkeypatch, reason):
+    open_references = tuned_validation.open_references
+
+    def fail_close():
+        raise RuntimeError(reason)
+
+    def open_with_failing_close(stack, *args, **kwargs):
+        stack.callback(fail_close)
+        return open_references(stack, *args, **kwargs)
+
+    monkeypatch.setattr(tuned_validation, "open_references", open_with_failing_close)
+
+
+def test_tuned_hipdnn_keeps_verdict_if_reference_close_fails(
+    fake, tmp_path, monkeypatch, capsys
+):
+    _fail_reference_close(monkeypatch, "hipDNN reference close failure")
+
+    row = _run(tmp_path, refs=_zero_reference())
+
+    assert row.oracle_error is None
+    assert row.oracle.correctness.passed
+    assert "hipDNN reference close failure" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "final_matches", [True, False], ids=["close-error", "mismatch"]
+)
+def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
+    fake, tmp_path, monkeypatch, capsys, final_matches
+):
+    frontend = SimpleNamespace(create_handle=object, destroy_handle=lambda handle: None)
+    buffer = None
+
+    class Buffers(hipdnn_tuned_child.BufferManager):
+        def __init__(self, infos, device):
+            nonlocal buffer
+            super().__init__(infos, device)
+            self.output = np.empty(2, np.float32)
+            buffer = self
+
+        def get_tensors(self):
+            return {OUT.uid: self.output}
+
+        def zero_outputs(self, nan_uids=()):
+            self.output.fill(0)
+
+        def get_output_data(self, uid):
+            return self.output
+
+    class Executor:
+        device = "cuda"
+        build_time_ms = 3.0
+        workspace_size = 4096
+        selection = {"search_timing_mode": "staged", "candidates_timed": 2}
+
+        def __init__(self, graph, policy, frontend, handle):
+            self.execution_value = 1
+
+        def tune(self, load_ring, *, rotated_bytes, validate):
+            load_ring()
+            assert validate()
+
+        def benchmark(self, *, tensors_ring, rotated_bytes):
+            buffer.output.fill(99)
+            self.execution_value = 1 if final_matches else 2
+            return _m([0.5])
+
+        def execute_once(self):
+            buffer.output += self.execution_value
+
+        def capture_dispatch(self):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["tuned"]}
+
+    def run_capped(argv, timeout_s):
+        root = Path(argv[argv.index("--out-dir") + 1])
+        code = cudnn_tuned_child.main(argv[3:])
+        assert not list(root.glob("output_*.npy"))
+        return SimpleNamespace(returncode=code, stdout="", stderr="")
+
+    for name in ("GraphLoader", "load_input_spec"):
+        monkeypatch.setattr(cudnn_tuned_child, name, getattr(hipdnn_tuned_child, name))
+    monkeypatch.setattr(cudnn_tuned_child, "require_cuda_frontend", lambda: frontend)
+    monkeypatch.setattr(cudnn_tuned_child, "CudnnExecutor", Executor)
+    monkeypatch.setattr(pytorch_buffer_manager, "PyTorchCudaBufferManager", Buffers)
+    monkeypatch.setattr(oracle_mod, "run_capped", run_capped)
+    if final_matches:
+        _fail_reference_close(monkeypatch, "cuDNN reference close failure")
+
+    row = ProviderEngineResult("cudnn", None, "success")
+    oracle_mod.run_cudnn_tuned(
+        row=row,
+        graph_path=tmp_path / "g.json",
+        config=_config(),
+        reference_outputs={OUT.uid: ReferenceOutput(np.ones(2, np.float32), OUT.uid)},
+        validate_philox=None,
+        rotate_count=1,
+    )
+
+    assert row.oracle_error is None
+    assert row.oracle.correctness.tolerance_match is final_matches
+    assert row.oracle.correctness.n_mismatch == (0 if final_matches else 2)
+    if final_matches:
+        assert "cuDNN reference close failure" in capsys.readouterr().err
+
+
 def test_no_references_means_no_tuned_validation(fake, tmp_path):
     row = _run(tmp_path)
 
@@ -374,27 +545,49 @@ def test_no_references_means_no_tuned_validation(fake, tmp_path):
     assert row.oracle.correctness is None
 
 
-def test_tuned_validation_matches_infinities_in_sdpa_stats(fake, tmp_path):
-    """Varlen graphs hold -inf in dead stats rows; the tuned check compares
-    them as equal, as the OOTB check does."""
-    dead = np.full(2, -np.inf, np.float32)
-    fake.output = dead.copy()
-    refs = {1: ReferenceOutput(data=dead.copy(), tensor_uid=1)}
-    out = replace(OUT, matching_infinities=True)
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_tuned_validation_matches_infinities_in_sdpa_stats(fake, tmp_path, sign):
+    dims = [1, 1, 2, 1]
+    fake.graph = {
+        "nodes": [
+            {
+                "type": "SdpaAttributes",
+                "inputs": {
+                    "q_tensor_uid": 1,
+                    "k_tensor_uid": 2,
+                    "v_tensor_uid": 3,
+                    "seq_len_q_tensor_uid": 6,
+                    "seq_len_kv_tensor_uid": 7,
+                },
+                "outputs": {"o_tensor_uid": 4, "stats_tensor_uid": 5},
+            }
+        ],
+        "tensors": [
+            {"uid": uid, "dims": dims, "strides": [2, 2, 1, 1], "data_type": "float"}
+            for uid in range(1, 6)
+        ]
+        + [
+            {"uid": uid, "dims": [1], "strides": [1], "data_type": "int32"}
+            for uid in (6, 7)
+        ],
+    }
+    fake.tensor_infos = GraphLoader().extract_tensor_info(fake.graph)
+    fake.controls = {uid: np.array([1], np.int32) for uid in (6, 7)}
+    out = np.zeros(dims, np.float32)
+    stats = np.array([0, -np.inf], np.float32).reshape(dims)
+    fake.outputs = {4: out, 5: np.array([0, sign * np.inf], np.float32).reshape(dims)}
+    refs = {4: ReferenceOutput(out, 4), 5: ReferenceOutput(stats, 5)}
 
-    def validate(outputs):
-        return check_correctness(outputs, [out], refs, "pytorch", _config())
+    row = _run(tmp_path, refs=refs)
 
-    row = _run(tmp_path, validate=validate)
-
-    assert row.oracle.correctness.tolerance_match
+    assert row.oracle.correctness.tolerance_match is (sign == -1)
 
 
 def test_failing_tuned_plan_keeps_the_row_verdict(fake, tmp_path):
     passed = CorrectnessResult(tolerance_match=True, rtol=1e-5, atol=1e-6)
     fake.output = np.ones(2, np.float32)
 
-    row = _run(tmp_path, row=_row(passed), validate=_validate())
+    row = _run(tmp_path, row=_row(passed), refs=_zero_reference())
 
     assert row.oracle.correctness.explicitly_failed
     assert row.ootb.correctness is passed
@@ -410,7 +603,7 @@ def test_the_child_fills_the_rng_dump_with_nan_before_saving_outputs(
     fake.graph, fake.tensor_infos = PHILOX_GRAPH, [OUT, DUMP]
     passed = CorrectnessResult(tolerance_match=True, rtol=1e-5, atol=1e-6)
 
-    _run(tmp_path, validate=(lambda outputs: passed) if save else None)
+    _run(tmp_path, validate_philox=(lambda outputs: passed) if save else None)
 
     expected = [("zero_outputs", None, None), ("benchmark", None, None)]
     if save:
@@ -429,7 +622,7 @@ def test_the_validate_callable_receives_the_childs_saved_dump(fake, tmp_path):
         seen.append(outputs.get_output_data(DUMP.uid))
         return verdict
 
-    row = _run(tmp_path, validate=validate)
+    row = _run(tmp_path, validate_philox=validate)
 
     assert len(seen) == 1
     np.testing.assert_array_equal(seen[0], dump)
@@ -572,18 +765,6 @@ def test_pytorch_child_runs_one_untuned_oracle_off_row_with_the_run_timing(
     assert child_config.seed == 11
 
 
-@pytest.mark.parametrize("pytorch_dispatch", [True, False])
-def test_pytorch_child_captures_dispatch_only_when_the_run_does(
-    child, tmp_path, pytorch_dispatch
-):
-    """The tuned child starts a torch.profiler session only when the parent
-    run opted in with --pytorch-dispatch."""
-    _run_pytorch(tmp_path, _pytorch_config(pytorch_dispatch=pytorch_dispatch))
-
-    args = create_parser().parse_args(child.argv[3:])
-    assert SuiteConfig.from_namespace(args).pytorch_dispatch is pytorch_dispatch
-
-
 def test_pytorch_child_stall_propagates_for_a_whole_graph_remeasure(child, tmp_path):
     """The child remeasured its graph unstalled while the run still times
     staged: the suite runner must remeasure the whole graph unstalled, as
@@ -643,19 +824,22 @@ def test_cold_flush_buffer_is_freed_before_the_hipdnn_child_starts(
     assert seen == [{}]
 
 
-def test_pytorch_child_tunes_on_the_shared_state_and_a_deleted_state_dir(
+def test_pytorch_child_keeps_its_own_db_and_deletes_tunableop_results(
     child, tmp_path, tuned
 ):
-    """TunableOp results must not outlive the child; MIOpen's find results go
-    to the kept tuned state that every tuned run shares."""
+    """PyTorch tuning must not start with hipDNN's solver records."""
+    hipdnn_db = tuned / "hipdnn" / "miopen-user-db"
+    hipdnn_db.mkdir(parents=True)
+    (hipdnn_db / "gpu.ufdb.txt").write_text("hipDNN Find")
     _run_pytorch(tmp_path)
 
     output = Path(child.argv[child.argv.index("--output") + 1])
     work = Path(child.argv[child.argv.index("--benchmark-work-dir") + 1])
     assert work / "tuned" == tuned
-    assert child.env["MIOPEN_USER_DB_PATH"] == str(tuned / "miopen-user-db")
-    assert child.env["HIPDNN_CACHE_DIR"] == str(tuned / "hipdnn-cache")
-    assert (tuned / "miopen-user-db").is_dir()
+    pytorch_db = Path(child.env["MIOPEN_USER_DB_PATH"])
+    assert pytorch_db == tuned / "pytorch" / "miopen-user-db"
+    assert list(pytorch_db.iterdir()) == []
+    assert (hipdnn_db / "gpu.ufdb.txt").read_text() == "hipDNN Find"
     assert child.env["PYTORCH_TUNABLEOP_ENABLED"] == "1"
     assert not output.parent.exists()
 

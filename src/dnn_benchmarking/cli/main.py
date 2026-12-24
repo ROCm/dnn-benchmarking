@@ -13,19 +13,25 @@ from ..common.exceptions import GraphLoadError
 from ..common.work_dir import (
     COMPILE_CACHE_SUBDIRS,
     FRESH_STATE_PREFIX,
+    SelectionRuntime,
     SelectionState,
     benchmarks_kernels,
     graph_store_cache,
-    ootb_state,
-    tuned_state,
+    kept_state,
     work_dir,
 )
+from ..config.benchmark_config import RuntimeName, SuiteConfig, parse_runtimes
 from .config_file import apply_config_file
 from .parser import create_parser
 
 
 def _configure_cache_env(
-    work: Path, *, tuned: bool, fresh: bool, replace_compile_caches: bool
+    work: Path,
+    *,
+    tuned: bool,
+    fresh: bool,
+    replace_compile_caches: bool,
+    runtime: SelectionRuntime = "hipdnn",
 ) -> List[tempfile.TemporaryDirectory[str]]:
     """Point the caches and the selection state into the work directory.
 
@@ -36,11 +42,11 @@ def _configure_cache_env(
       replace inherited values when ``replace_compile_caches``.
     - With ``fresh``, the selection state is a new, empty directory in the
       system temporary directory, removed when the command ends. Otherwise
-      it is ``<work>/tuned`` with ``tuned``, else ``<work>/ootb``; both are
-      kept across commands. The state replaces inherited values.
+      it is kept across commands, separately by runtime and Find policy.
+      The state replaces inherited values.
 
-    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process, so every graph of
-    the run shares the state. Must run before any GPU runtime initialises.
+    MIOpen reads ``MIOPEN_USER_DB_PATH`` once per process. When hipDNN runs,
+    the suite process owns the hipDNN state and PyTorch gets its own worker.
     Keep the returned objects alive for the run, past the hipDNN handle;
     their finalizers remove the fresh state.
 
@@ -58,10 +64,9 @@ def _configure_cache_env(
             run_dir = tempfile.TemporaryDirectory(prefix=FRESH_STATE_PREFIX)
             lifetimes.append(run_dir)
             state = SelectionState.under(Path(run_dir.name)).create()
-        elif tuned:
-            state = tuned_state(work).create()
         else:
-            state = ootb_state(work).create()
+            state = kept_state(work, runtime, tuned=tuned)
+            state.create()
     except OSError as e:
         raise ValueError(f"benchmark work dir {work}: {e}") from e
     os.environ.update(state.env())
@@ -69,11 +74,10 @@ def _configure_cache_env(
 
 
 def _check_inherited_selection_state() -> None:
-    """A profiling child runs on its parent's selection state, unchanged.
+    """A child runs on the selection state its parent chose, unchanged.
 
-    A new state would make MIOpen search again inside the profiled process,
-    so the profilers would record the search kernels. The parent keeps its
-    state alive while it waits for the child.
+    Profilers reuse the timed row's selection state so they do not record
+    search kernels. The parent keeps that state alive for the child.
 
     Raises:
         ValueError: The parent did not set a variable of the state.
@@ -84,29 +88,32 @@ def _check_inherited_selection_state() -> None:
         if not os.environ.get(name)
     ]
     if missing:
-        raise ValueError(
-            f"--internal-profiling-run needs the parent's {', '.join(missing)}"
-        )
+        raise ValueError(f"child process needs the parent's {', '.join(missing)}")
 
 
 def _configure_work_dir(
     args, tuned_child: bool
 ) -> List[tempfile.TemporaryDirectory[str]]:
-    """Resolve the work directory once; point the caches and the state into it.
-
-    The resolved path replaces ``args.benchmark_work_dir``: the default reads
-    ``XDG_CACHE_HOME``, which :func:`_configure_cache_env` then changes. A
-    tuned child keeps the compile caches it inherits, because its parent has
-    already exported the values it resolved.
-    """
+    """Set command state before GPU startup, or preserve it in a tuned child."""
     work_arg = str(args.benchmark_work_dir) if args.benchmark_work_dir else None
     work = work_dir(work_arg)
     args.benchmark_work_dir = work
+    if tuned_child:
+        _check_inherited_selection_state()
+        return []
+    runtimes = parse_runtimes(args.runtime)
+    hipdnn = RuntimeName.HIPDNN in runtimes
+    uses_pytorch = RuntimeName.PYTORCH in runtimes or args.validate == "pytorch"
+    if getattr(args, "oracle", False) and hipdnn and benchmarks_kernels(False):
+        raise ValueError(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
     return _configure_cache_env(
         work,
-        tuned=tuned_child or benchmarks_kernels(bool(args.autotune)),
+        tuned=benchmarks_kernels(bool(args.autotune)) and (hipdnn or not uses_pytorch),
         fresh=bool(args.fresh_state),
-        replace_compile_caches=work_arg is not None and not tuned_child,
+        replace_compile_caches=work_arg is not None,
+        runtime="pytorch" if uses_pytorch and not hipdnn else "hipdnn",
     )
 
 
@@ -121,10 +128,13 @@ def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:
     files: List[str] = []
     for url in urls:
         synced = store.sync(url, cache_root)
+        tombstone_note = (
+            f", {len(synced.tombstoned)} tombstoned" if synced.tombstoned else ""
+        )
         reporter.info(
             f"Graph store {url}: {len(synced.paths)} object(s), "
-            f"{synced.downloaded} downloaded, {synced.removed} removed "
-            f"(cache {store.store_cache_dir(cache_root, url)})"
+            f"{synced.downloaded} downloaded, {synced.removed} removed"
+            f"{tombstone_note} (cache {store.store_cache_dir(cache_root, url)})"
         )
         if synced.rejected:
             reporter.warning(
@@ -136,6 +146,8 @@ def _sync_stores(urls: List[str], cache_root: Path, reporter) -> List[str]:
                 f"Graph store {url}: ignored {len(synced.ignored)} name(s) that "
                 f"are not object keys, first {synced.ignored[0]}"
             )
+        for warning in synced.tag_warnings:
+            reporter.warning(f"Graph store {url}: {warning}")
         files.extend(str(p) for p in synced.paths)
     return files
 
@@ -166,6 +178,8 @@ def _resolve_graphs(args, reporter) -> tuple[list, Optional[List[str]], Optional
         return [], None, None
     if tmpdirs:
         reporter.info(f"Extracted {len(files)} graph file(s) from {graphs}")
+    if files:
+        files = [f for f in files if not store.is_tombstone_file(f)]
     files = list(dict.fromkeys([*files, *store_files]))
     if not files:
         reporter.error(f"No graph files found in: {graphs}")
@@ -201,6 +215,20 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
         apply_config_file(args)
     except ValueError as e:
         parser.error(str(e))
+    if RuntimeName.SYNTHETIC in parse_runtimes(args.runtime):
+        if args.graph or args.tag or args.internal_profiling_run:
+            parser.error(
+                "--runtime synthetic does not accept graph inputs or profiling"
+            )
+        from ..reporting.reporter import Reporter
+        from .suite_runner_cli import run_suite_cli
+
+        return run_suite_cli(
+            args,
+            graph_paths=[],
+            reporter=Reporter(quiet=args.quiet, verbose=args.verbose),
+            argv=[sys.argv[0], *argv],
+        )
     # After parsing (--autotune, --fresh-state and --benchmark-work-dir can
     # come from the config file), before any GPU runtime initialises.
     try:
@@ -221,9 +249,6 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
         return run_internal_profiling(args)
     if not args.graph:
         parser.error("--graph is required unless --config provides graphs")
-    # Report option errors as usage errors (exit 2) before a missing graph
-    # can give exit 1. run_suite_cli builds the config again from args.
-    from ..config.benchmark_config import SuiteConfig
     from ..graph.store import is_store_url, split_store_url
 
     try:

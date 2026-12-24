@@ -11,12 +11,18 @@ import threading
 import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
-from ..common.exceptions import UnsupportedGraphError
+from ..common.exceptions import ExecutionError, InvalidKnobError, UnsupportedGraphError
 from ..common.pytorch_tuning import apply_pytorch_environment
-from ..common.work_dir import env_switch_on, ootb_state, tuned_state, work_dir
+from ..common.work_dir import (
+    MIOPEN_FIND_ENV,
+    env_switch_on,
+    kept_state,
+    work_dir,
+)
 from ..config.benchmark_config import (
     INPUT_RECIPE_VERSION,
     RuntimeName,
@@ -43,14 +49,14 @@ WRITE_INTERVAL_S = 10.0
 
 #: Seconds a SIGTERM'd run gets to write its partial file before a forced exit.
 SIGTERM_GRACE_S = 30.0
-
-#: Variables that decide hipDNN kernel selection; recorded for oracle/autotune.
+#: Variables that control selection in the suite process.
 _SELECTION_ENV = (
     "HIPDNN_DISABLE_EXACT_ENGINE_CACHE",
     "HIPDNN_CACHE_DIR",
     "HIPDNN_DISABLE_CACHE",
     "HIPDNN_FORCE_BENCHMARKING",
     "MIOPEN_USER_DB_PATH",
+    *MIOPEN_FIND_ENV,
     "MIOPEN_CUSTOM_CACHE_DIR",
 )
 
@@ -119,8 +125,22 @@ def run_suite_cli(
     except ValueError as e:
         reporter.error(str(e))
         return 2
+    if tuned_child:
+        config.tuned_child_input_spec = getattr(args, "internal_input_spec", None)
+    if (
+        config.oracle
+        and RuntimeName.HIPDNN in config.runtimes
+        and env_switch_on("HIPDNN_FORCE_BENCHMARKING")
+    ):
+        reporter.error(
+            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+        )
+        return 2
 
     output_path: Optional[Path] = args.output
+    if config.runtime is RuntimeName.SYNTHETIC and graph_paths:
+        reporter.error("--runtime synthetic does not accept graph inputs")
+        return 2
     if output_path is not None:
         problem = _output_problem(output_path)
         if problem:
@@ -139,10 +159,41 @@ def run_suite_cli(
         reporter.error(message)
     if missing:
         return 2
+    if config.knob_candidates is not None:
+        from ..execution.knob_sweep import load_knob_candidates
+
+        try:
+            config.parsed_knob_candidates = tuple(
+                load_knob_candidates(config.knob_candidates)
+            )
+        except ExecutionError as e:
+            reporter.error(str(e))
+            return 2
+
     # The runtime's handles are destroyed when ``resources`` closes, on every
     # exit path, while the selection state that ``cli.main`` owns still
     # exists.
     with ExitStack() as resources:
+        if config.runtime is RuntimeName.SYNTHETIC:
+            from ..execution.synthetic_executor import SyntheticExecutor
+            from ..execution.synthetic_kernels import select_specs
+
+            try:
+                executor = SyntheticExecutor(config, resources)
+            except (ExecutionError, OSError) as e:
+                reporter.error(str(e))
+                return 1
+            specs = select_specs(config.synthetic_op, config.synthetic_size)
+            items = ((spec.graph_name, partial(executor.run, spec)) for spec in specs)
+            return _run_items(
+                items,
+                len(specs),
+                config,
+                output_path,
+                reporter,
+                argv or list(sys.argv),
+                collect_environment_info(native_device=executor.device_identity),
+            )
         _report_selection_state(config, reporter)
         if config.fast:
             reporter.info("--fast: one process, one handle for every graph")
@@ -152,6 +203,11 @@ def run_suite_cli(
             _apply_tuning_environment(config, reporter)
             if config.oracle:
                 _warn_oracle(reporter)
+        for name in MIOPEN_FIND_ENV:
+            if name in os.environ:
+                reporter.warning(
+                    f"MIOpen Find policy: inherited {name}={os.environ[name]!r}"
+                )
 
         # Initialise amdsmi before start_runtime() imports torch: on ROCm,
         # importing torch first can load a bundled libamd_smi that makes
@@ -200,19 +256,33 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         or config.validation.provider is ReferenceProviderName.PYTORCH
     )
     metrics = config.metrics
+    selections = config.resolved_engine_selections
+    engine_filter = (
+        [s.engine_id for s in selections]
+        if selections is not None
+        else config.engine_filter
+    )
+    plugin_paths = config.plugin_paths
+    if selections is not None and plugin_paths is not None and len(plugin_paths) > 1:
+        plugin_paths = [s.plugin_path for s in selections]
+    engine_knobs = (
+        [s.knobs for s in selections] if selections and config.engine_knobs else None
+    )
+    synthetic = config.runtime is RuntimeName.SYNTHETIC
     return {
         "runtime": config.runtime.value,
         "runtimes": [r.value for r in config.runtimes],
         "engine_filter": (
-            [engine_id_hex(e) for e in config.engine_filter]
-            if config.engine_filter is not None
+            [engine_id_hex(e) for e in engine_filter]
+            if engine_filter is not None
             else None
         ),
-        "plugin_paths": (
-            [str(p) for p in config.plugin_paths]
-            if config.plugin_paths is not None
+        "excluded_engines": (
+            [engine_id_hex(e) for e in config.excluded_engines]
+            if config.excluded_engines
             else None
         ),
+        "plugin_paths": [str(p) for p in plugin_paths] if plugin_paths else None,
         "warmup_iters": config.warmup_iters,
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
@@ -220,8 +290,11 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "rotate_buffers": config.rotate_buffers,
         "timing_block": config.timing_block,
         "seed": config.seed,
-        "input_recipe": config.input_recipe,
-        "input_recipe_version": INPUT_RECIPE_VERSION,
+        "input_recipe": "synthetic" if synthetic else config.input_recipe,
+        "input_recipe_version": 1 if synthetic else INPUT_RECIPE_VERSION,
+        "knobs": dict(config.knobs) if config.knobs else None,
+        "engine_knobs": engine_knobs if engine_knobs and any(engine_knobs) else None,
+        "sweep_knobs": config.sweep_knobs,
         "validate": (
             config.validation.provider.value if config.validation.enabled else None
         ),
@@ -232,15 +305,21 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         ),
         "oracle": config.oracle,
         "autotune": config.autotune,
-        "benchmark_work_dir": str(work_dir(config.benchmark_work_dir)),
+        "benchmark_work_dir": (
+            str(work_dir(config.benchmark_work_dir))
+            if config.benchmark_work_dir or not synthetic
+            else None
+        ),
         "fresh_state": config.fresh_state,
         "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
         "pytorch_rocm_fa_library": config.pytorch_rocm_fa_library if pytorch else None,
-        "pytorch_dispatch": config.pytorch_dispatch if pytorch else None,
+        "pytorch_dispatch": True if pytorch else None,
         "aiter_rows": (
             config.aiter_rows.value if RuntimeName.AITER in config.runtimes else None
         ),
+        "synthetic_op": list(dict.fromkeys(config.synthetic_op)) or None,
+        "synthetic_size": list(dict.fromkeys(config.synthetic_size)) or None,
         "metrics": metrics.basic,
         "profiling": {
             "pmc": metrics.pmc_set,
@@ -264,6 +343,8 @@ def _run_one_graph(graph_path: Path, run_graph: GraphRunner) -> GraphResult:
         loader.validate(graph_json)
         tensor_infos = loader.extract_tensor_info(graph_json)
         return run_graph(graph_path, graph_json, tensor_infos)
+    except InvalidKnobError:
+        raise
     except UnsupportedGraphError as e:
         return GraphResult(
             graph_name=graph_path.stem,
@@ -292,10 +373,25 @@ def _run_suite(
 ) -> int:
     """Run every graph, writing results as it goes; return the exit code."""
     environment = collect_environment_info()
-    if config.oracle or config.autotune:
-        environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    environment["selection_env"] = {n: os.environ.get(n) for n in _SELECTION_ENV}
+    items = (
+        (path.stem, partial(_run_one_graph, path, run_graph)) for path in graph_paths
+    )
+    return _run_items(
+        items, len(graph_paths), config, output_path, reporter, argv, environment
+    )
+
+
+def _run_items(
+    items: Iterable[tuple[str, Callable[[], GraphResult]]],
+    total: int,
+    config: SuiteConfig,
+    output_path: Optional[Path],
+    reporter: Reporter,
+    argv: List[str],
+    environment: Dict[str, Any],
+) -> int:
     run_config = _run_config(config)
-    total = len(graph_paths)
     reporter.print_suite_header(environment, run_config, total)
     suite = SuiteResult(
         run=RunInfo(started_at=_now(), argv=argv, config=run_config),
@@ -314,6 +410,7 @@ def _run_suite(
             return False
 
     interrupted: Optional[int] = None
+    invalid_knob: Optional[str] = None
     previous_sigterm = (
         signal.signal(signal.SIGTERM, _raise_terminated)
         if signal.getsignal(signal.SIGTERM) is not None
@@ -322,9 +419,9 @@ def _run_suite(
     disarm_watchdog = _arm_sigterm_watchdog()
     try:
         last_write = time.monotonic()
-        for i, graph_path in enumerate(graph_paths, start=1):
-            reporter.graph_start(i, total, graph_path.stem)
-            gr = _run_one_graph(graph_path, run_graph)
+        for i, (name, run_one) in enumerate(items, start=1):
+            reporter.graph_start(i, total, name)
+            gr = run_one()
             suite.graphs.append(gr)
             reporter.print_graph_table(gr)
             if time.monotonic() - last_write >= WRITE_INTERVAL_S:
@@ -332,6 +429,8 @@ def _run_suite(
                 last_write = time.monotonic()
         suite.run.finished_at = _now()
         suite.run.complete = True
+    except InvalidKnobError as e:
+        invalid_knob = str(e)
     except KeyboardInterrupt:
         interrupted = 130
     except _Terminated:
@@ -356,6 +455,9 @@ def _run_suite(
             if previous_sigterm is not None:
                 signal.signal(signal.SIGTERM, previous_sigterm)
 
+    if invalid_knob is not None:
+        reporter.error(invalid_knob)
+        return 2
     if interrupted is not None:
         where = (
             f"partial results in {output_path}"
@@ -409,32 +511,13 @@ def _warn_ignored_options(config: SuiteConfig, reporter: Reporter) -> None:
             "PyTorch SDPA options have no effect without --runtime pytorch or "
             "--validate pytorch"
         )
-    if config.pytorch_dispatch and not pytorch_selected:
-        reporter.warning(
-            "--pytorch-dispatch has no effect without --runtime pytorch or "
-            "--validate pytorch"
-        )
 
 
 def _warn_oracle(reporter: Reporter) -> None:
-    """State what the tuned run does, and warn when the environment overrides
-    the knob. The OOTB plans run on the OOTB selection state, which no tuned
-    run writes, so no tuned ranking can reach them."""
+    """Describe the fresh tuned child and its benchmarking knob."""
     reporter.info(
-        "--oracle: each engine gets a tuned run in a child, built with "
-        "global.benchmarking=1 (kernel ingestor and MIOpen sample kernels; other "
-        "engines re-measure the OOTB plan), on the kept tuned state of the work "
-        "dir"
+        "--oracle: each tuned hipDNN pass runs in a fresh process with global.benchmarking=1"
     )
-    forced = os.environ.get("HIPDNN_FORCE_BENCHMARKING")
-    if forced is not None:
-        # Providers apply the variable as override.value_or(knob): it wins over
-        # the tuned plan's knob and also reaches the OOTB plan.
-        reporter.warning(
-            f"--oracle with HIPDNN_FORCE_BENCHMARKING={forced} in the environment: "
-            "it overrides the global.benchmarking knob for the OOTB and the tuned "
-            "plan, so the two may not differ"
-        )
 
 
 def _apply_pytorch_environment(
@@ -462,25 +545,27 @@ def _apply_pytorch_environment(
 
 
 def _report_selection_state(config: SuiteConfig, reporter: Reporter) -> None:
-    """State where this run's hipDNN cache and MIOpen user database are (set by
-    ``cli.main``), and the tuned state that ``--oracle`` tuned runs use. The
-    label follows the paths in effect, so a tuned child reports them right."""
+    """Report the suite process's selection state and the oracle state."""
     work = work_dir(config.benchmark_work_dir)
-    tuned = tuned_state(work)
     cache = os.environ.get("HIPDNN_CACHE_DIR")
     user_db = os.environ.get("MIOPEN_USER_DB_PATH")
     kept = {
-        tuned.env()["HIPDNN_CACHE_DIR"]: "tuned, kept across commands",
-        ootb_state(work).env()["HIPDNN_CACHE_DIR"]: "OOTB, kept across commands",
+        str(
+            kept_state(work, runtime, tuned=tuned).hipdnn_cache
+        ): f"{'tuned' if tuned else 'OOTB'} {runtime}, kept across commands"
+        for runtime in ("hipdnn", "pytorch")
+        for tuned in (False, True)
     }
     in_effect = kept.get(
         cache or "", "created empty for this command, removed after it"
     )
-    oracle = (
-        f"; --oracle tuned runs use {tuned.hipdnn_cache.parent}"
-        if config.oracle
-        else ""
-    )
+    oracle = ""
+    if config.oracle:
+        oracle = (
+            "; --oracle tuned runs use fresh state"
+            if config.fresh_state
+            else f"; --oracle tuned runs use separate runtime state under {work / 'tuned'}"
+        )
     reporter.info(
         f"selection state: hipDNN cache {cache}, MIOpen user database {user_db} "
         f"({in_effect}){oracle}"

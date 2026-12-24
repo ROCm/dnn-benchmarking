@@ -167,10 +167,18 @@ class TestRunHappyPath:
                 INSERT INTO rocpd_info_pmc{suffix} VALUES (3, 'TCC_MISS_sum');
                 INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (100, 'gemm_kernel');
                 INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (200, 'fill_kernel');
+                INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (301, 'dnn_benchmark_fill1');
+                INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (302, 'dnn_benchmark_fill2.kd');
+                INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (304, 'dnn_benchmark_fill4');
+                INSERT INTO rocpd_info_kernel_symbol{suffix} VALUES (308, 'dnn_benchmark_fill8');
                 -- (kd.id, kd.kernel_id, kd.dispatch_id): gemm dispatched twice
                 INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (1, 100, 10);
                 INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (2, 100, 12);
                 INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (3, 200, 11);
+                INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (4, 301, 31);
+                INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (5, 302, 32);
+                INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (6, 304, 34);
+                INSERT INTO rocpd_kernel_dispatch{suffix} VALUES (7, 308, 38);
                 -- (pmc.event_id matches kd.dispatch_id, pmc.pmc_id, pmc.value)
                 INSERT INTO rocpd_pmc_event{suffix} VALUES (10, 1, 1000);
                 INSERT INTO rocpd_pmc_event{suffix} VALUES (12, 1, 3000);
@@ -179,6 +187,10 @@ class TestRunHappyPath:
                 INSERT INTO rocpd_pmc_event{suffix} VALUES (12, 2, 30);
                 INSERT INTO rocpd_pmc_event{suffix} VALUES (12, 3, 10);
                 INSERT INTO rocpd_pmc_event{suffix} VALUES (11, 1, 7);
+                INSERT INTO rocpd_pmc_event{suffix} VALUES (31, 1, 5000);
+                INSERT INTO rocpd_pmc_event{suffix} VALUES (32, 1, 5000);
+                INSERT INTO rocpd_pmc_event{suffix} VALUES (34, 1, 5000);
+                INSERT INTO rocpd_pmc_event{suffix} VALUES (38, 1, 5000);
                 """
             )
             conn.commit()
@@ -203,6 +215,7 @@ class TestRunHappyPath:
         assert pmc["db_path"] == str(out_dir / "results.db")
         # No cross-kernel aggregate: fills and warmups would pollute it.
         assert "counters" not in pmc
+        assert pmc["per_kernel"].keys() == {"gemm_kernel", "fill_kernel"}
         gemm = pmc["per_kernel"]["gemm_kernel"]
         assert gemm["dispatches"] == 2
         assert gemm["counters"]["GRBM_GUI_ACTIVE"] == 2000.0

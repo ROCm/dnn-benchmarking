@@ -63,7 +63,7 @@ jobs:
           PIP_NO_CACHE_DIR: "1"
           ROCM_VERSION: ${{ vars.ROCM_VERSION }}
         run: |
-          python setup_env.py --gpu-arch gfx942 --workspace .ci-workspace -y --no-aiter \
+          python setup_env.py --mode rocm --gpu-arch gfx942 --workspace .ci-workspace -y --no-aiter \
             ${ROCM_VERSION:+--rocm-version "$ROCM_VERSION"}
 
       - name: Log the ROCm build

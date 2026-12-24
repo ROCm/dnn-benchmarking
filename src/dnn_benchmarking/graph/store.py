@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ElementTree
+from collections.abc import Set
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple
@@ -34,11 +35,10 @@ STORE_SCHEME = "s3://"
 #: An object key: the geometry hash plus ``.json``.
 KEY = re.compile(r"^[0-9a-f]{64}\.json$")
 
-#: One tag value: a lowercase token.
+#: One tag key or value: a lowercase token.
 TOKEN = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,63}$")
 
-#: Tag keys with a closed list of values.
-CLOSED_TAGS: Dict[str, FrozenSet[str]] = {
+_CONVENTIONAL_TAGS: Dict[str, FrozenSet[str]] = {
     "workload": frozenset({"headline", "microbench", "corpus", "model", "integration"}),
     "source": frozenset(
         {
@@ -83,21 +83,19 @@ CLOSED_TAGS: Dict[str, FrozenSet[str]] = {
     "layout": frozenset({"nchw", "nhwc", "ncdhw", "ndhwc", "bshd", "bhsd"}),
     "mode": frozenset({"training", "inference"}),
     "phase": frozenset({"prefill", "chunked_prefill", "decode"}),
+    "model_family": frozenset(),
+    "model": frozenset(),
+    "use_case": frozenset(),
+    "capability": frozenset(),
+    "variant": frozenset(),
+    "priority": frozenset(),
+    "purpose": frozenset(),
+    "suite": frozenset(),
 }
-
-#: Tag keys with free lowercase tokens.
-OPEN_TAGS: FrozenSet[str] = frozenset(
-    {
-        "model_family",
-        "model",
-        "use_case",
-        "capability",
-        "variant",
-        "priority",
-        "purpose",
-        "suite",
-    }
+_STRUCTURAL_TAGS = frozenset(
+    {"operation", "direction", "dtype", "layout", "mode", "phase"}
 )
+_TAG_SEPARATORS = str.maketrans("", "", "-._")
 
 #: Graph ``io_data_type`` -> ``dtype`` tag.
 DTYPES: Dict[str, str] = {
@@ -128,6 +126,7 @@ _S3_NS = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
 #: A ``--tag`` query: key -> accepted values. AND across keys, OR within one.
 TagQuery = Mapping[str, FrozenSet[str]]
 
+TagInventory = Mapping[str, Set[str]]
 
 # ---------------------------------------------------------------------------
 # Keys and tags
@@ -151,18 +150,42 @@ def object_bytes(obj: Mapping[str, Any]) -> bytes:
     return (json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
 
 
+#: Canonical payload of a tombstoned graph store object.
+TOMBSTONE_BYTES = b'{"tombstone": true}\n'
+
+#: ETag index prefix marking a tombstoned object so sync does not re-fetch it.
+_TOMBSTONE_INDEX_PREFIX = "tombstone:"
+
+
+def is_tombstone(obj: Any) -> bool:
+    """True when ``obj`` is a tombstone record (``{"tombstone": true}``)."""
+    return isinstance(obj, Mapping) and len(obj) == 1 and obj.get("tombstone") is True
+
+
+def is_tombstone_file(path: str | Path) -> bool:
+    """True when ``path`` is a readable JSON file holding a tombstone record."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return is_tombstone(json.load(fh))
+    except (OSError, ValueError):
+        return False
+
+
 def validate_object(key: str, obj: Mapping[str, Any]) -> List[str]:
     """Return the problems of one store object against the store rules.
 
-    Checks the key, a non-empty name, the nodes, and that every tag is a
-    sorted array of unique tokens in the vocabulary, with one ``operation``.
+    Checks the key, a non-empty name and node list, and the shape of metadata.
+    Tag keys and values are open. Use :func:`lint_tags` for vocabulary warnings.
     """
     problems = []
-    if not KEY.match(key) or geometry_key(obj) != key:
-        problems.append("key is not the geometry hash")
+    try:
+        if not KEY.fullmatch(key) or geometry_key(obj) != key:
+            problems.append("key is not the geometry hash")
+    except ValueError:
+        problems.append("geometry is not valid JSON")
     if not isinstance(obj.get("name"), str) or not obj["name"].strip():
         problems.append("empty name")
-    if not obj.get("nodes"):
+    if not isinstance(obj.get("nodes"), list) or not obj["nodes"]:
         problems.append("no nodes")
     metadata = obj.get("metadata")
     if not isinstance(metadata, dict) or not isinstance(metadata.get("notes"), dict):
@@ -170,23 +193,85 @@ def validate_object(key: str, obj: Mapping[str, Any]) -> List[str]:
     for tag, values in metadata.items():
         if tag == "notes":
             continue
-        if tag not in CLOSED_TAGS and tag not in OPEN_TAGS:
-            problems.append(f"tag {tag!r} is not in the vocabulary")
-            continue
-        if (
-            not isinstance(values, list)
-            or not values
-            or values != sorted(set(values))
-            or not all(isinstance(v, str) and TOKEN.match(v) for v in values)
-        ):
+        if not isinstance(tag, str) or not TOKEN.fullmatch(tag):
+            problems.append(f"tag key {tag!r} is not a lowercase token")
+        elif not _is_tag_array(values):
             problems.append(f"tag {tag!r} is not a sorted unique token array")
-            continue
-        unknown = set(values) - CLOSED_TAGS.get(tag, set(values))
-        if unknown:
-            problems.append(f"tag {tag!r} has values outside the vocabulary {unknown}")
-    if len(metadata.get("operation", [])) != 1:
-        problems.append("operation does not have exactly one value")
     return problems
+
+
+def _is_tag_array(values: Any) -> bool:
+    return (
+        isinstance(values, list)
+        and bool(values)
+        and all(isinstance(v, str) and TOKEN.fullmatch(v) for v in values)
+        and values == sorted(set(values))
+    )
+
+
+def _add_tags(inventory: dict[str, set[str]], metadata: Any) -> None:
+    if isinstance(metadata, dict):
+        for tag, values in metadata.items():
+            if (
+                tag != "notes"
+                and isinstance(tag, str)
+                and TOKEN.fullmatch(tag)
+                and _is_tag_array(values)
+            ):
+                inventory.setdefault(tag, set()).update(values)
+
+
+def tag_inventory(metadata_items: Iterable[Any]) -> dict[str, set[str]]:
+    """Collect tag keys and values from graph metadata, without notes."""
+    inventory: dict[str, set[str]] = {}
+    for metadata in metadata_items:
+        _add_tags(inventory, metadata)
+    return inventory
+
+
+def _near_tag(a: str, b: str) -> bool:
+    a, b = a.translate(_TAG_SEPARATORS), b.translate(_TAG_SEPARATORS)
+    if len(a) > len(b):
+        a, b = b, a
+    if a == b or b in (a + "s", a + "es"):
+        return True
+    if a.endswith("y") and b == a[:-1] + "ies":
+        return True
+    if len(a) < 4 or len(b) - len(a) > 1:
+        return False
+    i = next((i for i, char in enumerate(a) if char != b[i]), len(a))
+    if len(a) != len(b):
+        return a[i:] == b[i + 1 :]
+    return a[i + 1 :] == b[i + 1 :] or (
+        a[i : i + 2] == b[i : i + 2][::-1] and a[i + 2 :] == b[i + 2 :]
+    )
+
+
+def lint_tags(incoming: TagInventory, existing: TagInventory) -> List[str]:
+    """Warn about unfamiliar tags and similar values in the same tag key."""
+    warnings = []
+    for tag, values in sorted(incoming.items()):
+        if tag not in existing and tag not in _CONVENTIONAL_TAGS:
+            warnings.append(f"new tag key {tag!r}")
+        conventional = _CONVENTIONAL_TAGS.get(tag, frozenset())
+        known = existing.get(tag, frozenset()) | conventional
+        peers = known | values
+        for value in sorted(values):
+            details = []
+            if value not in known:
+                details.append("new tag value")
+                similar = sorted(
+                    other
+                    for other in peers
+                    if other != value and _near_tag(value, other)
+                )
+                if similar:
+                    details.append(f"similar to {', '.join(map(repr, similar))}")
+            if tag in _STRUCTURAL_TAGS and value not in conventional:
+                details.append("not a conventional value")
+            if details:
+                warnings.append(f"tag {tag!r}={value!r}: {'; '.join(details)}")
+    return warnings
 
 
 def parse_tag(text: str) -> Tuple[str, str]:
@@ -248,6 +333,8 @@ def select_by_tags(paths: Iterable[str], query: TagQuery) -> List[str]:
                 graph = json.load(f)
         except (OSError, ValueError):
             selected.append(path)
+            continue
+        if is_tombstone(graph):
             continue
         if not isinstance(graph, dict) or matches(graph.get("metadata"), query):
             selected.append(path)
@@ -393,18 +480,31 @@ class SyncResult:
     paths: List[Path]
     #: Objects fetched in this sync (new or changed ETag).
     downloaded: int = 0
-    #: Cached objects removed because the store no longer lists them.
+    #: Cached objects removed because the store no longer lists or tombstoned them.
     removed: int = 0
+    #: Keys whose content is a tombstone record (``{"tombstone": true}``).
+    tombstoned: List[str] = field(default_factory=list)
     #: Keys whose content does not hash to the key, or is not a JSON object.
     rejected: List[str] = field(default_factory=list)
     #: Names under the prefix that are not object keys.
     ignored: List[str] = field(default_factory=list)
+    tag_warnings: List[str] = field(default_factory=list)
 
 
 def store_cache_dir(cache_root: Path, url: str) -> Path:
     """The cache folder of one store URL: ``<cache_root>/<bucket>/<prefix>``."""
     bucket, prefix = split_store_url(url)
     return cache_root.joinpath(bucket, *[p for p in prefix.split("/") if p])
+
+
+def _cached_metadata(paths: Iterable[Path]) -> Iterable[Any]:
+    for path in paths:
+        try:
+            graph = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if isinstance(graph, dict):
+            yield graph.get("metadata")
 
 
 def sync(url: str, cache_root: Path) -> SyncResult:
@@ -433,16 +533,31 @@ def sync(url: str, cache_root: Path) -> SyncResult:
     cache.mkdir(parents=True, exist_ok=True)
     index_path = cache / _INDEX
     index = _read_index(index_path)
-    stale = sorted(
-        key
-        for key, etag in keys.items()
-        if index.get(key) != etag or not (cache / key).is_file()
-    )
+    tombstoned: List[str] = []
+    stale = []
+    for key, etag in sorted(keys.items()):
+        recorded = index.get(key)
+        if recorded == f"{_TOMBSTONE_INDEX_PREFIX}{etag}":
+            if (cache / key).exists():
+                (cache / key).unlink(missing_ok=True)
+                result.removed += 1
+            tombstoned.append(key)
+            continue
+        if recorded != etag or not (cache / key).is_file():
+            stale.append(key)
     for key in stale:
         index.pop(key, None)
 
-    def fetch(key: str) -> bool:
+    existing_tags = (
+        tag_inventory(_cached_metadata(p for p in cache.iterdir() if p.name in keys))
+        if stale
+        else {}
+    )
+    incoming_tags: dict[str, set[str]] = {}
+
+    def fetch(key: str) -> Tuple[str, bool, Any]:
         target = cache / key
+        existed = target.is_file()
         target.unlink(missing_ok=True)
         try:
             body = get_with_retry(
@@ -452,12 +567,18 @@ def sync(url: str, cache_root: Path) -> SyncResult:
             raise GraphLoadError(f"Cannot download {url}{key}: {e}") from e
         try:
             graph = json.loads(body)
+        except ValueError:
+            return ("rejected", existed, None)
+        if is_tombstone(graph):
+            return ("tombstone", existed, None)
+        try:
             valid = isinstance(graph, dict) and geometry_key(graph) == key
         except ValueError:
             valid = False
         if valid:
             _write_atomic(target, body)
-        return valid
+            return ("valid", existed, graph.get("metadata"))
+        return ("rejected", existed, None)
 
     error: Optional[GraphLoadError] = None
     pool = concurrent.futures.ThreadPoolExecutor(PARALLEL)
@@ -466,7 +587,7 @@ def sync(url: str, cache_root: Path) -> SyncResult:
         for future in concurrent.futures.as_completed(futures):
             key = futures[future]
             try:
-                valid = future.result()
+                status, existed, metadata = future.result()
             except concurrent.futures.CancelledError:
                 continue
             except GraphLoadError as e:
@@ -475,11 +596,17 @@ def sync(url: str, cache_root: Path) -> SyncResult:
                     for pending in futures:
                         pending.cancel()
                 continue
-            if valid:
+            if status == "valid":
                 index[key] = keys[key]
                 result.downloaded += 1
+                _add_tags(incoming_tags, metadata)
                 if result.downloaded % _INDEX_FLUSH == 0:
                     _write_index(index_path, index, keys)
+            elif status == "tombstone":
+                index[key] = f"{_TOMBSTONE_INDEX_PREFIX}{keys[key]}"
+                tombstoned.append(key)
+                if existed:
+                    result.removed += 1
             else:
                 result.rejected.append(key)
     finally:
@@ -494,9 +621,12 @@ def sync(url: str, cache_root: Path) -> SyncResult:
             result.removed += 1
     _write_index(index_path, index, keys)
 
+    tombstoned.sort()
+    result.tombstoned = tombstoned
     result.rejected.sort()
-    rejected = set(result.rejected)
-    result.paths = [cache / key for key in sorted(keys) if key not in rejected]
+    result.tag_warnings = lint_tags(incoming_tags, existing_tags)
+    excluded = set(result.rejected) | set(tombstoned)
+    result.paths = [cache / key for key in sorted(keys) if key not in excluded]
     return result
 
 

@@ -33,6 +33,8 @@ _ENVIRONMENT_KEYS = {
     "rocm_version",
     "cuda_version",
     "cudnn_version",
+    "cudnn_frontend_version",
+    "cudnn_frontend_backend_version",
     "hipdnn_version",
     "rocm_build_version",
     "rocm_build_date",

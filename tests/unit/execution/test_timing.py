@@ -422,6 +422,34 @@ def test_host_sync_in_torch_enqueue_falls_back_to_events(monkeypatch) -> None:
     assert m.warmup_iters == 3 == log.count("enqueue") - len(m.kernel_ms)
 
 
+@pytest.mark.parametrize("host_sync", [False, True])
+def test_cuda_unstalled_rerun_keeps_host_sync_diagnostic(monkeypatch, host_sync):
+    log: List[str] = []
+    _install_fake_torch_cuda(monkeypatch, log)
+    torch = sys.modules["torch"]
+    torch.version = types.SimpleNamespace(cuda="13.4", hip=None)
+    modes = [0]
+    torch.cuda.set_sync_debug_mode = modes.append
+    torch.cuda.get_sync_debug_mode = lambda: modes[-1]
+
+    def enqueue():
+        if host_sync and modes[-1] == "error":
+            raise RuntimeError("test enqueue synchronizes")
+
+    rerun = timing_module.MIXED_MODE_RERUN_REASON
+    m = measure(
+        enqueue,
+        timer="torch",
+        stream=1,
+        torch_stream=object(),
+        policy=TimingPolicy(iters=2, stall_gate=False, stall_fallback_reason=rerun),
+    )
+    assert m.mode == "events"
+    assert m.fallback_reason == (
+        "host sync in enqueue: test enqueue synchronizes" if host_sync else rerun
+    )
+
+
 def test_host_sync_in_torch_enqueue_is_recorded_in_block_mode(monkeypatch) -> None:
     """Block mode does not stall the stream, so a syncing enqueue still runs,
     but its host round-trips fall inside the block's event span: the probe's

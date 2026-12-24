@@ -6,6 +6,7 @@
 import io
 import os
 import sys
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -216,6 +217,9 @@ def fake(monkeypatch):
                 raise f.bench_errors[self.engine_id]
             return _stall_aware(f, self.engine_id, self.policy)
 
+        def capture_dispatch(self, handle, variant_pack):
+            return {"sdpa_backend": None, "fa_library": None, "kernels": ["hipdnn"]}
+
         def execute_once(self, handle, variant_pack):
             self._call("execute_once", handle)
             f.events.append("execute_once")
@@ -271,15 +275,24 @@ def fake(monkeypatch):
     def run_hipdnn_tuned(**kw):
         f.calls.append(("tuned", kw["engine_id"], None))
         f.tuned.append(kw)
-        validate = kw.get("validate")
+        validate = kw.get("validate_philox")
         saved = SimpleNamespace(
             get_output_tensor=lambda uid: None, get_output_data=f.tuned_outputs.get
         )
+        correctness = validate(saved) if validate is not None else None
+        if kw["reference_outputs"] is not None:
+            correctness = suite_runner.check_correctness(
+                saved,
+                f.buffer_infos[-1],
+                kw["reference_outputs"],
+                kw["config"].validation.provider.value,
+                kw["config"],
+            )
         kw["row"].oracle = OracleResult(
             tuning_available=True,
             timing=TimingInfo.from_measurement(_measurement()),
             gpu_kernel_stats=BenchmarkStats.from_timings([0.5] * 10),
-            correctness=validate(saved) if validate is not None else None,
+            correctness=correctness,
         )
 
     monkeypatch.setattr(suite_runner, "Executor", Executor)
@@ -459,6 +472,138 @@ def _run(handle="default", graph=GRAPH, tensors=TENSORS, **config):
 
 def _validate(**config):
     return _run(validation=ValidationConfig(provider="pytorch"), **config)
+
+
+@pytest.mark.parametrize(
+    "capture", ["missing-torch", "no-gpu", "success", "unavailable", "inactive"]
+)
+def test_hipdnn_records_one_native_launch_without_changing_timings(
+    fake, monkeypatch, capsys, capture
+):
+    from dnn_benchmarking.execution import executor, pytorch_dispatch
+
+    native = suite_runner.Executor
+    calls = []
+    failures = iter([False, True])
+
+    def import_torch(name):
+        assert not any(
+            isinstance(e, tuple) and e[0] == "benchmark" for e in fake.events
+        )
+        calls.append("import")
+        if capture == "missing-torch":
+            raise ImportError("No module named 'torch'")
+        return SimpleNamespace(
+            version=SimpleNamespace(hip="7.0"),
+            cuda=SimpleNamespace(
+                is_available=lambda: capture != "no-gpu",
+                init=init_gpu,
+            ),
+        )
+
+    def init_gpu():
+        assert not any(
+            isinstance(e, tuple) and e[0] == "benchmark" for e in fake.events
+        )
+        calls.append("init")
+
+    def prime_profiler(torch):
+        calls.append("prime")
+
+    monkeypatch.setattr(pytorch_dispatch, "_prime_rocm_profiler", prime_profiler)
+
+    preload = cache(pytorch_dispatch._preload_torch.__wrapped__)
+    monkeypatch.setattr(pytorch_dispatch, "import_module", import_torch)
+    monkeypatch.setattr(pytorch_dispatch, "_preload_torch", preload)
+
+    def enqueue(self, handle, variant_pack):
+        assert ("benchmark", self.engine_id, self.policy.stall_gate) in fake.events
+        calls.append(self.engine_id)
+
+    def profile(launch):
+        calls.append("start")
+        launch()
+        calls.append("stop")
+        if capture == "unavailable":
+            if next(failures):
+                raise RuntimeError("trace export failed")
+            return [{"cat": "gpu_memset", "name": "fill"}]
+        if capture == "inactive":
+            return [{"name": "Process"}, {"cat": "Trace", "name": "PyTorch Profiler"}]
+        return [{"cat": "kernel", "name": f"plan-{calls[-3]}"}]
+
+    monkeypatch.setattr(native, "capture_dispatch", executor.Executor.capture_dispatch)
+    monkeypatch.setattr(
+        native, "_get_execution_stream", lambda self, handle: 0, raising=False
+    )
+    monkeypatch.setattr(native, "enqueue", enqueue, raising=False)
+    monkeypatch.setattr(executor, "device_sync", lambda backend: calls.append("sync"))
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
+
+    result, _ = _run()
+
+    rows = result.results
+    assert [r.ootb.gpu_kernel_stats.median_ms for r in rows] == [1.0, 1.0]
+    launches = ["sync", "start", 1, "sync", "stop", "sync", "start", 2, "sync", "stop"]
+    warmup = (
+        [] if capture in {"missing-torch", "no-gpu"} else ["prime", "init", *launches]
+    )
+    assert calls == ["import", *warmup]
+    dispatch = [r.ootb.dispatch for r in rows]
+    warnings = [
+        w for r in rows for w in r.warnings or [] if "dispatch not recorded" in w
+    ]
+    if capture == "success":
+        assert dispatch == [
+            {"sdpa_backend": None, "fa_library": None, "kernels": ["plan-1"]},
+            {"sdpa_backend": None, "fa_library": None, "kernels": ["plan-2"]},
+        ]
+    elif capture == "unavailable":
+        assert dispatch == [
+            {"sdpa_backend": None, "fa_library": None, "kernels": None},
+            None,
+        ]
+        assert any("no GPU kernel" in w for w in warnings)
+        assert any("trace export failed" in w for w in warnings)
+    elif capture == "inactive":
+        assert dispatch == [None, None]
+        assert len(warnings) == 2
+        assert all("profiler context may be inactive" in w for w in warnings)
+    else:
+        assert dispatch == [None, None]
+        reason = "No module named 'torch'" if capture == "missing-torch" else "no GPU"
+        assert all(reason in w for w in warnings)
+    if capture == "success":
+        assert not warnings
+    else:
+        assert len(warnings) == 2
+        assert capsys.readouterr().err.count("dispatch not recorded") == 1
+
+
+def test_fast_sdpa_backward_times_without_torch_or_kernel_capture(fake, monkeypatch):
+    from dnn_benchmarking.execution import sdpa_backward_inputs
+
+    def unexpected(*args):
+        pytest.fail("Fast mode must not load PyTorch or capture kernel names")
+
+    monkeypatch.setattr(suite_runner, "preload_torch", unexpected)
+    monkeypatch.setattr(suite_runner, "_record_dispatch", unexpected)
+    monkeypatch.setattr(sdpa_backward_inputs, "_torch", unexpected)
+    path = Path(__file__).resolve().parents[3] / "graphs" / "sample_sdpa_backward.json"
+    loader = GraphLoader()
+    graph = loader.load_json(path)
+    result, _ = _run(
+        graph=graph,
+        tensors=loader.extract_tensor_info(graph),
+        fast=True,
+        engine_filter=[1],
+        plugin_paths=[Path("libmiopen_plugin.so")],
+    )
+
+    (row,) = result.results
+    assert row.status == "success"
+    assert row.to_dict()["ootb"]["dispatch"] is None
+    assert not any("dispatch not recorded" in w for w in row.warnings or [])
 
 
 @pytest.fixture
@@ -679,7 +824,7 @@ def test_tuned_child_starts_after_the_ootb_row_is_timed_and_validated(fake, refe
         ("tuned", 2),
     ]
     for kw in fake.tuned:
-        assert kw.get("validate") is not None
+        assert kw["reference_outputs"] is not None
         assert kw["graph_path"] == PATH
     assert [r.verdict for r in graph.results if r.role == "engine"] == ["passed"] * 2
 
@@ -727,18 +872,79 @@ def test_unsupported_graph_has_no_engines_and_keeps_the_reason(fake):
     assert graph.status == "no_engines"
     assert graph.results == [] and graph.error is None
     assert graph.message == "nothing applies"
+    assert graph.input_fingerprint is None
 
 
-def test_unsupported_graph_still_gets_the_pytorch_reference_row(fake_torch):
-    fake_torch.discover_error = UnsupportedGraphError("nothing applies")
+def test_no_engines_still_records_the_timed_reference(fake_torch):
+    fake_torch.discovered = []
 
     graph, _ = _validate()
 
     assert graph.status == "no_engines"
-    assert [(r.runtime, r.role, r.engine_id, r.verdict) for r in graph.results] == [
-        ("pytorch", "reference", None, "reference")
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+
+
+def test_all_engine_plans_skipped_still_record_the_timed_reference(fake_torch):
+    fake_torch.prepare_errors = {
+        engine_id: UnsupportedGraphError("plan unsupported")
+        for engine_id in fake_torch.discovered
+    }
+
+    graph, _ = _validate()
+
+    reference, *engines = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+    assert [(row.engine_id, row.status) for row in engines] == [
+        (1, "skipped"),
+        (2, "skipped"),
     ]
-    assert graph.results[0].ootb.gpu_kernel_stats is not None
+
+
+@pytest.mark.parametrize(
+    "failure, status",
+    [
+        ("RuntimeError", "error"),
+        ("MemoryError", "error"),
+        ("OutOfMemoryError", "error"),
+        ("UnsupportedGraphError", "skipped"),
+    ],
+)
+def test_later_input_fill_error_preserves_timed_rows(
+    fake_torch, monkeypatch, failure, status
+):
+    from torch.cuda import OutOfMemoryError
+
+    exception = {
+        "RuntimeError": RuntimeError,
+        "MemoryError": MemoryError,
+        "OutOfMemoryError": OutOfMemoryError,
+        "UnsupportedGraphError": UnsupportedGraphError,
+    }[failure]
+
+    def write(info, storage):
+        if fake_torch.current_engine == 1:
+            raise exception("cannot write input")
+
+    def load_input_data(self, spec):
+        spec.fill_storage(TENSORS, None, write, None)
+
+    monkeypatch.setattr(suite_runner.BufferManager, "load_input_data", load_input_data)
+
+    graph, _ = _validate()
+
+    assert graph.status == "ok"
+    reference, first, second = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
+    assert reference.ootb.gpu_kernel_stats.median_ms > 0
+    assert (first.engine_id, first.verdict) == (1, "passed")
+    assert first.ootb.gpu_kernel_stats.median_ms > 0
+    assert (second.engine_id, second.status) == (2, status)
+    if status == "error":
+        reported_type = "InputGenerationError" if failure == "RuntimeError" else failure
+        assert second.error_message.startswith(f"{reported_type}:")
 
 
 def _varlen_graph(sources=("q", "kv")):
@@ -865,45 +1071,6 @@ def test_varlen_sdpa_stats_with_matching_infinities_pass_validation(fake, monkey
     assert row.verdict == "passed"
 
 
-def test_tuned_validator_matches_infinities_in_sdpa_stats(fake, monkeypatch):
-    """suite_runner._tuned_validator must grade the tuned child's saved
-    outputs with the graph's resolved tensor infos (ctx.tensor_infos), not a
-    bare comparison built without them: the varlen stats output carries
-    matching_infinities, so the tuned verdict accepts dead -inf rows there
-    and still catches a real mismatch."""
-    fake.discovered = [1]
-    shape = (3, 1, 8)
-    o = np.zeros((*shape, 4), np.float32)
-    dead_stats = np.full((*shape, 1), -np.inf, np.float32)
-
-    def prepare(ctx):
-        ctx.reference_outputs = {
-            4: suite_runner.ReferenceOutput(data=o.copy(), tensor_uid=4),
-            5: suite_runner.ReferenceOutput(data=dead_stats.copy(), tensor_uid=5),
-        }
-
-    monkeypatch.setattr(suite_runner, "_prepare_references", prepare)
-
-    _run_varlen(
-        _varlen_graph(), validation=ValidationConfig(provider="pytorch"), oracle=True
-    )
-
-    (kw,) = fake.tuned
-    validate = kw["validate"]
-    assert validate is not None
-
-    def saved(stats):
-        return SimpleNamespace(
-            get_output_tensor=lambda uid: None,
-            get_output_data={4: o.copy(), 5: stats}.get,
-        )
-
-    assert validate(saved(dead_stats.copy())).tolerance_match
-
-    live_stats = np.full(shape + (1,), np.inf, np.float32)  # opposite sign
-    assert not validate(saved(live_stats)).tolerance_match
-
-
 def test_graph_the_varlen_resolver_refuses_has_no_engines_and_names_the_tensor(fake):
     graph, _ = _run_varlen(_varlen_graph(sources=("q",)))
 
@@ -924,10 +1091,10 @@ def test_graph_level_failure_sets_error_without_rows(fake, monkeypatch, patch, e
         fake.discover_error = ExecutionError("driver")
     else:
 
-        def fail(*a):
+        def fail(*args, **kwargs):
             raise ValueError("bad dims")
 
-        monkeypatch.setattr(suite_runner, "generate_input_data", fail)
+        monkeypatch.setattr(suite_runner, "make_input_spec", fail)
 
     graph, _ = _run()
 
@@ -1093,7 +1260,8 @@ def test_reference_outputs_come_from_math_sdpa_and_timing_does_not(
     monkeypatch.setattr(executor_cls, "execute_once", execute_once)
     monkeypatch.setattr(executor_cls, "capture_dispatch", capture_dispatch)
 
-    _validate(pytorch_dispatch=True)
+    result, _ = _validate()
+    assert result.results[0].ootb.dispatch == fake_torch.torch_dispatch
 
     assert calls == {
         "benchmark": False,
@@ -1494,6 +1662,7 @@ def test_per_engine_handle_loads_only_that_rows_plugin(fake, monkeypatch):
             PluginLoadingMode=SimpleNamespace(ABSOLUTE="abs"),
             set_engine_plugin_paths=lambda paths, mode: calls.append((paths, mode)),
             Handle=make_handle,
+            destroy_handle=lambda handle: None,
         ),
     )
     a, b = Path("/a"), Path("/b")
@@ -1581,6 +1750,12 @@ def test_profiling_runs_after_teardown_with_the_rows_payload(fake, monkeypatch):
 
     def run_profiling_passes(**kw):
         fake.events.append("profile")
+        from dnn_benchmarking.execution.buffer_manager import load_input_spec
+
+        spec = load_input_spec(
+            [], kw["seed"], {}, "centered", kw.pop("input_spec_path")
+        )
+        assert spec.seed == 7
         calls.append(kw)
         return {"perf": {"cycles": kw["engine_name"]}}
 
@@ -1635,6 +1810,98 @@ def test_explicit_engines_run_in_caller_order_without_discovery(fake):
     assert graph.engine_ids == [2, 9, 1]
     assert [r.engine_id for r in graph.results] == [2, 9, 1]
     assert "discover" not in fake.events
+
+
+def test_all_discovered_engines_excluded_skips_inputs(fake, monkeypatch):
+    def unexpected_inputs(*args, **kwargs):
+        raise AssertionError("excluded engines must not generate inputs")
+
+    monkeypatch.setattr(suite_runner, "_graph_context", unexpected_inputs)
+    fake.discovered = [1, 2]
+    graph, _ = _run(excluded_engines=[1, 2])
+    assert graph.status == "no_engines"
+    assert graph.engine_ids == [] and graph.results == []
+    assert "excluded" in graph.message
+
+
+def test_partial_exclusion_skips_build_tuning_and_profiling(fake, monkeypatch):
+    from dnn_benchmarking.metrics import profiling_orchestrator
+
+    fake.discovered = [1, 2]
+    fake.stall = {2}
+    primed, prepared, profiled = [], [], []
+    executor = suite_runner.Executor
+    prime, prepare = executor.prime, executor.prepare
+
+    def record_prime(self, handle, engine_id):
+        primed.append(engine_id)
+        return prime(self, handle, engine_id)
+
+    def record_prepare(self, handle, engine_id=None, knobs=None):
+        prepared.append(engine_id)
+        return prepare(self, handle, engine_id, knobs)
+
+    def profile(**kwargs):
+        profiled.append(kwargs["engine_id"])
+        return {}
+
+    monkeypatch.setattr(executor, "prime", record_prime)
+    monkeypatch.setattr(executor, "prepare", record_prepare)
+    monkeypatch.setattr(profiling_orchestrator, "run_profiling_passes", profile)
+    graph, _ = _run(excluded_engines=[2], oracle=True, metrics=MetricsConfig(perf=True))
+
+    assert graph.engine_ids == [1]
+    assert [row.engine_id for row in graph.results] == [1]
+    assert primed == prepared == profiled == [1]
+    assert [
+        event[1]
+        for event in fake.events
+        if isinstance(event, tuple) and event[0] == "benchmark"
+    ] == [1]
+    assert [call["engine_id"] for call in fake.tuned] == [1]
+    assert graph.results[0].ootb.timing.mode == "staged"
+
+
+@pytest.mark.parametrize(
+    "engine_name, fast, autotune, force",
+    [
+        ("MIOPEN_ENGINE", False, False, "0"),
+        ("MIOPEN_ENGINE", True, False, "0"),
+        ("MIOPEN_ENGINE_DETERMINISTIC", False, False, "0"),
+        ("MIOPEN_ENGINE_DETERMINISTIC", True, False, "0"),
+        ("MIOPEN_ENGINE", True, True, "0"),
+        ("MIOPEN_ENGINE", False, False, "1"),
+    ],
+)
+def test_miopen_reuse_modes_keep_parent_find_db(
+    fake, tmp_path, monkeypatch, engine_name, fast, autotune, force
+):
+    from dnn_benchmarking.cli.parser import parse_engine_id
+
+    engine = parse_engine_id(engine_name)
+    db = tmp_path / "gpu.ufdb.txt"
+    db.write_text("saved find")
+    monkeypatch.setenv("MIOPEN_USER_DB_PATH", str(tmp_path))
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", force)
+    build = suite_runner.Executor.prepare
+    seen = []
+
+    def prepare(self, *args, **kwargs):
+        seen.append((Path(os.environ["MIOPEN_USER_DB_PATH"]) / db.name).read_text())
+        return build(self, *args, **kwargs)
+
+    monkeypatch.setattr(suite_runner.Executor, "prepare", prepare)
+    plugin = tmp_path / "plugin.so"
+    plugin.touch()
+    graph, _ = _run(
+        handle=_Handle({engine: engine_name}),
+        engine_filter=[engine],
+        fast=fast,
+        autotune=autotune,
+        plugin_paths=[plugin],
+    )
+    assert [r.status for r in graph.results] == ["success"]
+    assert seen == ["saved find"]
 
 
 def test_stall_failure_remeasures_every_engine_of_the_graph_unstalled(fake):
@@ -1816,7 +2083,10 @@ class TestPytorchRuntime:
     ):
         rows = []
 
-        def run_pytorch_tuned(*, row, graph_path, graph_json, graph_name, config):
+        def run_pytorch_tuned(
+            *, row, graph_path, graph_json, graph_name, config, input_spec_path
+        ):
+            assert input_spec_path.is_file()
             fake_torch.events.append("pytorch_tuned")
             rows.append((row, graph_path))
 
@@ -1889,31 +2159,12 @@ class TestPytorchRuntime:
         a null list says "unknown", an empty one would say "none ran"."""
         fake_torch.torch_dispatch = outcome
 
-        (row,) = self._run(pytorch_dispatch=True).results
+        (row,) = self._run().results
 
         assert row.status == "success"
         assert row.ootb.gpu_kernel_stats is not None
         assert row.ootb.dispatch == expected
         assert warning in row.warnings
-
-    def test_no_capture_without_the_option(self, fake_torch, monkeypatch):
-        """Capture starts a torch.profiler session, which can cancel a session
-        that the caller runs in another thread. Off by default, it must never
-        start, and the row records no dispatch and no warning about it."""
-        from dnn_benchmarking.execution import pytorch_executor
-
-        def capture_dispatch(self):
-            raise AssertionError("capture_dispatch ran without --pytorch-dispatch")
-
-        monkeypatch.setattr(
-            pytorch_executor.PyTorchCudaExecutor, "capture_dispatch", capture_dispatch
-        )
-
-        (row,) = self._run().results
-
-        assert row.status == "success"
-        assert row.ootb.dispatch is None
-        assert not any("dispatch" in w for w in row.warnings or [])
 
 
 def _run_with(other, **config):
@@ -2065,7 +2316,9 @@ def test_rocke_without_any_kernel_names_both_reasons(fake_rocke):
 
     graph = _run_rocke()
 
-    assert (graph.status, graph.results) == ("no_engines", [])
+    assert graph.status == "no_engines"
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
     assert graph.message == (
         "no hipDNN-shipped rocKE variant matches; rocKE auto dispatch: causal-only"
     )
@@ -2454,7 +2707,7 @@ def test_a_tuned_plan_of_a_philox_graph_too_large_for_host_memory_is_not_validat
     (row,) = _run_philox(oracle=True).results
 
     (tuned,) = philox.tuned
-    assert (tuned.get("validate") is not None) is validated
+    assert (tuned.get("validate_philox") is not None) is validated
     assert (row.oracle.correctness is not None) is validated
 
 
@@ -2476,7 +2729,7 @@ def test_a_philox_row_whose_rng_dump_is_not_float_fails_and_keeps_its_timings(
     assert row.ootb.gpu_kernel_stats is not None
     assert "rng_dump" in row.ootb.correctness.error_message
     assert ("zero_outputs", (DUMP_UID,)) not in philox.events
-    assert philox.tuned[0].get("validate") is None
+    assert philox.tuned[0].get("validate_philox") is None
     assert _exit_code(graph) == 3
 
 
@@ -2634,7 +2887,7 @@ def test_aiter_rows_auto_runs_only_aiters_own_selection(fake_aiter):
     ]
 
 
-def test_aiter_without_a_problem_adds_no_rows(fake_aiter, monkeypatch):
+def test_aiter_without_a_problem_records_only_the_reference(fake_aiter, monkeypatch):
     def unsupported(graph, infos):
         raise UnsupportedGraphError("AITER runtime needs 4-D Q/K/V/O tensors")
 
@@ -2642,5 +2895,7 @@ def test_aiter_without_a_problem_adds_no_rows(fake_aiter, monkeypatch):
 
     graph = _run_aiter()
 
-    assert (graph.status, graph.results) == ("no_engines", [])
+    assert graph.status == "no_engines"
+    (reference,) = graph.results
+    assert (reference.role, reference.status) == ("reference", "success")
     assert graph.message == "AITER runtime needs 4-D Q/K/V/O tensors"

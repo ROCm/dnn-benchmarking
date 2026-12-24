@@ -3,6 +3,7 @@
 
 """PyTorch CUDA tensor management for graph execution."""
 
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Union
 
 import numpy as np
@@ -11,6 +12,7 @@ import torch
 from ..common import torch_support
 from ..common.blocks import iter_blocks
 from ..graph.tensor_info import TensorInfo
+from .buffer_manager import InputSpec
 
 # Floating dtypes NumPy can hold; the rest (bfloat16, fp8) go to host as float32.
 _NUMPY_FLOATS = (torch.float16, torch.float32, torch.float64)
@@ -90,7 +92,7 @@ class PyTorchCudaBufferManager:
                 )
             self._tensors[tensor_info.uid] = tensor
 
-    def load_input_data(self, input_data: Dict[int, np.ndarray]) -> None:
+    def load_input_data(self, input_data: Dict[int, np.ndarray] | InputSpec) -> None:
         """Copy pre-generated graph input data into CUDA tensors.
 
         The host-to-device copy happens before timing starts so PyTorch
@@ -101,6 +103,9 @@ class PyTorchCudaBufferManager:
         Raises:
             ValueError: If a non-scalar input is missing from ``input_data``.
         """
+        if isinstance(input_data, InputSpec):
+            self._load_spec(input_data)
+            return
         for tensor_info in self._tensor_infos:
             if tensor_info.is_output or tensor_info.is_virtual:
                 continue
@@ -124,15 +129,44 @@ class PyTorchCudaBufferManager:
             for index in iter_blocks(tuple(source.shape)):
                 tensor[index].copy_(source[index])
 
-    def zero_outputs(self) -> None:
-        """Zero output tensor buffers."""
+    def _load_spec(self, spec: InputSpec) -> None:
+        def write(info, words):
+            tensor = self._tensors[info.uid]
+            storage = tensor.as_strided((words.size,), (1,)).view(torch.uint8)
+            storage.copy_(torch.frombuffer(words, dtype=torch.uint8))
+
+        def view(uid, batch=None, length=None):
+            tensor = self._tensors[uid]
+            return tensor if batch is None else tensor[batch, :, :length]
+
+        gpu = self._device.type == "cuda"
+        backend = ("hiprtc" if torch.version.hip else "nvrtc") if gpu else None
+        with torch.cuda.device(self._device) if gpu else nullcontext():
+            stream = (
+                torch.cuda.current_stream(self._device).cuda_stream if gpu else None
+            )
+            spec.fill_storage(
+                self._tensor_infos,
+                backend,
+                write,
+                lambda uid: self._tensors[uid].data_ptr(),
+                logical=True,
+                view=view,
+                stream=stream,
+            )
+
+    def zero_outputs(self, nan_uids=()) -> None:
+        """Reset outputs; poison requested debug outputs to catch missing writes."""
         for tensor_info in self._tensor_infos:
             if not tensor_info.is_output:
                 continue
 
             tensor = self._tensors.get(tensor_info.uid)
             if tensor is not None:
-                tensor.zero_()
+                if tensor_info.uid in nan_uids:
+                    tensor.fill_(float("nan"))
+                else:
+                    tensor.zero_()
 
     def get_tensors(self) -> Dict[int, torch.Tensor]:
         """Get mapping of tensor UIDs to CUDA tensors.

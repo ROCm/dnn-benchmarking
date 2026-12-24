@@ -9,9 +9,11 @@ import math
 import re
 from dataclasses import dataclass, fields
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
+from ..common.engine_ids import engine_name_id
 from ..config.benchmark_config import (
     CACHE_MODE_CHOICES,
     INPUT_RECIPE_CHOICES,
@@ -111,14 +113,6 @@ _UINT64 = 1 << 64
 _INT64_MIN = -(1 << 63)
 
 
-def _fnv1a64(name: str) -> int:
-    """64-bit FNV-1a hash; hipDNN derives engine IDs from engine names this way."""
-    value = 0xCBF29CE484222325
-    for byte in name.encode():
-        value = ((value ^ byte) * 0x100000001B3) % _UINT64
-    return value
-
-
 def _signed64(value: int, token: str) -> int:
     """Wrap an unsigned 64-bit engine ID to the signed int64 hipDNN uses."""
     if not _INT64_MIN <= value < _UINT64:
@@ -144,17 +138,39 @@ def parse_engine_id(token: str) -> int:
         return _signed64(int(text), token)
     if re.fullmatch(r"0[xX][0-9a-fA-F]+", text):
         return _signed64(int(text, 16), token)
-    engine_id = _signed64(_fnv1a64(text), token)
+    engine_id = engine_name_id(text)
     TYPED_ENGINE_NAMES[engine_id] = text
     return engine_id
 
 
-def _parse_engine_list(s: str) -> List[int]:
-    """Parse ``--engine`` as an ordered comma list; duplicates are kept."""
+def parse_engine_selector(token: str) -> int | str:
+    """Parse an exact engine ID or preserve a case-sensitive glob."""
+    text = token.strip()
+    if not text:
+        raise argparse.ArgumentTypeError("requires a non-empty engine selector")
+    if not any(char in text for char in "*?["):
+        return parse_engine_id(text)
+
+    start = text.find("[")
+    while start != -1:
+        first = start + 1
+        if text[first : first + 1] == "!":
+            first += 1
+        if text[first : first + 1] == "]":
+            first += 1
+        end = text.find("]", first)
+        if end == -1:
+            raise argparse.ArgumentTypeError(f"invalid engine glob {text!r}")
+        start = text.find("[", end + 1)
+    return text
+
+
+def _parse_engine_list(s: str) -> List[int | str]:
+    """Parse an ordered comma list of engine selectors."""
     parts = [p for p in (p.strip() for p in s.split(",")) if p]
     if not parts:
         raise argparse.ArgumentTypeError("requires at least one engine")
-    return [parse_engine_id(p) for p in parts]
+    return [parse_engine_selector(p) for p in parts]
 
 
 def _parse_plugin_path_list(s: str) -> List[Path]:
@@ -174,6 +190,15 @@ def _parse_runtime_list(s: str) -> str:
     return s
 
 
+def _synthetic_filter(text: str, *, kind: str) -> tuple[str, ...]:
+    from ..execution.synthetic_kernels import OPERATIONS, SIZES, parse_filter
+
+    try:
+        return parse_filter(text, OPERATIONS if kind == "op" else SIZES)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+
+
 def _parse_tag(s: str) -> str:
     """Validate one ``--tag KEY=VALUE`` term; return it as lowercase ``key=value``."""
     from ..graph.store import parse_tag
@@ -183,6 +208,37 @@ def _parse_tag(s: str) -> str:
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
     return f"{key}={value}"
+
+
+def _parse_knob_value(raw: str) -> Any:
+    """Parse a knob value string as int, float, or str."""
+    text = raw.strip()
+    if re.fullmatch(r"[+-]?\d+", text):
+        return int(text)
+    try:
+        value = float(text)
+        if math.isfinite(value):
+            return value
+    except ValueError:
+        pass
+    return text
+
+
+def parse_knob_list(s: str) -> Dict[str, Any]:
+    """Parse ``--knob`` as a comma list of ``KEY=VALUE`` pairs."""
+    parts = [p.strip() for p in s.split(",") if p.strip()]
+    if not parts:
+        raise argparse.ArgumentTypeError("requires at least one KEY=VALUE pair")
+    knobs: Dict[str, Any] = {}
+    for part in parts:
+        if "=" not in part:
+            raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {part!r}")
+        key, raw = part.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise argparse.ArgumentTypeError(f"empty knob name in {part!r}")
+        knobs[key] = _parse_knob_value(raw)
+    return knobs
 
 
 def _bool_option(
@@ -365,14 +421,38 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         help="comma list of "
         + ", ".join([*_values(RuntimeName), *RUNTIME_VARIANTS])
         + ": hipdnn runs engine plugins; pytorch runs the graph through PyTorch; "
+        "cudnn runs one cuDNN Frontend plan on NVIDIA CUDA; "
         "rocke launches rocKE kernels directly (SDPA forward today); "
         "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
         "(AITER's own backend selection) and one row per backend; aiter:auto "
         "runs only the aiter:auto row. Several runtimes add their rows to each "
-        "graph, for example hipdnn,rocke",
+        "graph, for example hipdnn,rocke. synthetic runs built-in FP32 kernels "
+        "without graph files and cannot be combined with other runtimes",
         config_key="runtime",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
+    ),
+    CliOption(
+        flags=("--synthetic-op",),
+        dest="synthetic_op",
+        group="Runtime/Selection",
+        action="extend",
+        parser_type=partial(_synthetic_filter, kind="op"),
+        metavar="OP",
+        help="select conv, matmul, sdpa, norm or batchnorm; repeat or separate with commas",
+        config_key="synthetic_op",
+        config_kind=ConfigKind.STRING_LIST,
+    ),
+    CliOption(
+        flags=("--synthetic-size",),
+        dest="synthetic_size",
+        group="Runtime/Selection",
+        action="extend",
+        parser_type=partial(_synthetic_filter, kind="size"),
+        metavar="SIZE",
+        help="select small or large synthetic kernels; repeat or separate with commas",
+        config_key="synthetic_size",
+        config_kind=ConfigKind.STRING_LIST,
     ),
     CliOption(
         flags=("--engine", "-e"),
@@ -381,8 +461,51 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_parse_engine_list,
         default=_default(SuiteConfig, "engine_filter"),
         metavar="ENGINES",
-        help="comma list of engine names, decimal IDs or 0x hex IDs, run in order "
-        "(default: all discovered)",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?), run in order (default: all discovered)",
+    ),
+    CliOption(
+        flags=("--exclude-engine",),
+        dest="exclude_engine",
+        group="Runtime/Selection",
+        parser_type=_parse_engine_list,
+        action="extend",
+        default=_default(SuiteConfig, "excluded_engines"),
+        metavar="ENGINES",
+        help="comma list of engine names, decimal or 0x hex IDs, or case-sensitive "
+        "globs (* and ?) to exclude; repeatable",
+        config_key="exclude_engine",
+        config_kind=ConfigKind.STRING_LIST,
+    ),
+    CliOption(
+        flags=("--knob",),
+        dest="knob",
+        group="Runtime/Selection",
+        parser_type=parse_knob_list,
+        default=None,
+        metavar="KEY=VAL[,...]",
+        help="comma list of explicit hipDNN knob settings (requires --engine); "
+        "validated strictly against the engine's exposed knobs",
+    ),
+    _bool_option(
+        ("--sweep-knobs",),
+        "sweep_knobs",
+        "Runtime/Selection",
+        SuiteConfig,
+        "sweep_knobs",
+        "benchmark the unpinned baseline plus every exact candidate knob tuple "
+        "for each --engine (requires --engine; uses candidate enumeration or "
+        "--knob-candidates)",
+    ),
+    CliOption(
+        flags=("--knob-candidates",),
+        dest="knob_candidates",
+        group="Runtime/Selection",
+        parser_type=Path,
+        metavar="PATH",
+        help="JSON file listing exact candidate knob-tuple objects for --sweep-knobs",
+        config_key="knob_candidates",
+        config_kind=ConfigKind.PATH,
     ),
     CliOption(
         flags=("--plugin-path",),
@@ -411,7 +534,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=Path,
         metavar="PATH",
         help="work dir: cache/ (compile caches), ootb/ (hipDNN cache and MIOpen "
-        "user DB of runs that do not tune, --fast included) and tuned/ (the "
+        "user DB for untuned rows that reuse selection state) and tuned/ (the "
         "same for --autotune and --oracle tuned runs), all kept (default: "
         "$DNN_BENCH_WORKSPACE/work, else $XDG_CACHE_HOME/dnn-benchmark/work, "
         "else <tmp>/dnn-benchmark-<user>/work)",
@@ -426,7 +549,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "fresh_state",
         "start this command on a new, empty hipDNN cache and MIOpen user DB in "
         "the system temp dir, removed at exit (cold first-run numbers); "
-        "--oracle tuned runs still use the tuned state",
+        "--oracle tuned runs also get fresh state",
     ),
     _bool_option(
         ("--fast",),
@@ -434,9 +557,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Runtime/Selection",
         SuiteConfig,
         "fast",
-        "run every graph through one engine in this process: one handle, only "
-        "the plugin under test loaded, warm caches (requires one -e and "
-        "--plugin-path naming the plugin library file)",
+        "benchmark one hipDNN engine with a warm handle, without kernel "
+        "capture (requires one -e and --plugin-path naming the plugin library file)",
     ),
     _choice_option(
         ("--pytorch-sdpa-backend",),
@@ -454,20 +576,21 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         default=_default(SuiteConfig, "pytorch_rocm_fa_library"),
         metavar="LIBRARY",
         help="ROCm Flash Attention implementation passed to PyTorch "
-        "(e.g. aotriton); requires --pytorch-sdpa-backend flash",
+        "(e.g. ck); accepts SDPA backends default, flash, and efficient",
         config_key="pytorch_rocm_fa_library",
         config_kind=ConfigKind.SCALAR,
         config_type=str,
     ),
-    _bool_option(
-        ("--pytorch-dispatch",),
-        "pytorch_dispatch",
-        "Runtime/Selection",
-        SuiteConfig,
-        "pytorch_dispatch",
-        "record the SDPA backend and GPU kernels of each PyTorch row: one "
-        "untimed torch.profiler launch after the timed loop; do not use while "
-        "another torch.profiler session runs in the process",
+    CliOption(
+        flags=("--pytorch-dispatch",),
+        dest="pytorch_dispatch",
+        group="Runtime/Selection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="accepted for compatibility; PyTorch dispatch is always recorded",
+        config_key="pytorch_dispatch",
+        config_kind=ConfigKind.SCALAR,
+        config_type=bool,
     ),
     # Validation
     _choice_option(
@@ -521,9 +644,8 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "Comparison",
         SuiteConfig,
         "oracle",
-        "also build and time a global.benchmarking=1 plan per engine, and a "
-        "tuned PyTorch run, each in its own child process (much slower; not "
-        "with --autotune)",
+        "also time tuned hipDNN, cuDNN and PyTorch plans in separate child "
+        "processes (much slower; not with --autotune)",
     ),
     CliOption(
         flags=("--oracle-timeout",),
@@ -532,7 +654,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 0),
         default=_default(SuiteConfig, "oracle_timeout_s"),
         metavar="SECONDS",
-        help="timeout of each tuned child process (one per row); 0 disables",
+        help="timeout per tuned child or OOTB PyTorch worker request; 0 disables",
         config_key="oracle_timeout",
         config_kind=ConfigKind.SCALAR,
         config_type=int,
@@ -746,6 +868,7 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
     parser = _Parser(
         prog="dnn-benchmark",
         usage="%(prog)s -g PATH [PATH ...] [options]\n"
+        "       %(prog)s --runtime synthetic [options]\n"
         "       %(prog)s --config FILE [options]\n"
         "       %(prog)s compare ...",
         description="Benchmark and validate hipDNN graphs "
@@ -769,6 +892,15 @@ def create_parser(*, suppress_defaults: bool = False) -> argparse.ArgumentParser
         "--internal-profiling-run",
         action="store_true",
         default=False,
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument("--internal-input-spec", type=Path, help=argparse.SUPPRESS)
+    # Hidden: typed knob dict passed as JSON to --internal-profiling-run so
+    # string/bool/int/float types never mutate through K=V text re-parsing.
+    parser.add_argument(
+        "--knobs-json",
+        dest="knobs_json",
+        default=None,
         help=argparse.SUPPRESS,
     )
     # Hidden: the --oracle tuned-PyTorch child of a graph that the parent

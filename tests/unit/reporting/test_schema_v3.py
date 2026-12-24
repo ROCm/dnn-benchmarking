@@ -23,13 +23,13 @@ from dnn_benchmarking.reporting.suite_results import (
 TOP_KEYS = {"schema_version", "tool", "run", "environment", "summary", "graphs"}
 RUN_KEYS = {"started_at", "finished_at", "complete", "argv", "config"}
 CONFIG_KEYS = {
-    "runtime", "runtimes", "engine_filter", "plugin_paths", "warmup_iters", "iters",
+    "runtime", "runtimes", "engine_filter", "excluded_engines", "plugin_paths", "warmup_iters", "iters",
     "min_time_ms", "cache_mode", "rotate_buffers", "timing_block", "seed",
-    "input_recipe", "input_recipe_version", "validate",
+    "input_recipe", "input_recipe_version", "knobs", "engine_knobs", "sweep_knobs", "validate",
     "rtol", "atol", "reference_precision", "oracle", "autotune",
     "benchmark_work_dir", "fresh_state", "fast",
     "pytorch_sdpa_backend", "pytorch_rocm_fa_library", "pytorch_dispatch",
-    "aiter_rows", "metrics",
+    "aiter_rows", "synthetic_op", "synthetic_size", "metrics",
     "profiling",
 }  # fmt: skip
 PROFILING_KEYS = {"pmc", "trace", "perf", "roofline"}
@@ -38,7 +38,8 @@ ENV_KEYS = {
     "kernel_version", "gpu_model", "gpu_arch", "gpu_compute_units", "gpu_hbm_gb",
     "gpu_pcie_link", "amdgpu_driver_version", "gpu_power_cap_w",
     "gpu_max_sclk_mhz", "gpu_compute_partition", "rocm_version", "cuda_version",
-    "cudnn_version", "hipdnn_version", "rocm_build_version", "rocm_build_date",
+    "cudnn_version", "cudnn_frontend_version", "cudnn_frontend_backend_version",
+    "hipdnn_version", "rocm_build_version", "rocm_build_date",
     "therock_commit", "rocm_build_untested", "python_version", "torch_version",
     "amdsmi_available", "selection_env",
 }  # fmt: skip
@@ -50,6 +51,7 @@ GRAPH_KEYS = {
     "graph_id",
     "graph_name",
     "graph_path",
+    "operation",
     "status",
     "error",
     "message",
@@ -61,11 +63,11 @@ ROW_KEYS = {
     "elapsed_s", "metrics", "ootb", "oracle", "oracle_error", "warnings",
     "extra_metrics",
 }  # fmt: skip
-ENGINE_KEYS = {"id", "name", "version"}
+ENGINE_KEYS = {"id", "name", "version", "plan_name", "knobs"}
 METRICS_KEYS = {"flops", "flops_formula_version", "io_bytes", "clocks_after"}
 PLAN_KEYS = {
     "build_ms", "timing", "kernel", "host", "workspace_bytes", "tflops", "gbps",
-    "correctness", "dispatch",
+    "correctness", "dispatch", "selection",
 }  # fmt: skip
 DISPATCH_KEYS = {"sdpa_backend", "fa_library", "kernels"}
 STATS_KEYS = {"p25_ms", "median_ms", "p75_ms"}
@@ -236,6 +238,8 @@ def test_full_row_values() -> None:
         "id": "0x15B46865C717A122",
         "name": "MIOPEN_ENGINE",
         "version": "1.0",
+        "plan_name": None,
+        "knobs": None,
     }
     assert row["metrics"] == {
         "flops": 10**9,
@@ -304,6 +308,7 @@ def test_full_row_values() -> None:
             "message": "off",
         },
         "dispatch": {"sdpa_backend": None, "fa_library": None, "kernels": ["k_tuned"]},
+        "selection": None,
     }
     medians = {k: row["oracle"][k]["median_ms"] for k in stats_keys}
     assert medians == {"kernel": 1.0, "host": 3.0}

@@ -18,13 +18,17 @@ from pathlib import Path
 from typing import Callable, List
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.cli import internal_profiling, runtimes, suite_runner_cli
 from dnn_benchmarking.cli.config_file import apply_config_file
 from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
+from dnn_benchmarking.common.engine_ids import engine_name_id
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
+from dnn_benchmarking.config import SuiteConfig
+from dnn_benchmarking.execution import suite_runner
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.suite_results import (
@@ -32,8 +36,10 @@ from dnn_benchmarking.reporting.suite_results import (
     GraphResult,
     PlanResult,
     ProviderEngineResult,
+    RunInfo,
     SuiteResult,
 )
+from tests.unit.execution.test_suite_runner import fake as fake
 
 SAMPLE_GRAPH = Path(__file__).parents[3] / "graphs" / "sample_conv_fwd.json"
 
@@ -86,7 +92,12 @@ def _isolate(monkeypatch):
     monkeypatch.setattr(suite_runner_cli, "collect_environment_info", lambda: {})
     # Runs set these process-wide. setenv records the caller's value so teardown
     # restores it; delenv then gives every test an unset starting point.
-    for name in (*pytorch_tuning.ENV_NAMES, "HIPDNN_FORCE_BENCHMARKING"):
+    for name in (
+        *pytorch_tuning.ENV_NAMES,
+        "HIPDNN_FORCE_BENCHMARKING",
+        "MIOPEN_FIND_MODE",
+        "MIOPEN_FIND_ENFORCE",
+    ):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
 
@@ -517,6 +528,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "runtime": "hipdnn",
         "runtimes": ["hipdnn"],
         "engine_filter": None,
+        "excluded_engines": None,
         "warmup_iters": 3,
         "iters": 11,
         "min_time_ms": 5.0,
@@ -525,7 +537,10 @@ def test_run_config_records_effective_values_that_compare_checks(
         "timing_block": 1,
         "seed": 7,
         "input_recipe": "centered",
-        "input_recipe_version": 1,
+        "input_recipe_version": 2,
+        "knobs": None,
+        "engine_knobs": None,
+        "sweep_knobs": False,
         "validate": "pytorch",
         "rtol": None,
         "atol": None,
@@ -539,6 +554,8 @@ def test_run_config_records_effective_values_that_compare_checks(
         "pytorch_rocm_fa_library": "aotriton",
         "pytorch_dispatch": True,
         "aiter_rows": None,  # AITER not selected
+        "synthetic_op": None,
+        "synthetic_size": None,
         "metrics": True,
         "profiling": {
             "pmc": None,
@@ -550,6 +567,26 @@ def test_run_config_records_effective_values_that_compare_checks(
     capsys.readouterr()
     assert compare.main([str(warm), str(cold)]) == 2
     assert "cache_mode differs" in capsys.readouterr().err
+
+
+@given(
+    recipe=st.none() | st.booleans(),
+    flag=st.sampled_from([None, "--pytorch-dispatch", "--no-pytorch-dispatch"]),
+    use=st.sampled_from([(), ("--runtime", "pytorch"), ("--validate", "pytorch")]),
+)
+def test_legacy_pytorch_dispatch_settings_do_not_change_run_config(recipe, flag, use):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "recipe.toml"
+        path.write_text(
+            "" if recipe is None else f"pytorch_dispatch = {str(recipe).lower()}\n"
+        )
+        argv = ["--config", str(path), *use, *([flag] if flag else [])]
+        config = SuiteConfig.from_namespace(_args(*argv))
+        run = RunInfo("", argv, suite_runner_cli._run_config(config))
+
+    assert json.loads(json.dumps(run.to_dict()))["config"]["pytorch_dispatch"] is (
+        True if use else None
+    )
 
 
 def test_run_config_records_non_default_selection_and_validation(
@@ -569,13 +606,21 @@ def test_run_config_records_non_default_selection_and_validation(
         _graphs(tmp_path, 1),
     )
     config = SuiteResult.load(out)["run"]["config"]
-    picked = {k: config[k] for k in ("engine_filter", "rtol")}
-    assert picked == {"engine_filter": ["0x15B46865C717A122"], "rtol": 1e-3}
+    picked = {k: config[k] for k in ("engine_filter", "excluded_engines", "rtol")}
+    assert picked == {
+        "engine_filter": ["0x15B46865C717A122"],
+        "excluded_engines": None,
+        "rtol": 1e-3,
+    }
     selection = ("autotune", "fresh_state", "benchmark_work_dir")
     assert [config[k] for k in selection] == [True, True, str(work)]
 
 
-def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -> None:
+def test_selection_env_records_find_policy_on_ootb_and_tuned_runs(
+    tmp_path, runtime, monkeypatch
+) -> None:
+    monkeypatch.setenv("MIOPEN_FIND_MODE", "5")
+    monkeypatch.setenv("MIOPEN_FIND_ENFORCE", "1")
     runtime(lambda path: _graph(path, [_passed()]))
     plain, oracle = tmp_path / "plain.json", tmp_path / "oracle.json"
     tuned = tmp_path / "tuned.json"
@@ -583,15 +628,16 @@ def test_selection_env_recorded_only_for_autotune_or_oracle(tmp_path, runtime) -
     _run(_args("-o", str(oracle), "--oracle"), _graphs(tmp_path, 1))
     _run(_args("-o", str(tuned), "--autotune"), _graphs(tmp_path, 1))
 
-    assert SuiteResult.load(plain)["environment"]["selection_env"] is None
+    for path in (plain, oracle, tuned):
+        env = SuiteResult.load(path)["environment"]["selection_env"]
+        assert env["MIOPEN_FIND_MODE"] == "5"
+        assert env["MIOPEN_FIND_ENFORCE"] == "1"
     assert SuiteResult.load(oracle)["run"]["config"]["oracle"] is True
-    env = SuiteResult.load(oracle)["environment"]["selection_env"]
-    assert set(env) == set(suite_runner_cli._SELECTION_ENV)
     env = SuiteResult.load(tuned)["environment"]["selection_env"]
     assert env["HIPDNN_FORCE_BENCHMARKING"] == "1"
 
 
-def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
+def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None, names=None) -> list:
     """Install a fake hipdnn_frontend whose handle knows only ``loaded`` IDs
     (or ``loaded[plugin_path]``); return the plugin-path/Handle call log."""
     calls: list = []
@@ -607,9 +653,10 @@ def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
         def get_engine_info(self, engine_id):
             if engine_id not in self.loaded:
                 raise IndexError("Engine ID is not loaded")
-            return object()
+            name = names.get(engine_id, "")
+            return types.SimpleNamespace(engine_name=name, version="1.0")
 
-    names = {0x15B46865C717A122: "MIOPEN_ENGINE"}
+    names = {0x15B46865C717A122: "MIOPEN_ENGINE", **(names or {})}
     module = types.SimpleNamespace(
         Handle=Handle,
         PluginLoadingMode=types.SimpleNamespace(ABSOLUTE="abs"),
@@ -622,6 +669,11 @@ def _fake_hipdnn(monkeypatch, *, loaded=(), handle_error=None) -> list:
     )
     monkeypatch.setitem(sys.modules, "hipdnn_frontend", module)
     monkeypatch.setattr(runtimes, "initialize_pip_rocm_runtime", lambda: None)
+    monkeypatch.setattr(
+        runtimes,
+        "loaded_engine_names",
+        lambda handle: [(names[e], e) for e in handle.loaded],
+    )
     return calls
 
 
@@ -642,7 +694,7 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle),
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: None)
+    monkeypatch.setattr(runtimes, "run_graph", lambda *args, **kw: None)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "1,1", "--plugin-path", f"{a},{b}")
     )
@@ -651,7 +703,14 @@ def test_per_engine_plugin_paths_check_each_pair_without_a_shared_handle(
         None, {}, []
     )
 
-    assert calls == [[a], "Handle", [b], "Handle"]
+    assert [call[0] if isinstance(call, tuple) else call for call in calls] == [
+        [a],
+        "Handle",
+        "destroy",
+        [b],
+        "Handle",
+        "destroy",
+    ]
     assert handles == [None]  # the runner creates one handle per pair
     selections = config.engine_selections_for(config.engine_filter)
     assert [str(s.plugin_path) for s in selections] == [a, b]
@@ -667,6 +726,250 @@ def test_unknown_engine_in_one_plugin_path_is_usage_error(
     )
     assert code == 2
     assert f"plugin loaded from {b}: 0x0000000000000001" in text
+
+
+def test_excluded_engine_must_be_loaded(tmp_path, monkeypatch):
+    _fake_hipdnn(monkeypatch, loaded={1})
+    code, text = _run(
+        _args("--exclude-engine", "missing", "--plugin-path", str(tmp_path)),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert "--exclude-engine" in text and "missing" in text
+
+
+def test_exclusion_checks_all_per_engine_plugin_paths(tmp_path, monkeypatch):
+    a, b = _plugin_dirs(tmp_path)
+    calls = _fake_hipdnn(monkeypatch, loaded={a: {1, 4}, b: {2, 3}})
+    config = suite_runner_cli.SuiteConfig.from_namespace(
+        _args("-e", "1,2", "--exclude-engine", "3,4", "--plugin-path", f"{a},{b}")
+    )
+    runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
+
+
+def test_exclusion_unknown_in_all_per_engine_plugin_paths(tmp_path, monkeypatch):
+    a, b = _plugin_dirs(tmp_path)
+    calls = _fake_hipdnn(monkeypatch, loaded={a: {1, 4}, b: {2, 3}})
+    code, text = _run(
+        _args("-e", "1,2", "--exclude-engine", "3,4,5", "--plugin-path", f"{a},{b}"),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert "--exclude-engine" in text and "0x0000000000000005" in text
+    assert "0x0000000000000003" not in text
+    assert "0x0000000000000004" not in text
+    assert {tuple(call) for call in calls if isinstance(call, list)} == {(a,), (b,)}
+
+
+@pytest.fixture
+def engine_catalog():
+    names = [
+        "hipkernel:flydsl_sdpa_cdna",
+        "hipkernel:Gfx950AttentionUnified3D",
+        "hipkernel:flydsl_rmsnorm",
+        "hipkernel:Gfx942AttentionUnified3d",
+        "MIOPEN_ENGINE",
+    ]
+    return {name: engine_name_id(name) for name in names}
+
+
+def _install_catalog(monkeypatch, catalog, loaded=None):
+    _fake_hipdnn(
+        monkeypatch,
+        loaded=list(catalog.values()) if loaded is None else loaded,
+        names={engine_id: name for name, engine_id in catalog.items()},
+    )
+
+
+def test_engine_globs_select_in_name_order_and_compose_with_exclusions(
+    tmp_path, monkeypatch, fake, engine_catalog
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    out = tmp_path / "results.json"
+    code, text = _run(
+        _args(
+            "-e",
+            "MIOPEN_ENGINE,hipkernel:flydsl_*,hipkernel:Gfx*Attention*,"
+            "hipkernel:Gfx950AttentionUnified3?,hipkernel:flydsl_sdpa_cdna",
+            "--exclude-engine",
+            "*rmsnorm*,*Unified3d,missing*",
+            "--exclude-engine",
+            "*rmsnorm*",
+            "--plugin-path",
+            str(tmp_path),
+            "-o",
+            str(out),
+        ),
+        _graphs(tmp_path, 1),
+    )
+
+    assert code == 0, text
+    data = SuiteResult.load(out)
+    names = [row["engine"]["name"] for row in data["graphs"][0]["results"]]
+    assert names == [
+        "MIOPEN_ENGINE",
+        "hipkernel:flydsl_sdpa_cdna",
+        "hipkernel:Gfx950AttentionUnified3D",
+    ]
+    assert [
+        event[1]
+        for event in fake.events
+        if isinstance(event, tuple) and event[0] == "benchmark"
+    ] == [engine_catalog[name] for name in names]
+    config = data["run"]["config"]
+    assert config["engine_filter"] == [
+        f"0x{engine_catalog[name] % (1 << 64):016X}"
+        for name in [
+            "MIOPEN_ENGINE",
+            "hipkernel:flydsl_rmsnorm",
+            "hipkernel:flydsl_sdpa_cdna",
+            "hipkernel:Gfx942AttentionUnified3d",
+            "hipkernel:Gfx950AttentionUnified3D",
+        ]
+    ]
+    assert config["excluded_engines"] == [
+        f"0x{engine_catalog[name] % (1 << 64):016X}"
+        for name in ["hipkernel:flydsl_rmsnorm", "hipkernel:Gfx942AttentionUnified3d"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("selector", "message"),
+    [
+        ("hipkernel:flydsl_sdpaa_*", "matches no engine"),
+        ("miopen*", "matches no engine"),
+        ("UnknownEngine", "not provided by any loaded plugin"),
+    ],
+)
+def test_unknown_engine_selector_exits_2(
+    tmp_path, monkeypatch, engine_catalog, selector, message
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    code, text = _run(
+        _args("-e", f"MIOPEN_ENGINE,{selector}", "--plugin-path", str(tmp_path)),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 2
+    assert selector in text and message in text
+
+
+def test_config_engine_glob_expands_plugin_paths_and_knobs(
+    tmp_path, monkeypatch, fake, engine_catalog
+):
+    a, b = _plugin_dirs(tmp_path)
+    rms = "hipkernel:flydsl_rmsnorm"
+    sdpa = "hipkernel:flydsl_sdpa_cdna"
+    miopen = "MIOPEN_ENGINE"
+    _install_catalog(
+        monkeypatch,
+        engine_catalog,
+        {a: [engine_catalog[sdpa], engine_catalog[rms]], b: [engine_catalog[miopen]]},
+    )
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'exclude_engine = ["*absent*"]\n'
+        '[[engines]]\nid = "hipkernel:flydsl_*"\nplugin_path = "a"\n'
+        'knobs = {"global.workspace_size_limit" = 1024, "global.benchmarking" = 0}\n'
+        '[[engines]]\nid = "MIOPEN_ENGINE"\nplugin_path = "b"\n'
+    )
+    plans = []
+    executor = suite_runner.Executor
+    prepare = executor.prepare
+
+    def prepare_plan(self, handle, engine_id, knobs=None, **kwargs):
+        assert engine_id in handle.loaded
+        plans.append((engine_id, knobs))
+        return prepare(self, handle, engine_id, knobs)
+
+    monkeypatch.setattr(executor, "prepare", prepare_plan)
+    monkeypatch.setattr(
+        executor,
+        "validate_knobs",
+        lambda self, handle, engine_id, knobs: knobs,
+        raising=False,
+    )
+    out = tmp_path / "results.json"
+    code, text = _run(
+        _args(
+            "--config", str(config), "--knob", "global.benchmarking=1", "-o", str(out)
+        ),
+        _graphs(tmp_path, 1),
+    )
+    assert code == 0, text
+    wanted = {"global.workspace_size_limit": 1024, "global.benchmarking": 1}
+    assert plans == [
+        (engine_catalog[rms], wanted),
+        (engine_catalog[sdpa], wanted),
+        (engine_catalog[miopen], {"global.benchmarking": 1}),
+    ]
+    data = SuiteResult.load(out)
+    assert [r["engine"]["name"] for r in data["graphs"][0]["results"]] == [
+        rms,
+        sdpa,
+        miopen,
+    ]
+    assert [r["engine"]["knobs"] for r in data["graphs"][0]["results"]] == [
+        wanted,
+        wanted,
+        {"global.benchmarking": 1},
+    ]
+    recorded = data["run"]["config"]
+    assert recorded["plugin_paths"] == [a, a, b]
+    supplied = {"global.workspace_size_limit": 1024, "global.benchmarking": 0}
+    assert recorded["engine_knobs"] == [supplied, supplied, None]
+    assert recorded["excluded_engines"] is None
+
+
+def test_config_glob_conflicting_knobs_exit_2(tmp_path, monkeypatch, engine_catalog):
+    _install_catalog(monkeypatch, engine_catalog)
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'plugin_path = "."\n'
+        '[[engines]]\nid = "MIOPEN*"\nknobs = {"global.benchmarking" = 0}\n'
+        '[[engines]]\nid = "MIOPEN_ENGINE"\nknobs = {"global.benchmarking" = 1}\n'
+    )
+    code, text = _run(_args("--config", str(config)), _graphs(tmp_path, 1))
+    assert code == 2
+    assert "MIOPEN_ENGINE" in text
+
+
+def test_config_glob_knobs_conflict_with_sweep(tmp_path, monkeypatch, engine_catalog):
+    _install_catalog(monkeypatch, engine_catalog)
+    config = tmp_path / "bench.toml"
+    config.write_text(
+        'plugin_path = "."\n'
+        '[[engines]]\nid = "MIOPEN*"\nknobs = {"global.benchmarking" = 0}\n'
+    )
+
+    code, text = _run(
+        _args("--config", str(config), "--sweep-knobs"), _graphs(tmp_path, 1)
+    )
+
+    assert code == 2
+    assert "--sweep-knobs" in text
+
+
+def test_run_config_records_exclusions(tmp_path, runtime):
+    runtime(lambda path: _graph(path, [_passed()]))
+    out = tmp_path / "out.json"
+    _run(
+        _args(
+            "-o",
+            str(out),
+            "--exclude-engine",
+            "MIOPEN_ENGINE,7,-1",
+            "--exclude-engine",
+            "7",
+        ),
+        _graphs(tmp_path, 1),
+    )
+    config = SuiteResult.load(out)["run"]["config"]
+    assert config["excluded_engines"] == [
+        "0x15B46865C717A122",
+        "0x0000000000000007",
+        "0xFFFFFFFFFFFFFFFF",
+    ]
 
 
 def test_missing_plugin_path_is_usage_error(tmp_path, monkeypatch) -> None:
@@ -716,6 +1019,22 @@ def test_fast_loads_only_the_named_plugin_file(tmp_path, monkeypatch) -> None:
     assert planners == [True]
 
 
+def test_fast_rejects_glob_matching_multiple_engines(
+    tmp_path, monkeypatch, engine_catalog
+):
+    _install_catalog(monkeypatch, engine_catalog)
+    plugin = tmp_path / "plugin.so"
+    plugin.write_bytes(b"")
+
+    code, text = _run(
+        _args("--fast", "-e", "hipkernel:flydsl_*", "--plugin-path", str(plugin)),
+        _graphs(tmp_path, 1),
+    )
+
+    assert code == 2
+    assert "--fast" in text and "--engine" in text
+
+
 def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> None:
     calls = _fake_hipdnn(monkeypatch)
     code, text = _run(
@@ -728,8 +1047,7 @@ def test_fast_with_a_plugin_directory_is_usage_error(tmp_path, monkeypatch) -> N
 
 
 def _engine_main(tmp_path, n_graphs: int, *extra: str) -> int:
-    """Run ``dnn-benchmark -e MIOPEN_ENGINE`` on ``n_graphs`` copies of the
-    sample, with a plugin library file."""
+    """Run the MIOpen engine on copies of the sample graph."""
     plugin = tmp_path / "libmiopen_plugin.so"
     plugin.write_bytes(b"")
     graphs = _graphs(tmp_path, n_graphs)
@@ -779,7 +1097,7 @@ def test_runs_keep_their_selection_state_across_commands(
     assert _engine_main(tmp_path, 1, *args) == 0
 
     (cache, db, first), (_, db2, second) = seen
-    root = work / state
+    root = work / state / "hipdnn"
     assert (cache, db) == (root / "hipdnn-cache", root / "miopen-user-db")
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     config = SuiteResult.load(out)["run"]["config"]
@@ -811,7 +1129,7 @@ def test_fresh_state_is_new_empty_and_removed_after_the_command(
     assert (db2, first, second) == (db, [], ["g0.ufdb.txt"])
     assert (db3 != db, third) == (True, [])  # the next command starts empty
     assert list(system_tmp.iterdir()) == []
-    assert not list(work.glob("*/miopen-user-db/*"))
+    assert not list(work.glob("**/miopen-user-db/*"))
 
 
 def _profiling_child(monkeypatch) -> list:
@@ -883,8 +1201,11 @@ def test_handle_is_destroyed_while_the_ootb_state_exists(
 ) -> None:
     """The hipDNN handle (and its MIOpen handle) is destroyed before the
     command's OOTB state is removed, also when an error escapes the run."""
-    calls = _fake_hipdnn(monkeypatch, loaded=(0x15B46865C717A122,))
-    monkeypatch.setattr(runtimes, "run_graph", lambda *a: _graph(a[0], [_passed()]))
+    engine = create_parser().parse_args(["-e", "MIOPEN_ENGINE"]).engine[0]
+    calls = _fake_hipdnn(monkeypatch, loaded=(engine,))
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *a, **kw: _graph(a[0], [_passed()])
+    )
     if probe_fails:
 
         def probe():
@@ -920,7 +1241,9 @@ def test_loaded_engine_passes_startup(tmp_path, monkeypatch) -> None:
         "hipdnn_planner",
         lambda handle, prime_once: handles.append(handle) or "plan",
     )
-    monkeypatch.setattr(runtimes, "run_graph", lambda *args: seen.append(args) or "ran")
+    monkeypatch.setattr(
+        runtimes, "run_graph", lambda *args, **kw: seen.append(args) or "ran"
+    )
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("-e", "MIOPEN_ENGINE", "--plugin-path", str(tmp_path))
     )
@@ -982,10 +1305,12 @@ def test_unavailable_reference_provider_fails_before_any_graph(
     tmp_path, monkeypatch
 ) -> None:
     _fake_hipdnn(monkeypatch)
-    unavailable = types.SimpleNamespace(is_available=lambda: False)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry, "get_provider", lambda name: unavailable
-    )
+
+    def unavailable(self, *, gpu, reference):
+        assert reference and not gpu
+        raise runtimes.WorkerError("--validate pytorch: reference runtime unavailable")
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", unavailable)
 
     def no_runtime(config):
         raise AssertionError("runtime started despite the unavailable provider")
@@ -998,20 +1323,19 @@ def test_unavailable_reference_provider_fails_before_any_graph(
 
 def test_available_reference_provider_passes_startup(tmp_path, monkeypatch) -> None:
     _fake_hipdnn(monkeypatch)
-    asked = []
-    available = types.SimpleNamespace(is_available=lambda: True)
-    monkeypatch.setattr(
-        runtimes.ReferenceProviderRegistry,
-        "get_provider",
-        lambda name: asked.append(name) or available,
-    )
+
+    def available(self, *, gpu, reference):
+        assert reference and not gpu
+        return False
+
+    monkeypatch.setattr(runtimes.PyTorchWorker, "check", available)
     config = suite_runner_cli.SuiteConfig.from_namespace(
         _args("--validate", "pytorch", "--plugin-path", str(tmp_path))
     )
-    assert callable(
-        runtimes.start_runtime(config, Reporter(output=io.StringIO()), ExitStack())
-    )
-    assert asked == ["pytorch"]
+    with ExitStack() as resources:
+        assert callable(
+            runtimes.start_runtime(config, Reporter(output=io.StringIO()), resources)
+        )
 
 
 def test_cli_flags_reach_suite_config() -> None:
@@ -1063,18 +1387,11 @@ def test_final_write_survives_a_second_signal(
     assert all(signal.getsignal(s) is _sentinel_handler for s in _SIGNALS)
 
 
-@pytest.mark.parametrize(
-    "forced, warned", [(None, False), ("0", True)], ids=["unset", "env"]
-)
-def test_forced_benchmarking_warns_it_overrides_the_tuned_knob(
-    tmp_path, runtime, monkeypatch, forced, warned
-) -> None:
-    # Any value overrides the knob, "0" included: providers read it as a value.
-    if forced is not None:
-        monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", forced)
-    runtime(lambda path: _graph(path, [_passed()]))
-    _, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
-    assert ("overrides the global.benchmarking knob" in _warnings(text)) == warned
+def test_oracle_rejects_forced_hipdnn_baseline_tuning(tmp_path, monkeypatch):
+    monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
+    code, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
+    assert code == 2
+    assert "HIPDNN_FORCE_BENCHMARKING" in text
 
 
 def test_empty_nodes_graph_is_a_graph_error(tmp_path, runtime) -> None:
