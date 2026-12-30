@@ -31,6 +31,7 @@ from ..config.benchmark_config import TimingPolicy
 from ..execution.buffer_manager import (
     BufferManager,
     hipdnn_input_device,
+    initialize_buffer_ring,
     load_input_spec,
 )
 from ..execution.executor import Executor
@@ -107,10 +108,7 @@ def run_internal_profiling(args: argparse.Namespace) -> int:
                 stack.enter_context(BufferManager(tensor_infos, device=device))
                 for _ in range(n_rot)
             ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(input_data)
-                bm.zero_outputs()
+            initialize_buffer_ring(bms, input_data)
             vps = [bm.create_variant_pack() for bm in bms]
             # No Executor.benchmark(): rocprofv3 --pmc serializes dispatches
             # and deadlocks on the staged timer's stall gate. No execute_once()

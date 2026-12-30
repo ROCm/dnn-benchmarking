@@ -178,6 +178,7 @@ class FakeDriver:
         self.prefix = "hip" if is_hip else "cu"
         self.handles = itertools.count(4, 4)
         self.allocations = {}
+        self.inputs = {}
         self.mapped = {}
         self.modules = {}
         self.functions = {}
@@ -235,6 +236,7 @@ class FakeDriver:
             self.allocations[address] = a[1]
         elif name in {"Free", "MemFree"}:
             del self.allocations[a[0]]
+            self.inputs.pop(a[0], None)
         elif name in {"HostMalloc", "MemHostAlloc"}:
             words = (ct.c_uint32 * 2)()
             self.mapped[ct.addressof(words)] = words
@@ -262,6 +264,12 @@ class FakeDriver:
         elif name in {"MemsetAsync", "MemsetD32Async"}:
             nbytes = a[2] if self.prefix == "hip" else a[2] * 4
             assert self.allocations[a[0]] == nbytes and a[3] == self.stream
+        elif name in {"MemcpyAsync", "MemcpyDtoDAsync"}:
+            dst, src, size, *kind, stream = a
+            assert stream == self.stream
+            assert kind == ([3] if self.prefix == "hip" else [])
+            assert size == self.inputs[src][0] < self.allocations[dst]
+            self.inputs[dst] = self.inputs[src]
         elif name in {"LaunchKernel", "ModuleLaunchKernel"}:
             assert a[8] == self.stream
             kernel = self.functions[a[0]]
@@ -275,6 +283,11 @@ class FakeDriver:
                     return 719
             else:
                 assert address in self.allocations
+                if kernel == "synthetic_fill":
+                    words = ct.c_int.from_address(a[9][1]).value
+                    self.inputs[address] = (words * 4, address)
+                elif kernel != "synthetic_sweep":
+                    assert address in self.inputs
                 if kernel == self.fail_kernel:
                     return 719
                 self.clock_ms += 0.25
@@ -469,6 +482,7 @@ def test_native_cold_and_rotate_timing(tmp_path, monkeypatch, backend):
     plan = rotated["graphs"][0]["results"][0]["ootb"]
     assert plan["timing"]["mode"] == "block" and plan["timing"]["rotated_buffers"] == 3
     assert plan["kernel"]["median_ms"] == 0.25
+    assert sum(name == "synthetic_fill" for name, _, _ in native.launches) == 1
     calls = [
         address
         for name, address, _ in native.launches

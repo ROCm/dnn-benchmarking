@@ -39,6 +39,7 @@ from ..execution.buffer_manager import (
     BufferManager,
     buffer_set_bytes,
     hipdnn_input_device,
+    initialize_buffer_ring,
     load_input_spec,
 )
 from ..execution.executor import Executor
@@ -166,10 +167,7 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
             stack.enter_context(BufferManager(tensor_infos, device=device))
             for _ in range(n_rot)
         ]
-        for bm in bms:
-            bm.allocate_all()
-            bm.load_input_data(input_data)
-            bm.zero_outputs()
+        initialize_buffer_ring(bms, input_data)
         bm = bms[0]
         variant_pack = bm.create_variant_pack()
         if n_rot > 1:

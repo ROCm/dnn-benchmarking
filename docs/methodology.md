@@ -943,6 +943,13 @@ Without PyTorch GPU support, the tool uses a CPU fallback.
 Both paths round O to its graph data type. Forward arithmetic can differ
 between devices even when the generated operand bytes match.
 
+The device path batches query heads and sequences with the same live lengths.
+It limits score scratch space and reads the peak dV once per backward node.
+In rotate mode, the tool fills the first buffer set and copies its inputs to
+the other sets on the device. It resets outputs in every set independently.
+Compatible in-process rows reuse the first set's read-only SDPA backward
+inputs. Tuned and profiling children prepare their own inputs.
+
 Independent random O and `stats` do not describe a forward pass. On gfx942
 (ALMIOPEN-2976), random values gave gradients of 1e4 to 1e5 and fp16
 overflow, and the ASM SDPA engine failed validation on every graph. An upper

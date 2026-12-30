@@ -9,13 +9,14 @@ fp8, so those travel as float32 values that are exactly representable in the
 graph type, and are encoded to raw words only when written to device storage.
 """
 
+import ctypes
 import functools
 import hashlib
 import json
 import math
 import struct
 import sys
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, replace
 import warnings
 from typing import Any, Collection, Dict, Iterator, List, Optional, Set, Tuple
@@ -774,6 +775,38 @@ def buffer_set_bytes(tensor_infos: List[TensorInfo]) -> int:
     )
 
 
+def initialize_buffer_ring(buffers, input_data, *, reuse_first=False):
+    first = buffers[0]
+    first.allocate_all()
+    if not reuse_first:
+        first.load_input_data(input_data)
+    first.zero_outputs()
+    for buffer in buffers[1:]:
+        buffer.allocate_all()
+        try:
+            buffer.copy_inputs_from(first)
+        except _HipCopyUnavailable:
+            buffer.load_input_data(input_data)
+        buffer.zero_outputs()
+
+
+class _HipCopyUnavailable(Exception):
+    pass
+
+
+@functools.cache
+def _hip_device_copy():
+    from ..metrics.gpu_smi import _loaded_hip_runtime
+
+    hip = _loaded_hip_runtime()
+    if hip is None:
+        raise _HipCopyUnavailable
+    copy = hip.hipMemcpy
+    copy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    copy.restype = ctypes.c_int
+    return copy
+
+
 def generate_input_data(
     tensor_infos: List[TensorInfo],
     seed: int,
@@ -1091,7 +1124,11 @@ class BufferManager:
             import torch
 
             for tensor_info in self._tensor_infos:
-                if tensor_info.is_virtual or tensor_info.is_pass_by_value:
+                if (
+                    tensor_info.is_virtual
+                    or tensor_info.is_pass_by_value
+                    or tensor_info.uid in self._buffers
+                ):
                     continue
                 self._buffers[tensor_info.uid] = torch.empty(
                     tensor_info.size_bytes, dtype=torch.uint8, device=self._device
@@ -1106,7 +1143,11 @@ class BufferManager:
             ) from e
 
         for tensor_info in self._tensor_infos:
-            if tensor_info.is_virtual or tensor_info.is_pass_by_value:
+            if (
+                tensor_info.is_virtual
+                or tensor_info.is_pass_by_value
+                or tensor_info.uid in self._buffers
+            ):
                 continue
 
             buffer = hipdnn.DeviceBuffer(tensor_info.size_bytes)
@@ -1130,6 +1171,8 @@ class BufferManager:
 
     def _write_storage(self, buffer: Any, storage: np.ndarray) -> None:
         """Copy 1-D graph-layout storage words from the host into one buffer."""
+        if not storage.size:
+            return
         if self._device is None:
             # DeviceBuffer.copy_from_host accepts only ``bytes``.
             buffer.copy_from_host(storage.tobytes())
@@ -1176,6 +1219,27 @@ class BufferManager:
             if buffer is not None:
                 self._write_storage(buffer, _encode_to_storage(data, tensor_info))
 
+    def copy_inputs_from(self, source: "BufferManager") -> None:
+        """Copy inputs from another buffer set with the same storage layout."""
+        for info in self._tensor_infos:
+            if info.is_output or info.is_virtual or info.is_pass_by_value:
+                continue
+            size = info.size_bytes
+            if not size:
+                continue
+            dst, src = self._buffers[info.uid], source._buffers[info.uid]
+            if self._device is not None:
+                dst.copy_(src)
+            else:
+                hip_memcpy_device_to_device = 3
+                status = _hip_device_copy()(
+                    dst.ptr(), src.ptr(), size, hip_memcpy_device_to_device
+                )
+                if status:
+                    raise ExecutionError(
+                        f"hipMemcpy failed for tensor {info.uid}: HIP error {status}"
+                    )
+
     def _load_spec(self, spec):
         def write(info, words):
             self._write_storage(self._buffers[info.uid], words)
@@ -1190,17 +1254,20 @@ class BufferManager:
             return
         import torch
 
-        with torch.cuda.device(self._device):
+        gpu = torch.device(self._device).type == "cuda"
+        with torch.cuda.device(self._device) if gpu else nullcontext():
             spec.fill_storage(
                 self._tensor_infos,
-                "hiprtc",
+                "hiprtc" if gpu else None,
                 write,
                 lambda uid: self._buffers[uid].data_ptr(),
                 view=self._input_view,
-                stream=torch.cuda.current_stream(self._device).cuda_stream,
+                stream=(
+                    torch.cuda.current_stream(self._device).cuda_stream if gpu else None
+                ),
             )
 
-    def _input_view(self, uid, batch=None, length=None):
+    def _input_view(self, uid):
         info = self._tensor_info_by_uid[uid]
         dtype = info.dtype.torch_dtype()
         if info.is_pass_by_value:
@@ -1208,19 +1275,11 @@ class BufferManager:
 
             return torch.as_tensor(info.value, dtype=dtype, device=self._device)
         typed = self._buffers[uid].view(dtype)
-        layout = info.varlen
-        if batch is not None and info.is_ragged:
-            return typed.as_strided(
-                (info.dims[1], length, info.dims[3]),
-                info.strides[1:],
-                storage_offset=layout.starts[batch],
-            )
-        tensor = (
-            typed.as_strided(info.dims, info.strides)
-            if info.strides
-            else typed.reshape(info.dims)
-        )
-        return tensor if batch is None else tensor[batch, :, :length]
+        if info.is_ragged:
+            return typed
+        if info.strides:
+            return typed.as_strided(info.dims, info.strides)
+        return typed.reshape(info.dims)
 
     def zero_outputs(self, nan_uids: Collection[int] = ()) -> None:
         """Zero output tensor buffers.
@@ -1321,9 +1380,14 @@ class BufferManager:
         """
         return [ti for ti in self._tensor_infos if ti.is_output]
 
-    def cleanup(self) -> None:
-        """Free all device buffers."""
-        self._buffers.clear()
+    def cleanup(self, *, keep_inputs: bool = False) -> None:
+        """Free device buffers, optionally retaining the read-only inputs."""
+        if keep_inputs:
+            for info in self._tensor_infos:
+                if info.is_output:
+                    self._buffers.pop(info.uid, None)
+        else:
+            self._buffers.clear()
         if self._device is not None:
             import torch
 
