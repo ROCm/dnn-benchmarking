@@ -1812,6 +1812,7 @@ def test_aiter_and_rocke_executors_rotate_ring_without_repreparing(monkeypatch) 
         return timing.Measurement([1.0], [0.1], "staged", "torch", "rotate", 1, 1.0)
 
     monkeypatch.setattr(aiter_executor, "torch", fake_torch)
+    monkeypatch.setattr(aiter_executor, "_aiter_asm_dir", contextlib.nullcontext)
     monkeypatch.setattr(aiter_executor, "measure", fake_aiter_measure)
     aex = aiter_executor.AiterExecutor.__new__(aiter_executor.AiterExecutor)
     aex._backend = types.SimpleNamespace(name="ck")
