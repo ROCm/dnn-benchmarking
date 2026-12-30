@@ -53,6 +53,7 @@ from ..execution.buffer_manager import (
     InputSpec,
     buffer_set_bytes,
     hipdnn_input_device,
+    initialize_buffer_ring,
     input_fingerprint,
     make_input_spec,
 )
@@ -134,6 +135,78 @@ class _GraphContext:
     input_spec_path: Optional[Path] = None
     reference_row: Optional[ProviderEngineResult] = None
     reference_pending: bool = False
+    _input_buffer: Any = field(default=None, init=False)
+    _input_buffer_key: Optional[tuple] = field(default=None, init=False)
+
+    def release_inputs(self) -> None:
+        buffer, self._input_buffer = self._input_buffer, None
+        self._input_buffer_key = None
+        if buffer is not None:
+            buffer.cleanup()
+
+    def prepare_with_input_cache(self, prepare):
+        try:
+            return prepare()
+        except Exception as error:
+            if self._input_buffer is None or not _OUT_OF_MEMORY.search(str(error)):
+                raise
+            self.release_inputs()
+        return prepare()
+
+    def buffer_ring(
+        self, stack, manager, device, count=None, *, timer="hip", warnings=None
+    ):
+        keep_inputs = (
+            not self.config.fast
+            and isinstance(self.input_data, InputSpec)
+            and self.input_data.backward
+        )
+        device_key = str(device)
+        if keep_inputs and device_key == "cuda":
+            device_key = f"cuda:{sys.modules['torch'].cuda.current_device()}"
+        key = (manager, device_key)
+        if self._input_buffer_key != key:
+            self.release_inputs()
+        if count is None:
+            retained = (
+                sum(
+                    info.size_bytes
+                    for info in self.tensor_infos
+                    if not (info.is_output or info.is_virtual or info.is_pass_by_value)
+                )
+                if self._input_buffer is not None
+                else 0
+            )
+            count = _rotate_count(
+                self, timer=timer, retained_bytes=retained, warnings=warnings
+            )
+        first = self._input_buffer
+        reuse_first = first is not None
+        if not reuse_first:
+            first = manager(self.tensor_infos, device=device)
+        ring = [first]
+        if keep_inputs:
+
+            def release_first():
+                first.cleanup(keep_inputs=self._input_buffer is first)
+
+            stack.callback(release_first)
+        else:
+            stack.enter_context(first)
+        ring.extend(
+            stack.enter_context(manager(self.tensor_infos, device=device))
+            for _ in range(count - 1)
+        )
+        try:
+            initialize_buffer_ring(ring, self.input_data, reuse_first=reuse_first)
+        except BaseException:
+            self.release_inputs()
+            raise
+        if keep_inputs and not reuse_first:
+            self.resources.callback(self.release_inputs)
+            self._input_buffer = first
+            self._input_buffer_key = key
+        return ring
 
     def prepare_references(self) -> None:
         if self.reference_pending:
@@ -169,6 +242,7 @@ def _rotate_count(
     timer: str = "hip",
     *,
     reserve_bytes: int = 0,
+    retained_bytes: int = 0,
     warnings: Optional[List[str]] = None,
 ) -> int:
     """Number of independent I/O buffer sets for ``--cache-mode rotate``.
@@ -182,6 +256,8 @@ def _rotate_count(
         return 1
     per_set = buffer_set_bytes(ctx.tensor_infos)
     free_vram = query_free_vram_bytes(timer)
+    if free_vram is not None:
+        free_vram += retained_bytes
     budget: Optional[int] = None
     if free_vram is not None:
         budget = max(
@@ -510,6 +586,7 @@ def _run_pytorch_row(
     fail although the device has room.
     """
     if ctx.pytorch_worker is not None:
+        ctx.release_inputs()
         try:
             row = _pytorch_request(ctx, "engine")["row"]
             if row.status == "success":
@@ -665,20 +742,17 @@ def _time_pytorch_row(
             ctx.prepare_references()
         # The executor's device, not the buffer manager's cuda:0 default.
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(
-                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
-                )
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(
+                stack,
+                PyTorchCudaBufferManager,
+                executor.device,
+                timer="torch",
+                warnings=rot_warnings,
+            )
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             tensors = bm.get_tensors()
             if n_rot > 1:
@@ -728,6 +802,7 @@ def _time_pytorch_row(
 def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
     if not ctx.config.oracle or row.status != "success" or row.ootb.timing is None:
         return
+    ctx.release_inputs()
     extra: Dict[str, Any] = {}
     if row.ootb.timing.rotated_buffers > 1:
         extra["rotate_count"] = row.ootb.timing.rotated_buffers
@@ -850,22 +925,25 @@ def run_single_provider_engine(
                 handle, engine_id, effective_knobs
             )
             row.knobs = dict(effective_knobs)
-        # Absorb the engine's one-time build costs (provider setup, cold
-        # plugin and kernel file reads) before the timed build.
-        primer.prime(handle, ctx.graph_json_str, config.timing_policy, engine_id)
-        executor = Executor(ctx.graph_json_str, config.timing_policy)
-        if effective_knobs:
-            executor.prepare(
-                handle,
-                engine_id=engine_id,
-                knobs=effective_knobs,
-                strict_knobs=strict_knobs,
-            )
-            validated = getattr(executor, "validated_knobs", None)
-            if validated:
-                row.knobs = dict(validated)
-        else:
-            executor.prepare(handle, engine_id=engine_id)
+
+        def prepare():
+            primer.prime(handle, ctx.graph_json_str, config.timing_policy, engine_id)
+            executor = Executor(ctx.graph_json_str, config.timing_policy)
+            if effective_knobs:
+                executor.prepare(
+                    handle,
+                    engine_id=engine_id,
+                    knobs=effective_knobs,
+                    strict_knobs=strict_knobs,
+                )
+                validated = getattr(executor, "validated_knobs", None)
+                if validated:
+                    row.knobs = dict(validated)
+            else:
+                executor.prepare(handle, engine_id=engine_id)
+            return executor
+
+        executor = ctx.prepare_with_input_cache(prepare)
         row.plan_name = getattr(executor, "plan_name", None)
         row.ootb.cpu_build_time_ms = executor.build_time_ms
         if config.metrics.basic:
@@ -876,18 +954,11 @@ def run_single_provider_engine(
             ctx.input_data
         )
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(BufferManager(ctx.tensor_infos, device=buf_dev))
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(stack, BufferManager, buf_dev, warnings=rot_warnings)
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             variant_pack = bm.create_variant_pack()
             if n_rot > 1:
@@ -942,6 +1013,7 @@ def _add_hipdnn_oracle(
     plugin_path: Optional[Path],
 ) -> ProviderEngineResult:
     if ctx.config.oracle and row.status == "success":
+        ctx.release_inputs()
         oracle_kwargs: Dict[str, Any] = {}
         if row.ootb.timing is not None and row.ootb.timing.rotated_buffers > 1:
             oracle_kwargs["rotate_count"] = row.ootb.timing.rotated_buffers
@@ -1600,6 +1672,7 @@ def _run_graph(
     for plan in plans:
         graph.results.extend(plan.rows(ctx))
     if ctx is not None:
+        ctx.release_inputs()
         ctx.prepare_references()
         if ctx.reference_row is not None:
             graph.results.insert(0, ctx.reference_row)
@@ -1892,6 +1965,7 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                 ctx, "cudnn", "cudnn", frontend.__version__, make_executor
             )
             if row.status == "success" and config.oracle:
+                ctx.release_inputs()
                 _release_torch_cache()
                 run_cudnn_tuned(
                     row=row,
@@ -2057,26 +2131,23 @@ def _run_executor_row(
         from .pytorch_buffer_manager import PyTorchCudaBufferManager
 
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
-        executor = make_executor()
+        executor = ctx.prepare_with_input_cache(make_executor)
         if runtime == "cudnn":
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
         ctx.prepare_references()
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(
-                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
-                )
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(
+                stack,
+                PyTorchCudaBufferManager,
+                executor.device,
+                timer="torch",
+                warnings=rot_warnings,
+            )
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             executor.prepare(bm.get_tensors())
             row.ootb.cpu_build_time_ms = executor.build_time_ms

@@ -428,7 +428,9 @@ Version 1 and version 2 do not generate the same values for a given seed.
 The tool keeps control values on the host. These include sequence lengths,
 offset tables, page tables, and scalar parameters. The tool allocates data
 buffers after an engine accepts the graph. If the GPU runtime compiler is
-available, the tool fills those buffers on the GPU. Otherwise, the CPU
+available, the tool fills those buffers on the GPU. The GPU groups independent
+regions with the same element width into one launch. It preserves the write
+order for overlapping regions. Without a GPU runtime compiler, the CPU
 generates the same values for upload. Child processes regenerate data
 buffers from the recipe version, seed, and control values.
 
@@ -942,6 +944,13 @@ With PyTorch GPU support, the tool uses device buffers directly.
 Without PyTorch GPU support, the tool uses a CPU fallback.
 Both paths round O to its graph data type. Forward arithmetic can differ
 between devices even when the generated operand bytes match.
+
+The device path batches query heads and sequences with the same live lengths.
+It limits score scratch space and reads the peak dV once per backward node.
+In rotate mode, the tool fills the first buffer set and copies its inputs to
+the other sets on the device. It resets outputs in every set independently.
+Compatible in-process rows reuse the first set's read-only SDPA backward
+inputs. Tuned and profiling children prepare their own inputs.
 
 Independent random O and `stats` do not describe a forward pass. On gfx942
 (ALMIOPEN-2976), random values gave gradients of 1e4 to 1e5 and fp16

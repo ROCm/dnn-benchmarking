@@ -4,10 +4,31 @@ import numpy as np
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
-from dnn_benchmarking.execution.buffer_manager import make_input_spec
+from dnn_benchmarking.execution.buffer_manager import (
+    BufferManager,
+    initialize_buffer_ring,
+    make_input_spec,
+)
 from dnn_benchmarking.execution.gpu_input_fill import GpuInputFill
 from dnn_benchmarking.execution.philox import philox_word
 from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
+
+
+@pytest.mark.gpu
+def test_hip_device_buffer_ring_copies_strided_inputs():
+    hipdnn = pytest.importorskip("hipdnn_frontend")
+    if hipdnn.hip_get_device_count() <= 0:
+        pytest.skip("No HIP device")
+    x = TensorInfo(1, "x", [2, 3], [5, 1], "bfloat16", False)
+    y = TensorInfo(2, "y", [2, 3], [4, 1], "float", False, is_output=True)
+    expected = np.arange(6, dtype=np.float32).reshape(2, 3)
+    with ExitStack() as stack:
+        ring = [stack.enter_context(BufferManager([x, y])) for _ in range(3)]
+        initialize_buffer_ring(ring, {x.uid: expected})
+        assert len({bm.create_variant_pack()[x.uid] for bm in ring}) == len(ring)
+        for bm in ring:
+            np.testing.assert_array_equal(bm.get_output_data(x.uid), expected)
+            np.testing.assert_array_equal(bm.get_output_data(y.uid), np.zeros(y.dims))
 
 
 @pytest.mark.gpu
@@ -18,22 +39,27 @@ from dnn_benchmarking.graph.tensor_info import TensorInfo, VarlenLayout
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
 @given(
-    st.integers(0, 2**64 - 1),
-    st.integers(3, 31),
-    st.sampled_from(["fp8_e4m3", "half", "bfloat16", "float", "double", "int32"]),
+    seed=st.integers(0, 2**64 - 1),
+    length=st.integers(3, 31),
+    dtype=st.sampled_from(["fp8_e4m3", "half", "bfloat16", "float", "double", "int32"]),
 )
-def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype):
+@pytest.mark.parametrize("logical", [False, True])
+@pytest.mark.parametrize("gapped", [False, True])
+def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype, logical, gapped):
     torch = torch_gpu
     q = TensorInfo(
         1,
         "Q",
         [2, 2, length, 4],
-        [0, 4, 8, 1],
+        [0, 4, 9 if gapped else 8, 1],
         dtype,
         False,
         ragged_offset_tensor_uid=9,
     )
-    q.varlen = VarlenLayout((length - 2, 1), (0, length * 8), (length + 2) * 8)
+    token_stride = q.strides[2]
+    q.varlen = VarlenLayout(
+        (length - 2, 1), (0, length * token_stride), (length + 2) * token_stride
+    )
     k = TensorInfo(2, "K", [7, length], [1, 11], dtype, False)
     v = TensorInfo(3, "V", [4, length], [], dtype, False)
     mask = TensorInfo(4, "mask", [2, 4, length], [0, length, 1], "boolean", False)
@@ -42,8 +68,9 @@ def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype):
         "nodes": [{"type": "SdpaAttributes", "inputs": {"dropout_mask_tensor_uid": 4}}]
     }
     spec = make_input_spec(infos, seed, graph)
+    expected = [spec.words(info, logical=logical).tobytes() for info in infos]
     buffers = [
-        torch.empty(t.size_bytes, device="cuda", dtype=torch.uint8) for t in infos
+        torch.empty(len(data), device="cuda", dtype=torch.uint8) for data in expected
     ]
     stream = torch.cuda.current_stream().cuda_stream
     with ExitStack() as stack:
@@ -52,11 +79,16 @@ def test_native_fill_matches_cpu_bytes(torch_gpu, seed, length, dtype):
         )
         if native is None:
             pytest.skip("This GPU does not have a runtime compiler")
-        for info, buffer in zip(infos, buffers):
-            native.fill(info, buffer.data_ptr(), seed, spec.table(info))
-        native.synchronize()
-        for info, buffer in zip(infos, buffers):
-            assert buffer.cpu().numpy().tobytes() == spec.words(info).tobytes()
+        native.fill_many(
+            [
+                (info, buffer.data_ptr(), spec.table(info))
+                for info, buffer in zip(infos, buffers)
+            ],
+            seed,
+            logical=logical,
+        )
+        for buffer, data in zip(buffers, expected):
+            assert buffer.cpu().numpy().tobytes() == data
 
 
 def _assert_sampled_fill(torch, info, indices, offsets):
@@ -71,8 +103,7 @@ def _assert_sampled_fill(torch, info, indices, offsets):
         )
         if native is None:
             pytest.skip("This GPU does not have a runtime compiler")
-        native.fill(info, buffer.data_ptr(), seed, table)
-        native.synchronize()
+        native.fill_many([(info, buffer.data_ptr(), table)], seed)
     actual = buffer[torch.tensor(offsets, device="cuda")].cpu().numpy()
     expected = table[philox_word(seed, info.uid, indices) & (table.size - 1)]
     np.testing.assert_array_equal(actual, expected)
