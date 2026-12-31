@@ -8,13 +8,13 @@ from contextlib import nullcontext
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hypothesis import given, settings, strategies as st
 
 torch = pytest.importorskip("torch")
 
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.execution import pytorch_ops
-
-_SEQ_LENS = ("seq_len_q_tensor_uid", "seq_len_kv_tensor_uid")
+from tests.rocke_graphs import bshd_tensor, sdpa_graph
 
 
 class TestPyTorchOpsErrorPaths:
@@ -267,7 +267,6 @@ class TestPyTorchOpsSupportsGraph:
     @pytest.mark.parametrize(
         "op_type",
         [
-            "LayernormBackwardAttributes",
             "CustomOpAttributes",
             "BlockScaleDequantizeAttributes",
             "BlockScaleQuantizeAttributes",
@@ -962,6 +961,157 @@ class TestPyTorchOpsNewHandlers:
             tensors[7], torch.rsqrt(x.var(dim=2, unbiased=False, keepdim=True) + 1e-5)
         )
 
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("epsilon", [False, True])
+    def test_layernorm_backward_matches_autograd(self, saved, epsilon) -> None:
+        x = (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 7
+        ).requires_grad_()
+        scale = torch.tensor([1.0, 0.5, 2.0, -1.0], requires_grad=True)
+        bias = torch.tensor([0.3, -0.5, 0.1, 0.4], requires_grad=True)
+        dy = torch.linspace(-0.5, 0.7, 24).reshape_as(x)
+        used_epsilon = 0.125 if epsilon and not saved else 1e-5
+        y = torch.nn.functional.layer_norm(x, (4,), scale, bias, used_epsilon)
+        y.backward(dy)
+        inputs = {"dy_tensor_uid": 1, "x_tensor_uid": 2, "scale_tensor_uid": 3}
+        tensors = {1: dy, 2: x.detach(), 3: scale.detach().reshape(1, 1, 4)}
+        if saved:
+            inputs.update(mean_tensor_uid=4, inv_variance_tensor_uid=5)
+            tensors[4] = x.detach().mean(dim=-1, keepdim=True)
+            tensors[5] = torch.rsqrt(
+                x.detach().var(dim=-1, unbiased=False, keepdim=True) + used_epsilon
+            )
+        if epsilon:
+            inputs["epsilon_tensor_uid"] = 6
+            tensors[6] = torch.tensor([0.125])
+        graph_json = {
+            "tensors": [
+                {"uid": 7, "dims": [2, 3, 4]},
+                {"uid": 8, "dims": [1, 1, 4]},
+                {"uid": 9, "dims": [1, 1, 4]},
+            ],
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": inputs,
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ],
+        }
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        torch.testing.assert_close(tensors[7], x.grad, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(
+            tensors[8].reshape(4), scale.grad, rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(tensors[9].reshape(4), bias.grad)
+
+    def test_layernorm_backward_declines_mismatched_geometry(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                        "inv_variance_tensor_uid": 5,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ]
+        }
+        tensors = {
+            1: torch.ones(2, 4, 1, 1),
+            2: torch.ones(2, 4, 1, 1),
+            3: torch.ones(1, 1, 1, 4),
+            4: torch.zeros(2, 1, 1, 1),
+            5: torch.ones(2, 1, 1, 1),
+        }
+        with pytest.raises(UnsupportedGraphError):
+            pytorch_ops.execute_graph(graph_json, tensors)
+
+    def test_layernorm_backward_declines_partial_statistics(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                }
+            ]
+        }
+        with pytest.raises(UnsupportedGraphError):
+            pytorch_ops.execute_graph(graph_json, {})
+
+    def test_layernorm_backward_uses_supplied_statistics(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                        "inv_variance_tensor_uid": 5,
+                        "epsilon_tensor_uid": 6,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ]
+        }
+        x = torch.tensor([[1.0, 2.0, 4.0]])
+        dy = torch.tensor([[0.5, 1.5, -0.5]])
+        scale = torch.tensor([1.0, 2.0, -1.0])
+        mean = torch.tensor([[0.25]])
+        inv = torch.tensor([[0.75]])
+        tensors = {
+            1: dy,
+            2: x,
+            3: scale,
+            4: mean,
+            5: inv,
+            6: torch.tensor([10.0]),
+        }
+        normalized = (x - mean) * inv
+        weighted = dy * scale
+        expected_dx = inv * (
+            weighted
+            - weighted.mean(dim=-1, keepdim=True)
+            - normalized * (weighted * normalized).mean(dim=-1, keepdim=True)
+        )
+        pytorch_ops.execute_graph(graph_json, tensors)
+        torch.testing.assert_close(tensors[7], expected_dx)
+        torch.testing.assert_close(tensors[8], (dy * normalized).sum(dim=0))
+        torch.testing.assert_close(tensors[9], dy.sum(dim=0))
+
     def test_rmsnorm_trailing_matches_manual_formula(self) -> None:
         x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 10.0
         scale = torch.tensor([1.0, 0.5, 2.0, -1.0])
@@ -985,6 +1135,40 @@ class TestPyTorchOpsNewHandlers:
 
         inv = torch.rsqrt(x.square().mean(dim=2, keepdim=True) + 1e-5)
         torch.testing.assert_close(tensors[4], x * inv * scale.reshape(1, 1, 4))
+
+    @pytest.mark.parametrize("inv_shape", [None, [1, 1, 1, 1], [1, 2, 1, 1]])
+    def test_rmsnorm_ambiguous_scale_defaults_to_trailing_layout(self, inv_shape):
+        shape = [1, 2, 1, 1]
+        outputs = {"y_tensor_uid": 4}
+        specs = [{"uid": 4, "dims": shape}]
+        if inv_shape is not None:
+            outputs["inv_rms_tensor_uid"] = 5
+            specs.append({"uid": 5, "dims": inv_shape})
+        graph = {
+            "tensors": specs,
+            "nodes": [
+                {
+                    "type": "RMSNormAttributes",
+                    "inputs": {
+                        "x_tensor_uid": 1,
+                        "scale_tensor_uid": 2,
+                        "epsilon_tensor_uid": 3,
+                    },
+                    "outputs": outputs,
+                }
+            ],
+        }
+        x = torch.tensor([1.0, 3.0]).reshape(shape)
+        tensors = {1: x, 2: torch.ones(shape), 3: torch.tensor([0.0])}
+        pytorch_ops.execute_graph(graph, tensors)
+
+        if inv_shape == shape:
+            torch.testing.assert_close(tensors[4], torch.ones_like(x))
+            torch.testing.assert_close(tensors[5], x.reciprocal())
+        else:
+            torch.testing.assert_close(tensors[4], x / 5**0.5)
+            if inv_shape is not None:
+                torch.testing.assert_close(tensors[5], torch.full(inv_shape, 5**-0.5))
 
     def test_rmsnorm_channel_bias_and_inv_outputs(self) -> None:
         x = torch.arange(1, 17, dtype=torch.float32).reshape(1, 2, 2, 4)
@@ -1538,6 +1722,42 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(dk, dk_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dv, dv_ref, rtol=1e-4, atol=1e-4)
 
+    @settings(derandomize=True, max_examples=20, deadline=None)
+    @given(
+        batch=st.integers(1, 3),
+        repeats=st.integers(1, 3),
+        keys=st.integers(2, 8),
+        dqk=st.integers(1, 8),
+        dv=st.integers(1, 8),
+    )
+    def test_single_query_backward_matches_matmul_autograd(
+        self, batch, repeats, keys, dqk, dv
+    ):
+        rng = torch.Generator().manual_seed(4)
+        q = torch.randn(batch, 2 * repeats, 1, dqk, generator=rng)
+        k = torch.randn(batch, 2, keys, dqk, generator=rng)
+        v = torch.randn(batch, 2, keys, dv, generator=rng)
+        do = torch.randn(batch, 2 * repeats, 1, dv, generator=rng)
+        scale = dqk**-0.5
+        o, stats, *expected = self._sdpa_autograd_reference(
+            q, k, v, do, scale, False, repeats, repeats
+        )
+        matmul = torch.matmul
+
+        def reject_outer_product(a, b):
+            if a.shape[-1] == b.shape[-2] == 1 and a.shape[-2] == keys:
+                raise AssertionError(
+                    "single-query backward used an outer-product matmul"
+                )
+            return matmul(a, b)
+
+        with patch.object(torch, "matmul", reject_outer_product):
+            actual = self._run_sdpa_backward(
+                q, k, v, o, do, stats, {"attn_scale_value": scale}
+            )
+        for grad, reference in zip(actual, expected):
+            torch.testing.assert_close(grad, reference, rtol=1e-4, atol=1e-4)
+
     @pytest.mark.parametrize(
         "d_qk, d_v, flash_qk, flash_v, kv_heads, fallback",
         [
@@ -1988,9 +2208,6 @@ class TestPyTorchOpsNewHandlers:
     @pytest.mark.parametrize(
         "optional_inputs,attributes,match",
         [
-            (_SEQ_LENS, {"causal_mask_bottom_right": True}, "bottom-right"),
-            (_SEQ_LENS, {"left_bound": 1, "right_bound": 0}, "sliding-window"),
-            (("sink_token_tensor_uid",), {}, "sink_token_tensor_uid"),
             (("cu_seq_len_q_tensor_uid",), {}, "cu_seq_len_q_tensor_uid"),
             (("page_table_k_tensor_uid",), {}, "page_table_k_tensor_uid"),
         ],
@@ -2045,8 +2262,30 @@ class TestPyTorchOpsNewHandlers:
                 6,
                 lambda i, j: i + 2 <= j <= i + 3,
             ),
+            (
+                {"left_bound": 2, "right_bound": 1, "diagonal_alignment": "TOP_LEFT"},
+                3,
+                6,
+                lambda i, j: i - 1 <= j <= i + 1,
+            ),
+            (
+                {
+                    "left_bound": 2,
+                    "right_bound": 2,
+                    "diagonal_alignment": "BOTTOM_RIGHT",
+                },
+                3,
+                6,
+                lambda i, j: i + 2 <= j <= i + 5,
+            ),
         ],
-        ids=["bottom-right", "window", "bottom-right-window"],
+        ids=[
+            "bottom-right",
+            "window",
+            "bottom-right-window",
+            "forward-top",
+            "forward-bottom",
+        ],
     )
     def test_sdpa_backward_bounds_match_autograd(
         self, attrs, q_len: int, kv_len: int, keep
@@ -2074,7 +2313,7 @@ class TestPyTorchOpsNewHandlers:
 
     @pytest.mark.parametrize(
         "optional_input",
-        ["sink_token_tensor_uid", "seed_tensor_uid", "page_table_k_tensor_uid"],
+        ["seed_tensor_uid", "page_table_k_tensor_uid"],
     )
     def test_sdpa_backward_refuses_optional_tensors_under_parameters(
         self, optional_input
@@ -3316,6 +3555,34 @@ class TestPyTorchSdpaPaged:
             expected[s, :, :q_len, :] = v[:, :q_len, :].repeat_interleave(rep, dim=0)
         assert torch.allclose(tensors[4], expected, atol=1e-5)
 
+    @pytest.mark.parametrize("bottom_right", [False, True])
+    def test_paged_forward_looking_band(self, bottom_right) -> None:
+        q, k_pages, v_pages, page_table, dense_k, dense_v = self._build()
+        tensors = self._tensors(q, k_pages, v_pages, page_table)
+        pytorch_ops.execute_graph(
+            self._graph(
+                left_bound=2,
+                right_bound=2,
+                diagonal_alignment="BOTTOM_RIGHT" if bottom_right else "TOP_LEFT",
+            ),
+            tensors,
+        )
+        expected = torch.zeros_like(q)
+        rep = self.HQ // self.HKV
+        for s, (qlen, kvlen) in enumerate(zip(self.Q_LENS, self.KV_LENS)):
+            shift = kvlen - qlen if bottom_right else 0
+            rows = torch.arange(qlen)[:, None] + shift
+            keys = torch.arange(kvlen)[None, :]
+            keep = (keys > rows - 2) & (keys <= rows + 2)
+            scores = q[s, :, :qlen, :] @ dense_k[s].repeat_interleave(rep, 0).transpose(
+                -2, -1
+            )
+            scores = scores / (self.D**0.5)
+            expected[s, :, :qlen, :] = scores.masked_fill(~keep, -torch.inf).softmax(
+                -1
+            ) @ dense_v[s].repeat_interleave(rep, 0)
+        torch.testing.assert_close(tensors[4], expected)
+
     def test_replay_reads_seq_lens_from_host_once(self, monkeypatch) -> None:
         """A seq_len .tolist() on every replay syncs the stream inside the staged
         timer's gated region and hangs; ReplayTensors must read each once."""
@@ -3709,6 +3976,127 @@ class TestPyTorchSdpaPagedRagged:
             pytorch_ops.execute_graph(graph, tensors)
 
 
+def _paired_sdpa(b, hq, hkv, sq, skv, dqk, dv, causal, dtype):
+    graph = sdpa_graph(
+        b=b,
+        hq=hq,
+        hkv=hkv,
+        s=sq,
+        s_kv=skv,
+        d=dqk,
+        d_v=dv,
+        dtype=dtype,
+        causal_mask=causal,
+        padding_mask=True,
+    )
+    node = graph["nodes"][0]
+    node["inputs"].update(seq_len_q_tensor_uid=5, seq_len_kv_tensor_uid=6)
+    node["outputs"]["stats_tensor_uid"] = 7
+    graph["tensors"].extend(
+        {
+            "uid": uid,
+            "dims": [b, 1, 1, 1],
+            "strides": [1, 1, 1, 1],
+            "data_type": "int32",
+        }
+        for uid in (5, 6)
+    )
+    graph["tensors"].append(bshd_tensor(7, "stats", b, hq, sq, 1, "float"))
+    return graph
+
+
+def _paired_inputs(graph, q_lens, kv_lens):
+    from dnn_benchmarking.execution.pytorch_buffer_manager import (
+        PyTorchCudaBufferManager,
+    )
+    from dnn_benchmarking.graph.loader import GraphLoader
+
+    bm = PyTorchCudaBufferManager(
+        GraphLoader().extract_tensor_info(graph), device="cpu"
+    )
+    bm.allocate_all()
+    tensors = bm.get_tensors()
+    q, k, v = (tensors[uid] for uid in (1, 2, 3))
+    q.zero_()
+    k.zero_()
+    q[..., 0] = torch.arange(q.shape[1]).view(1, -1, 1) / 8.0
+    k[..., 0] = 1.0
+    v.copy_(torch.arange(v.shape[1]).view(1, -1, 1, 1) + 0.5)
+    tensors[5].flatten().copy_(torch.tensor(q_lens))
+    tensors[6].flatten().copy_(torch.tensor(kv_lens))
+    return tensors
+
+
+def _run_paired_fused_cpu(graph, tensors, keep_last_dim):
+    from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+    class FusedAttention(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, query, key, value, causal, scale):
+            rows = torch.arange(1, query.shape[-2] + 1)
+            counts = (
+                rows.clamp(max=key.shape[-2])
+                if causal
+                else torch.full_like(rows, key.shape[-2])
+            )
+            lse = query[..., 0].float() * scale + counts.log()
+            ctx._saved_logsumexp = lse.unsqueeze(-1) if keep_last_dim else lse
+            first = value[..., :1, :]
+            if value.shape[1] != query.shape[1]:
+                first = first.repeat_interleave(query.shape[1] // value.shape[1], dim=1)
+            return first.expand(-1, -1, query.shape[-2], -1)
+
+    def fused(q, k, v, *, is_causal, scale, **kwargs):
+        return FusedAttention.apply(q, k, v, is_causal, scale)
+
+    replay = pytorch_ops.ReplayTensors(tensors)
+    plan = pytorch_ops.compile_graph(graph)
+    with patch.object(sdpa, "execute_selected_sdpa", fused):
+        plan.execute(replay)
+        plan.execute(replay)
+    return replay[4], replay[7]
+
+
+def test_bshd_asymmetric_paired_sdpa_keeps_fused_stats_shape():
+    graph = _paired_sdpa(3, 12, 12, 1536, 1536, 192, 128, True, "bfloat16")
+    tensors = _paired_inputs(graph, [1536, 128, 512], [1536, 256, 384])
+    with pytorch_ops.reference_sdpa_pass():
+        pytorch_ops.execute_graph(graph, tensors)
+
+    output, stats = _run_paired_fused_cpu(graph, tensors, keep_last_dim=True)
+
+    torch.testing.assert_close(output, tensors[4])
+    torch.testing.assert_close(stats, tensors[7], rtol=1e-6, atol=1e-6)
+
+
+@settings(max_examples=24, deadline=None)
+@given(
+    causal=st.booleans(),
+    keep_last_dim=st.booleans(),
+    heads=st.integers(1, 4),
+    group=st.integers(1, 3),
+    q_lens=st.tuples(st.integers(0, 7), st.integers(0, 7)),
+    kv_lens=st.tuples(st.integers(0, 9), st.integers(0, 9)),
+    dv=st.integers(1, 8),
+)
+def test_paired_sdpa_fused_output_agrees_across_storage_layouts(
+    causal, keep_last_dim, heads, group, q_lens, kv_lens, dv
+):
+    graph = _paired_sdpa(2, heads * group, heads, 7, 9, 8, dv, causal, "float")
+    bshd = _paired_inputs(graph, q_lens, kv_lens)
+    for tensor in graph["tensors"]:
+        _, h, s, d = tensor["dims"]
+        tensor["strides"] = [h * s * d, s * d, d, 1]
+    bhsd = _paired_inputs(graph, q_lens, kv_lens)
+    with pytorch_ops.reference_sdpa_pass():
+        pytorch_ops.execute_graph(graph, bhsd)
+
+    for tensors in (bshd, bhsd):
+        output, stats = _run_paired_fused_cpu(graph, tensors, keep_last_dim)
+        torch.testing.assert_close(output, bhsd[4])
+        torch.testing.assert_close(stats, bhsd[7])
+
+
 # Varlen forward: the per-batch path also copies each batch into the output.
 _VARLEN_TIMED_OPS = _SDPA_TIMED_OPS | {"aten.copy_.default"}
 
@@ -3812,14 +4200,9 @@ class TestPyTorchSdpaVarlen:
             if keep is not None:
                 scores = scores.masked_fill(~keep, float("-inf"))
             row_lse = torch.logsumexp(scores, dim=-1, keepdim=True)
-            if sink is None:
-                attn = keep if mask is None else mask[b : b + 1, :, dead:lq, :lkv]
-                o_b = torch.nn.functional.scaled_dot_product_attention(
-                    q_b, k_b, v_b, attn_mask=attn, scale=self.SCALE
-                )
-            else:
+            if sink is not None:
                 row_lse = torch.logaddexp(row_lse, sink.reshape(1, -1, 1, 1))
-                o_b = torch.exp(scores - row_lse) @ v_b
+            o_b = torch.exp(scores - row_lse) @ v_b
             o[b : b + 1, :, dead:lq] = o_b
             lse[b : b + 1, :, dead:lq] = row_lse
         return o, lse
@@ -3844,6 +4227,19 @@ class TestPyTorchSdpaVarlen:
 
         torch.testing.assert_close(tensors[4], expected_o, rtol=1e-5, atol=1e-5)
         torch.testing.assert_close(tensors[5], expected_lse, rtol=1e-5, atol=1e-5)
+
+    def test_cpu_varlen_reference_keeps_fp32_stats(self, monkeypatch):
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        tensors = self._tensors()
+        _, expected = self._loop(tensors)
+        monkeypatch.setattr(
+            sdpa, "fused_logsumexp", lambda output, rows: output[..., :rows, :1] + 1
+        )
+
+        pytorch_ops.execute_graph(self._graph(stats=True), tensors)
+
+        torch.testing.assert_close(tensors[5], expected)
 
     @pytest.mark.parametrize("sink", [False, True], ids=["no-sink", "sink"])
     def test_bottom_right_window_with_more_queries_than_keys(self, sink) -> None:
@@ -4017,13 +4413,22 @@ class TestPyTorchSdpaVarlen:
         [(3, 1, 5, 6), (1, 1, 5, 6), (3, 1, 1, 6)],
         ids=["per-batch", "broadcast-batch", "broadcast-rows"],
     )
-    def test_explicit_attn_mask_is_sliced_per_batch(self, shape) -> None:
+    @pytest.mark.parametrize(
+        "attributes,mode",
+        [
+            ({}, None),
+            ({"causal_mask": True}, "causal"),
+            ({"causal_mask_bottom_right": True}, "bottom_right"),
+        ],
+    )
+    def test_explicit_attn_mask_is_sliced_per_batch(self, shape, attributes, mode):
+        self.Q_LENS, self.KV_LENS = [5, 2, 5], [6, 4, 3]
         tensors = self._tensors()
         mask = torch.randn(*shape)
         tensors[10] = mask
         mask = mask.expand(self.B, 1, self.SQ, self.SKV)
-        expected_o, expected_lse = self._loop(tensors, mask=mask)
-        graph = self._graph(stats=True)
+        expected_o, expected_lse = self._loop(tensors, mode=mode, mask=mask)
+        graph = self._graph(stats=True, **attributes)
         graph["nodes"][0]["inputs"]["attn_mask_tensor_uid"] = 10
 
         pytorch_ops.execute_graph(graph, tensors)
@@ -4146,12 +4551,21 @@ class TestPyTorchSdpaVarlen:
             ]
         }
 
-    @pytest.mark.parametrize("causal", [False, True])
+    @pytest.mark.parametrize(
+        "mode,width,attributes",
+        [
+            (None, None, {}),
+            ("causal", None, {"causal_mask": True}),
+            ("bottom_right", None, {"causal_mask_bottom_right": True}),
+            ("bottom_right", 2, {"causal_mask_bottom_right": True, "left_bound": 2}),
+        ],
+        ids=["full", "causal", "bottom-right", "bottom-right-window"],
+    )
     def test_backward_matches_per_batch_autograd_and_is_zero_past_lengths(
-        self, causal
+        self, mode, width, attributes
     ) -> None:
         tensors = self._tensors()
-        o, lse = self._loop(tensors, "causal" if causal else None)
+        o, lse = self._loop(tensors, mode, width=width)
         do = torch.randn(self.B, self.HQ, self.SQ, self.D)
         tensors.update({4: o, 5: do, 6: lse})
         rep = self.HQ // self.HKV
@@ -4163,7 +4577,12 @@ class TestPyTorchSdpaVarlen:
             q_g = tensors[1][b : b + 1, :, :lq].clone().requires_grad_()
             k_g = tensors[2][b : b + 1, :, :lkv].clone().requires_grad_()
             v_g = tensors[3][b : b + 1, :, :lkv].clone().requires_grad_()
-            keep = torch.ones(lq, lkv, dtype=torch.bool).tril() if causal else None
+            keep = None
+            if mode is not None:
+                shift = lkv - lq if mode == "bottom_right" else 0
+                keep = torch.ones(lq, lkv, dtype=torch.bool).tril(shift)
+                if width is not None:
+                    keep &= torch.ones_like(keep).triu(shift - width + 1)
             out = torch.nn.functional.scaled_dot_product_attention(
                 q_g,
                 k_g.repeat_interleave(rep, dim=1),
@@ -4176,7 +4595,7 @@ class TestPyTorchSdpaVarlen:
             dk_ref[b : b + 1, :, :lkv] = k_g.grad
             dv_ref[b : b + 1, :, :lkv] = v_g.grad
 
-        pytorch_ops.execute_graph(self._backward_graph(causal_mask=causal), tensors)
+        pytorch_ops.execute_graph(self._backward_graph(**attributes), tensors)
 
         torch.testing.assert_close(tensors[10], dq_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(tensors[11], dk_ref, rtol=1e-4, atol=1e-4)
@@ -4185,6 +4604,40 @@ class TestPyTorchSdpaVarlen:
             assert not tensors[10][b, :, lq:].any()
             assert not tensors[11][b, :, lkv:].any()
             assert not tensors[12][b, :, lkv:].any()
+
+    def test_backward_sink_grad_with_per_batch_bottom_right_window(self):
+        self.Q_LENS, self.KV_LENS = [5, 2, 5], [6, 4, 3]
+        tensors = self._tensors()
+        sink = torch.randn(self.HQ, dtype=torch.float64, requires_grad=True)
+        o, lse = self._loop(
+            tensors, "bottom_right", sink=sink.detach().float(), width=2
+        )
+        do = torch.randn_like(o)
+        tensors.update({4: o, 5: do, 6: lse, 9: sink.detach().float()})
+        graph = self._backward_graph(causal_mask_bottom_right=True, left_bound=2)
+        node = graph["nodes"][0]
+        node["inputs"]["sink_token_tensor_uid"] = 9
+        node["outputs"]["dsink_token_tensor_uid"] = 13
+
+        loss = 0.0
+        rep = self.HQ // self.HKV
+        for b, (lq, lkv) in enumerate(zip(self.Q_LENS, self.KV_LENS)):
+            q = tensors[1][b, :, :lq].double()
+            k = tensors[2][b, :, :lkv].double().repeat_interleave(rep, dim=0)
+            v = tensors[3][b, :, :lkv].double().repeat_interleave(rep, dim=0)
+            distance = torch.arange(lq)[:, None] + lkv - lq - torch.arange(lkv)
+            scores = q @ k.transpose(-2, -1) * self.SCALE
+            scores = scores.masked_fill((distance < 0) | (distance >= 2), -torch.inf)
+            logits = torch.cat((scores, sink[:, None, None].expand(-1, lq, 1)), dim=-1)
+            output = logits.softmax(dim=-1)[..., :-1] @ v
+            loss = loss + (output * do[b, :, :lq]).sum()
+        (expected,) = torch.autograd.grad(loss, sink)
+
+        pytorch_ops.execute_graph(graph, tensors)
+
+        torch.testing.assert_close(
+            tensors[13].reshape(-1), expected.float(), rtol=1e-5, atol=1e-6
+        )
 
     def test_backward_slices_an_explicit_attn_mask_per_batch(self) -> None:
         tensors = self._tensors()
@@ -4497,6 +4950,15 @@ class TestSdpaTimedRegion:
         pytorch_ops.execute_graph(self._graph(stats=True, causal_mask=True), tensors)
 
         torch.testing.assert_close(tensors[5], self._expected_stats(tensors, True))
+
+    def test_cpu_validation_stats_ignore_rounded_fused_stats(self, monkeypatch):
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        tensors = self._tensors(8, 8)
+        expected = self._expected_stats(tensors, False)
+        monkeypatch.setattr(sdpa, "fused_logsumexp", lambda *_: expected + 0.01)
+        pytorch_ops.execute_graph(self._graph(stats=True), tensors)
+        torch.testing.assert_close(tensors[5], expected)
 
     @pytest.mark.parametrize("causal", [False, True])
     def test_stats_come_from_fused_kernel(self, causal: bool) -> None:
@@ -4863,11 +5325,6 @@ class TestPyTorchSdpaMaskDerivation:
             ({"left_bound": -5}, "below -1"),
             # cuDNN's left_bound counts the diagonal, so 0 keeps no keys.
             ({"left_bound": 0, "right_bound": 0}, "left_bound 0"),
-            ({"right_bound": 3}, "forward-looking band"),
-            # hipDNN keeps k <= q + right_bound; an unbounded or positive right
-            # edge is not the causal band the reference builds.
-            ({"left_bound": 2}, "forward-looking band"),
-            ({"left_bound": 2, "right_bound": 1}, "forward-looking band"),
         ],
     )
     def test_illegal_bounds_are_declined(self, attributes, match) -> None:

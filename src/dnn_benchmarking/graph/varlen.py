@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from ..common.exceptions import UnsupportedGraphError
-from .loader import output_uids, tensors_by_uid
+from .loader import output_uids, tensor_data_type, tensors_by_uid
 from .tensor_info import TensorInfo, VarlenLayout, ragged_fields, tensor_label
 
 _Node = Dict[str, Any]
@@ -147,6 +147,21 @@ def has_varlen_source(node: _Node, tensors_by_uid: Dict[int, Dict[str, Any]]) ->
     return any(uid is not None for uid in sources) or has_ragged_operand(
         operands, tensors_by_uid
     )
+
+
+def sdpa_varlen_alibi_skip_reason(
+    node: _Node, tensors: Dict[int, Dict[str, Any]]
+) -> Optional[str]:
+    if (
+        node.get("type") == "SdpaAttributes"
+        and node_value(
+            node, "alibi_mask", ("parameters", "attributes", "inputs", "outputs")
+        )
+        and not sdpa_operands(node).is_paged
+        and has_varlen_source(node, tensors)
+    ):
+        return "PyTorch does not support ALiBi with variable-length SDPA forward"
+    return None
 
 
 def _is_backward(node: _Node, operands: SdpaOperands) -> bool:
@@ -394,15 +409,14 @@ def live_rows(
     is_causal: bool,
     window: Optional[int],
     bottom_right: bool,
+    *,
+    right_bound: Optional[int] = 0,
 ) -> Tuple[int, int]:
     """Return the half-open range ``[start, stop)`` of query rows with a key.
 
-    Arguments follow ``_sdpa_derive_mask``: row ``i`` keeps keys ``k`` with
-    ``k <= i + shift`` and, with a window width ``w``, ``k > i + shift - w``,
-    where ``shift`` is ``lkv - lq`` for bottom-right alignment and 0 otherwise.
-    Leading rows with ``i + shift < 0`` have no key. With a window, trailing
-    rows with ``i + shift - w >= lkv - 1`` have none either. ``start == stop``
-    when no row has a key.
+    With shift ``lkv - lq`` for bottom-right alignment, row ``i`` keeps keys
+    above ``i + shift - window`` and at most ``i + shift + right_bound``.
+    A ``None`` bound has no limit. Return an empty range when no row has a key.
     """
     if lq <= 0 or lkv <= 0:
         return 0, 0
@@ -411,7 +425,7 @@ def live_rows(
     if window is not None and window <= 0:
         return 0, 0
     shift = lkv - lq if bottom_right else 0
-    start = min(lq, max(0, -shift))
+    start = 0 if right_bound is None else min(lq, max(0, -shift - right_bound))
     stop = lq
     if window is not None:
         stop = min(lq, lkv - 1 + window - shift)
@@ -701,6 +715,27 @@ def _resolve_paged_node(
             )
 
 
+def _sdpa_stats_input_dtype(
+    operands: SdpaOperands,
+    tensors_json: Dict[int, Dict[str, Any]],
+    graph_json: Dict[str, Any],
+) -> Optional[str]:
+    types = set()
+    for uid in (operands.q, operands.k):
+        tensor = tensors_json.get(uid, {})
+        if tensor.get("virtual") and tensor.get("data_type") == "unset":
+            dtype = graph_json.get("intermediate_data_type")
+        else:
+            dtype = tensor_data_type(tensor, graph_json)
+        if dtype is not None:
+            types.add(dtype.lower())
+    if "bfloat16" in types:
+        return "bfloat16"
+    if "half" in types:
+        return "half"
+    return None
+
+
 def resolve_varlen_layouts(
     tensor_infos: List[TensorInfo],
     graph_json: Dict[str, Any],
@@ -724,14 +759,16 @@ def resolve_varlen_layouts(
         uid for uid, t in tensors_json.items() if t.get("virtual")
     }
     layouts: Dict[int, VarlenLayout] = {}
-    stats: Set[int] = set()
+    stats: Dict[int, Optional[str]] = {}
     claimed: Set[int] = set()
     for node in graph_json.get("nodes") or []:
         if not str(node.get("type", "")).startswith("Sdpa"):
             continue
         operands = sdpa_operands(node)
         if node.get("type") == "SdpaAttributes" and operands.stats in infos:
-            stats.add(operands.stats)
+            stats[operands.stats] = _sdpa_stats_input_dtype(
+                operands, tensors_json, graph_json
+            )
         operand_infos = [
             infos[uid] for uid in operands.q_side + operands.kv_side if uid in infos
         ]
@@ -760,6 +797,7 @@ def resolve_varlen_layouts(
                 info,
                 varlen=layouts.get(info.uid, info.varlen),
                 matching_infinities=info.uid in stats or info.matching_infinities,
+                sdpa_stats_input_dtype=stats.get(info.uid, info.sdpa_stats_input_dtype),
             )
             if info.uid in layouts or info.uid in stats
             else info

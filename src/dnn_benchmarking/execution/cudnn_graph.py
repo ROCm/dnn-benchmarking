@@ -5,6 +5,8 @@
 
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.loader import output_uids, tensor_data_type, tensors_by_uid
+from ..graph.tensor_info import ragged_fields
+from ..graph.varlen import check_ragged_shape, sdpa_operands
 
 # JSON ports (without the _tensor_uid suffix), in builder argument order.
 _OPS = {
@@ -193,19 +195,21 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
         attn_mask="bias",
         seq_len_q="seq_len_q",
         seq_len_kv="seq_len_kv",
+        sink_token="sink_token",
     )
     if backward:
         ports.update(o="o", do="dO", stats="stats")
-        if (deterministic := p.pop("is_deterministic_algorithm", None)) is not None:
-            args["use_deterministic_algorithm"] = deterministic
-        auxiliary = {"dbias": "dBias"}
+        auxiliary = {"dbias": "dBias", "dsink_token": "dSink_token"}
         result_ports = "dq dk dv"
+        if (deterministic := p.pop("is_deterministic_algorithm", None)) is not None:
+            if type(deterministic) is not bool:
+                raise UnsupportedGraphError("SDPA determinism must be a boolean")
+            args["use_deterministic_algorithm"] = deterministic
     else:
         ports.update(
             page_table_k="paged_attention_k_table",
             page_table_v="paged_attention_v_table",
             block_mask="block_mask",
-            sink_token="sink_token",
             cu_seq_len_q="cu_seq_len_q",
             cu_seq_len_kv="cu_seq_len_kv",
         )
@@ -228,6 +232,8 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
     for src, dst in ports.items():
         if src in ins:
             args[dst] = tensors[ins.pop(src)]
+    if "sink_token" in args and args["sink_token"].data_type != fe.data_type.FLOAT:
+        raise UnsupportedGraphError("cuDNN SDPA sink_token must use FLOAT")
     scale = p.pop("attn_scale_value", None)
     if scale is not None and "attn_scale" in args:
         raise UnsupportedGraphError(
@@ -281,7 +287,10 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
                 raise UnsupportedGraphError(
                     f"Multiple producers for cuDNN tensor {uid}"
                 )
-            args[dst] = tensors[uid] = descriptor(uid)
+            tensor = descriptor(uid)
+            if dst == "dSink_token" and tensor.data_type != fe.data_type.FLOAT:
+                raise UnsupportedGraphError("cuDNN SDPA dSink_token must use FLOAT")
+            args[dst] = tensors[uid] = tensor
     fn = g.sdpa_backward if backward else g.sdpa
     return fn(**args, **common), result_ports
 
@@ -293,6 +302,12 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
         raise UnsupportedGraphError(
             f"cuDNN cannot translate operation {kind}"
         ) from None
+    if op == "layernorm_backward":
+        if ins.get("mean") is None or ins.get("inv_variance") is None:
+            raise UnsupportedGraphError(
+                "cuDNN LayerNorm backward requires saved mean and inverse variance"
+            )
+        ins.pop("epsilon", None)
     args = _args(ins, input_ports, tensors, kind)
     kwargs = {}
     if input_ports.endswith(" peer_stats"):
@@ -336,6 +351,8 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
         # the scale has the same rank and describes exactly those axes.
         count = p.pop("normalized_dim_count", None)
         x, scale = args[:2] if op == "layernorm" else args[1:3]
+        if x is None:
+            raise UnsupportedGraphError("cuDNN LayerNorm requires an input tensor")
         # FlatBuffers defaults to zero when the axes are inferred.
         if count is not None and (
             type(count) is not int or not 0 <= count <= len(x.dim)
@@ -349,6 +366,18 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
                 raise UnsupportedGraphError(
                     "cuDNN LayerNorm cannot express the requested normalized axes without changing tensor layout"
                 )
+        if op == "layernorm_backward":
+            dy, _, _, mean, inv = args
+            if dy is None or x is None or scale is None or list(dy.dim) != list(x.dim):
+                raise UnsupportedGraphError(
+                    "Invalid cuDNN LayerNorm backward input shapes"
+                )
+            if count:
+                stat_shape = list(x.dim[:-count]) + [1] * count
+                if list(mean.dim) != stat_shape or list(inv.dim) != stat_shape:
+                    raise UnsupportedGraphError(
+                        "Invalid cuDNN LayerNorm backward statistic shapes"
+                    )
     if op in ("rmsnorm", "layernorm"):
         phase = p.pop("forward_phase", None)
         if type(phase) is int:
@@ -380,7 +409,99 @@ def _structured(g, fe, kind, ins, outs, p, tensors, common):
     return getattr(g, op)(*args, **common, **kwargs), output_ports
 
 
-def translate(graph_json, fe, handle=None):
+def _ragged_tensor_specs(specs, produced, graph_json):
+    ragged = {}
+    for uid, spec in specs.items():
+        offset_uid, multiplier = ragged_fields(spec)
+        if offset_uid is None:
+            if multiplier != 1:
+                raise UnsupportedGraphError(
+                    f"cuDNN tensor {uid} has a ragged multiplier without an offset table"
+                )
+            continue
+        check_ragged_shape(spec["dims"], spec.get("strides") or [], f"tensor {uid}")
+        offsets = specs.get(offset_uid)
+        if (
+            multiplier < 1
+            or offsets is None
+            or offset_uid in produced
+            or offsets.get("virtual")
+            or offsets.get("value") is not None
+            or ragged_fields(offsets) != (None, 1)
+            or offsets["dims"] != [spec["dims"][0] + 1, 1, 1, 1]
+            or (offsets.get("strides") or [1])[0] != 1
+            or tensor_data_type(offsets, graph_json) not in ("int32", "int64")
+        ):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged tensor {uid} needs a positive multiplier and a "
+                f"contiguous INT32 or INT64 input offset table (uid {offset_uid})"
+            )
+        ragged[uid] = offset_uid, multiplier
+    return ragged
+
+
+def _sdpa_packed_totals(node, specs, packed):
+    operands = sdpa_operands(node)
+    totals = {}
+    for side, uids in (("q", operands.q_side), ("kv", operands.kv_side)):
+        end = max((packed.get(uid, 0) for uid in uids), default=0)
+        if end:
+            totals[f"max_total_seq_len_{side}"] = end
+    stats = specs.get(operands.stats)
+    if stats is not None and ragged_fields(stats)[0] is not None:
+        _, heads, _, width = stats["dims"]
+        _, hs, ts, _ = stats["strides"]
+        if width != 1 or not ((hs == 1 and ts == heads) or ts == 1):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged SDPA stats tensor {operands.stats} needs packed "
+                "token-major or head-major strides"
+            )
+        if ts == 1 and heads > 1 and hs < totals.get("max_total_seq_len_q", 0):
+            raise UnsupportedGraphError(
+                f"cuDNN ragged SDPA stats tensor {operands.stats} head stride {hs} "
+                f"does not cover {totals['max_total_seq_len_q']} packed query tokens"
+            )
+    return totals
+
+
+def _port_uids(ports):
+    for value in ports.values():
+        yield from value if isinstance(value, list) else (value,)
+
+
+def _reject_chained_moe(pending, fe):
+    grouped = [
+        (ins, outs)
+        for ins, outs, _, node in pending
+        if node["type"] == "MoeGroupedMatmulAttributes"
+    ]
+    if len(grouped) < 2:
+        return
+    backend_version = getattr(fe, "backend_version", None)
+    version = backend_version() if callable(backend_version) else None
+    if type(version) is not int or not 0 < version <= 92400:
+        return
+
+    grouped_inputs = {uid for ins, _ in grouped for uid in _port_uids(ins)}
+    derived = {uid for _, outs in grouped for uid in _port_uids(outs)}
+    while True:
+        if not derived.isdisjoint(grouped_inputs):
+            raise UnsupportedGraphError(
+                "cuDNN <= 9.24.0 can crash with SIGSEGV in heuristics engine 7 "
+                "on chained MoeGroupedMatmul operations. "
+                "Skip cuDNN before lowering so reference rows can still run."
+            )
+        count = len(derived)
+        for ins, outs, _, node in pending:
+            if node["type"] != "MoeGroupedMatmulAttributes" and not derived.isdisjoint(
+                _port_uids(ins)
+            ):
+                derived.update(_port_uids(outs))
+        if len(derived) == count:
+            return
+
+
+def translate(graph_json, fe, handle=None, tensor_infos=()):
     """Return IR with the source UIDs, layouts and types, or decline explicitly."""
     _reject_extra(
         graph_json,
@@ -395,6 +516,8 @@ def translate(graph_json, fe, handle=None):
         },
         "graph attributes",
     )
+    pending = [_operation(node) + (node,) for node in graph_json["nodes"]]
+    _reject_chained_moe(pending, fe)
     g = fe.pygraph(
         name=graph_json.get("name") or "",
         handle=handle,
@@ -406,6 +529,20 @@ def translate(graph_json, fe, handle=None):
     specs = tensors_by_uid(graph_json)
     produced = output_uids(graph_json)
     tensors = {}
+    ragged = _ragged_tensor_specs(specs, produced, graph_json)
+    packed = {
+        info.uid: info.varlen.end // info.strides[2]
+        for info in tensor_infos
+        if info.uid in ragged and info.varlen is not None
+    }
+
+    def attach_ragged(t, uid):
+        if uid in ragged:
+            offset_uid, multiplier = ragged[uid]
+            t.set_ragged_offset(tensors[offset_uid])
+            if multiplier != 1:
+                t.set_ragged_offset_multiplier(multiplier)
+        return t
 
     def stamp(t, uid):
         spec = specs[uid]
@@ -442,7 +579,8 @@ def translate(graph_json, fe, handle=None):
         t = g.tensor(
             dim=spec["dims"], uid=uid, is_pass_by_value=spec.get("value") is not None
         )
-        return stamp(t, uid)
+        t = stamp(t, uid)
+        return attach_ragged(t, uid) if uid in produced else t
 
     for uid, spec in specs.items():
         _reject_extra(
@@ -457,6 +595,8 @@ def translate(graph_json, fe, handle=None):
                 "value",
                 "value_type",
                 "alignment",
+                "ragged_offset_tensor_uid",
+                "ragged_offset_multiplier",
             },
             f"tensor {uid} attributes",
         )
@@ -481,14 +621,14 @@ def translate(graph_json, fe, handle=None):
                 raise UnsupportedGraphError(f"cuDNN graph input {uid} is virtual")
             tensors[uid] = descriptor(uid)
 
+    for uid in ragged.keys() & tensors.keys():
+        attach_ragged(tensors[uid], uid)
+
     # Some serialized graphs list consumers before their producers.
-    pending = [_operation(n) + (n,) for n in graph_json["nodes"]]
     while pending:
         deferred = []
         for ins, outs, params, node in pending:
-            dependencies = {
-                u for v in ins.values() for u in (v if isinstance(v, list) else [v])
-            }
+            dependencies = set(_port_uids(ins))
             if not dependencies <= tensors.keys():
                 deferred.append((ins, outs, params, node))
                 continue
@@ -500,6 +640,7 @@ def translate(graph_json, fe, handle=None):
             if kind == "PointwiseAttributes":
                 results, ports = _pointwise(g, ins, outs, params, tensors, common)
             elif kind in ("SdpaAttributes", "SdpaBackwardAttributes"):
+                common.update(_sdpa_packed_totals(node, specs, packed))
                 results, ports = _sdpa(
                     g,
                     fe,
@@ -524,7 +665,7 @@ def translate(graph_json, fe, handle=None):
                         raise UnsupportedGraphError(
                             f"Multiple producers for cuDNN tensor {uid}"
                         )
-                    tensors[uid] = stamp(result, uid)
+                    tensors[uid] = attach_ragged(stamp(result, uid), uid)
                 elif port in outs or result is not None:
                     raise UnsupportedGraphError(
                         f"cuDNN {kind} output {port} does not match the graph"

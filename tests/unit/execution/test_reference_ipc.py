@@ -16,7 +16,11 @@ from dnn_benchmarking.execution import reference_transfer, tuned_validation
 from dnn_benchmarking.execution.gpu_ipc import IpcDescriptor, IpcUnavailable
 from dnn_benchmarking.execution.oracle import _set_tuned_correctness
 from dnn_benchmarking.execution.pytorch_worker import PyTorchWorker
-from dnn_benchmarking.reporting.suite_results import CorrectnessResult, OracleResult
+from dnn_benchmarking.reporting.suite_results import (
+    CorrectnessResult,
+    OracleResult,
+    ProviderEngineResult,
+)
 from dnn_benchmarking.validation import ReferenceOutput
 
 
@@ -249,5 +253,6 @@ def test_tuned_child_retries_open_failure_with_host_references(tmp_path, monkeyp
 def test_tuned_verdict_retains_every_field_over_json(verdict):
     result = json.loads(json.dumps({"correctness": asdict(verdict)}))
     oracle = OracleResult(tuning_available=True)
-    _set_tuned_correctness(oracle, result, {}, None, None)
+    row = ProviderEngineResult("hipdnn", 1, "success")
+    _set_tuned_correctness(row, oracle, result, {}, None, None, SuiteConfig())
     assert oracle.correctness == verdict

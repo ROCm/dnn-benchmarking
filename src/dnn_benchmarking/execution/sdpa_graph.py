@@ -118,6 +118,7 @@ def dense_sdpa(
     """
     from .pytorch_ops._common import _node_param, _node_uid, _optional_uid
     from .pytorch_ops.handlers.sdpa import _sdpa_derive_mask
+    from ..metrics.analytical.sdpa import sdpa_band
 
     nodes = graph_json.get("nodes") or []
     types = (
@@ -164,8 +165,13 @@ def dense_sdpa(
     # acts as right_bound 0, and the bounds and the alignment still apply.
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)
+        _, right_bound, _ = sdpa_band(node)
     except ValueError as e:
         raise UnsupportedGraphError(str(e)) from e
+    if right_bound is not None and right_bound != 0:
+        raise UnsupportedGraphError(
+            f"{runtime} runtime does not support SDPA right_bound {right_bound}"
+        )
     if window is not None:
         raise UnsupportedGraphError(
             f"{runtime} runtime does not support sliding windows"

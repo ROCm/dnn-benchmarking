@@ -92,6 +92,7 @@ def _sdpa_scratch_bytes(
         _sdpa_bool,
         _sdpa_derive_mask,
     )
+    from ...metrics.analytical.sdpa import sdpa_band
 
     inputs = node.get("inputs") or {}
     q = _dims(_uid_tensor(inputs, "q_tensor_uid", tensors))
@@ -111,12 +112,13 @@ def _sdpa_scratch_bytes(
         dropout.mask_uid is not None
         or (dropout.rng_dump_uid is not None and dropout.probability is not None)
     )
-    manual = has_sink or has_dropout  # a manual fp32 forward
+    manual = not backward and (has_sink or has_dropout)
     alibi = _sdpa_bool(node, "alibi_mask")
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)
+        _, right_bound, _ = sdpa_band(node)
     except ValueError:
-        causal, window, bottom_right = False, None, False  # reference declines
+        causal, window, bottom_right, right_bound = False, None, False, None
 
     row_bytes = rows * kv_len * 4  # one query row of float32 scores
     block_rows = _block_rows(q_len, row_bytes)
@@ -138,6 +140,12 @@ def _sdpa_scratch_bytes(
         if not manual and q_size < 4 and has_stats is not None:
             temporaries = 3
     block = row_bytes * block_rows * temporaries
+    if (
+        backward
+        and _uid_tensor(node.get("outputs") or {}, "dsink_token_tensor_uid", tensors)
+        is not None
+    ):
+        block += rows * block_rows * 4
     if alibi and temporaries:
         # The per-block ALiBi bias (float64, then float32) has no batch
         # dimension: it broadcasts across batch, unlike the score blocks.
@@ -145,10 +153,14 @@ def _sdpa_scratch_bytes(
     expanded = rows * kv_len * head_dim * 4 * 2
     if backward:
         expanded *= 2
-    needs_band = window is not None or (bottom_right and q_len not in (1, kv_len))
+    needs_band = (
+        window is not None
+        or right_bound not in (None, 0)
+        or (bottom_right and q_len not in (1, kv_len))
+    )
     # Two float32 masks (zeros, then masked_fill) and two bool masks.
     band = q_len * kv_len * (2 * 4 + 2) if needs_band else 0
-    has_bounds = causal or window is not None or bottom_right
+    has_bounds = causal or window is not None or right_bound is not None
     sink_mask = q_len * kv_len * 4 if manual and has_bounds else 0
     return block + expanded + band + sink_mask + alibi_mask
 
@@ -196,11 +208,6 @@ class PyTorchReferenceProvider(ReferenceProvider):
 
     Uses the shared operation handlers from pytorch_ops module, executing
     on host tensors, or on a GPU when the caller names a device.
-
-    Supported operations:
-    - ConvolutionFwdAttributes: 2D convolution forward pass
-    - MatmulAttributes: Matrix multiplication
-    - PointwiseAttributes: Element-wise operations (relu, add, mul, etc.)
     """
 
     @property

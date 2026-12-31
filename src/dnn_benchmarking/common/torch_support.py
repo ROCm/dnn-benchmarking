@@ -7,6 +7,22 @@ These helpers only describe PyTorch's availability. They do not answer whether
 HIP, hipDNN, or the host has a usable GPU through any non-PyTorch runtime.
 """
 
+import re
+
+
+def _disable_affected_bmm_override(torch) -> None:
+    if not re.match(
+        r"^2\.(?:13|14)(?=\.|[a-z+!-]|$)", getattr(torch, "__version__", "")
+    ):
+        return
+    try:
+        registry = getattr(getattr(torch, "_native", None), "registry", None)
+        deregister = getattr(registry, "deregister_op_overrides", None)
+        if deregister is not None:
+            deregister(disable_op_symbols="bmm")
+    except (AttributeError, ImportError, RuntimeError, TypeError):
+        pass
+
 
 def module_available() -> bool:
     """Return True when the torch Python module can be imported.

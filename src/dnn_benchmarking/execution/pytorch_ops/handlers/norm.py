@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
+from ....common.exceptions import UnsupportedGraphError
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
 
@@ -113,18 +114,33 @@ def _reshape_affine_for_broadcast(
 
 
 def _rmsnorm_layout_from_shapes(
-    x_shape: Sequence[int], scale_shape: Sequence[int]
+    x_shape: Sequence[int],
+    scale_shape: Sequence[int],
+    inv_shape: Optional[Sequence[int]] = None,
 ) -> Tuple[str, Tuple[int, ...], Tuple[int, ...], Optional[Tuple[int, ...]]]:
     x = tuple(int(dim) for dim in x_shape)
     scale = tuple(int(dim) for dim in scale_shape)
 
-    if _shape_is_channel_affine(scale, x):
+    stripped = _strip_leading_singletons(scale)
+    trailing_matches = (
+        bool(stripped)
+        and len(stripped) <= len(x)
+        and tuple(x[-len(stripped) :]) == stripped
+    )
+    trailing_stat = (
+        (*x[: -len(stripped)], *([1] * len(stripped))) if trailing_matches else None
+    )
+    if (
+        inv_shape is not None
+        and tuple(inv_shape) == (*x[:2], *([1] * (len(x) - 2)))
+        and tuple(inv_shape) != trailing_stat
+        and _shape_is_channel_affine(scale, x)
+    ):
         broadcast_shape = (1, x[1], *([1] * (len(x) - 2)))
         reduce_dims = tuple(range(2, len(x)))
         return "channel", reduce_dims, broadcast_shape, None
 
-    stripped = _strip_leading_singletons(scale)
-    if stripped and len(stripped) <= len(x) and tuple(x[-len(stripped) :]) == stripped:
+    if trailing_matches:
         reduce_dims = tuple(range(len(x) - len(stripped), len(x)))
         broadcast_shape = (*([1] * (len(x) - len(stripped))), *stripped)
         return "trailing", reduce_dims, broadcast_shape, stripped
@@ -153,11 +169,13 @@ def _rmsnorm_graph_can_use_builtin(
         return False
     x_shape = _tensor_shape(graph_json, int(x_uid))
     scale_shape = _tensor_shape(graph_json, int(scale_uid))
+    inv_uid = _node_uid(node, "inv_rms_tensor_uid", ("outputs",), required=False)
+    inv_shape = _tensor_shape(graph_json, int(inv_uid)) if inv_uid is not None else None
     if x_shape is None or scale_shape is None:
         return False
     try:
         layout, _dims, _broadcast_shape, normalized_shape = _rmsnorm_layout_from_shapes(
-            x_shape, scale_shape
+            x_shape, scale_shape, inv_shape
         )
     except ValueError:
         return False
@@ -165,9 +183,9 @@ def _rmsnorm_graph_can_use_builtin(
 
 
 def _rmsnorm_layout(
-    x: torch.Tensor, scale: torch.Tensor
+    x: torch.Tensor, scale: torch.Tensor, inv_shape: Optional[Sequence[int]] = None
 ) -> Tuple[str, Tuple[int, ...], Tuple[int, ...], Optional[Tuple[int, ...]]]:
-    return _rmsnorm_layout_from_shapes(x.shape, scale.shape)
+    return _rmsnorm_layout_from_shapes(x.shape, scale.shape, inv_shape)
 
 
 @register_handler("LayernormAttributes")
@@ -228,6 +246,102 @@ def compile_layernorm(
     return run
 
 
+@register_handler("LayernormBackwardAttributes")
+def compile_layernorm_backward(
+    node: Dict[str, Any],
+    graph_json: Dict[str, Any],
+) -> CompiledOp:
+    dy_uid = _required_input_uid(node, "dy_tensor_uid")
+    x_uid = _required_input_uid(node, "x_tensor_uid")
+    scale_uid = _required_input_uid(node, "scale_tensor_uid")
+    mean_uid = _optional_uid(node, "mean_tensor_uid")
+    inv_uid = _optional_uid(node, "inv_variance_tensor_uid")
+    epsilon_uid = _optional_uid(node, "epsilon_tensor_uid")
+    dx_uid = _required_output_uid(node, "dx_tensor_uid")
+    dscale_uid = _required_output_uid(node, "dscale_tensor_uid")
+    dbias_uid = _required_output_uid(node, "dbias_tensor_uid")
+    if (mean_uid is None) != (inv_uid is None):
+        raise UnsupportedGraphError("LayerNorm backward requires both saved statistics")
+
+    count = _node_param(node, "normalized_dim_count", 0)
+    if type(count) is not int or count < 0:
+        raise UnsupportedGraphError("Invalid LayerNorm normalized_dim_count")
+    dx_shape = _tensor_shape(graph_json, dx_uid)
+    dscale_shape = _tensor_shape(graph_json, dscale_uid)
+    dbias_shape = _tensor_shape(graph_json, dbias_uid)
+
+    def run(tensors: Dict[int, torch.Tensor]) -> None:
+        x = _tensor(tensors, x_uid, node)
+        dy = _tensor(tensors, dy_uid, node)
+        scale = _tensor(tensors, scale_uid, node)
+        normalized_count = count or _infer_trailing_normalized_count(x, scale)
+        if normalized_count > x.ndim or dy.shape != x.shape:
+            raise UnsupportedGraphError("Invalid LayerNorm backward input shapes")
+        normalized_shape = tuple(x.shape[-normalized_count:])
+        batch_shape = tuple(x.shape[:-normalized_count])
+        stat_shape = batch_shape + (1,) * normalized_count
+        padded_scale_shape = (1,) * len(batch_shape) + normalized_shape
+        if tuple(scale.shape) not in (normalized_shape, padded_scale_shape):
+            raise UnsupportedGraphError("Invalid LayerNorm backward scale shape")
+        if dx_shape is not None and dx_shape != tuple(x.shape):
+            raise UnsupportedGraphError("Invalid LayerNorm backward dx shape")
+        if any(
+            shape is not None and shape != tuple(scale.shape)
+            for shape in (dscale_shape, dbias_shape)
+        ):
+            raise UnsupportedGraphError(
+                "Invalid LayerNorm backward affine output shape"
+            )
+        x_float = x.to(dtype=torch.float32)
+        dy_float = dy.to(dtype=torch.float32)
+        axes = tuple(range(x.ndim - normalized_count, x.ndim))
+        if mean_uid is not None:
+            mean = _require_fp32_stat(
+                _tensor(tensors, mean_uid, node), "LayerNorm mean"
+            )
+            inv = _require_fp32_stat(
+                _tensor(tensors, inv_uid, node), "LayerNorm inverse variance"
+            )
+            if (
+                tuple(mean.shape) not in (batch_shape, stat_shape)
+                or mean.shape != inv.shape
+            ):
+                raise UnsupportedGraphError(
+                    "Invalid LayerNorm backward statistic shapes"
+                )
+            mean = mean.reshape(stat_shape)
+            inv = inv.reshape(stat_shape)
+        else:
+            epsilon = (
+                _scalar_value(tensors, epsilon_uid, node)
+                if epsilon_uid is not None
+                else 1e-5
+            )
+            variance, mean = torch.var_mean(
+                x_float, dim=axes, unbiased=False, keepdim=True
+            )
+            inv = torch.rsqrt(variance + epsilon)
+        normalized = (x_float - mean) * inv
+        weighted = dy_float * scale.reshape(padded_scale_shape).to(dtype=torch.float32)
+        dx = inv * (
+            weighted
+            - weighted.mean(dim=axes, keepdim=True)
+            - normalized * (weighted * normalized).mean(dim=axes, keepdim=True)
+        )
+        batch_axes = tuple(range(len(batch_shape)))
+        dscale = (
+            (dy_float * normalized).sum(dim=batch_axes)
+            if batch_axes
+            else dy_float * normalized
+        )
+        dbias = dy_float.sum(dim=batch_axes) if batch_axes else dy_float
+        _store_planned(tensors, dx_uid, dx.to(dtype=x.dtype), dx_shape)
+        _store_planned(tensors, dscale_uid, dscale.to(dtype=scale.dtype), dscale_shape)
+        _store_planned(tensors, dbias_uid, dbias.to(dtype=scale.dtype), dbias_shape)
+
+    return run
+
+
 @register_handler("RMSNormAttributes")
 def compile_rmsnorm(
     node: Dict[str, Any],
@@ -250,7 +364,7 @@ def compile_rmsnorm(
         scale = _tensor(tensors, scale_uid, node)
         epsilon = _scalar_value(tensors, epsilon_uid, node)
         layout, reduce_dims, broadcast_shape, normalized_shape = _rmsnorm_layout(
-            x, scale
+            x, scale, inv_shape
         )
 
         use_builtin = (
@@ -331,7 +445,7 @@ def compile_rmsnorm_backward(
         ).to(device=x.device)
 
         _layout, reduce_dims, broadcast_shape, _normalized_shape = _rmsnorm_layout(
-            x, scale
+            x, scale, inv_rms.shape
         )
         scale_b = _reshape_affine_for_broadcast(
             scale, broadcast_shape, x, "RMSNorm scale"

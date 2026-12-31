@@ -135,8 +135,19 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 
 - `ootb` is the first heuristic plan that builds. `oracle` is the tuning winner from the Frontend's ranked plan list, not from every engine knob combination.
 - Tuning takes five timed samples per candidate. With a reference, the fastest candidate that passes validation wins. The winner is then timed with the full timing policy.
-- Operations and attributes that cuDNN cannot map are skipped: for example resampling, variance-based batch normalization, and ragged layouts.
+- The suite reuses one tuned cuDNN process while its environment stays the same. Each request creates its own handle and plans.
+- Operations and attributes that cuDNN cannot map are skipped: for example resampling and variance-based batch normalization.
+- Layer normalization backward needs saved mean and inverse variance tensors, so epsilon has no effect. Graphs without them are skipped. Tensor shapes must agree with `normalized_dim_count`.
+- PyTorch layer normalization backward uses the saved statistics when both are present. Otherwise it recomputes them, with epsilon `1e-5` when the graph has none.
+- With cuDNN 9.24.0 or earlier, graphs that chain `MoeGroupedMatmul` operations are skipped, because the heuristics query can crash. Single and parallel grouped matmuls run.
+- Ragged SDPA binds packed buffers at the graph's element offsets and strides. Ragged `stats` needs packed token-major or head-major strides, and a head-major stride must cover the packed query token range. Other layouts are skipped.
+- SDPA `sink_token` and `dSink_token` must be FLOAT. SDPA backward passes `is_deterministic_algorithm` to cuDNN when the graph sets it, which does not guarantee an applicable plan.
 - Check `timing.mode` before you compare results. See [methodology.md#what-kernel_med-measures](methodology.md#what-kernel_med-measures).
+
+For layer normalization backward, cuDNN requires saved mean and inverse
+variance tensors. When both are present, epsilon does not affect the
+backward calculation. Graphs without saved statistics are not translated.
+The tensor shapes must agree with `normalized_dim_count`.
 
 ## PyTorch runtime
 
@@ -170,6 +181,8 @@ The CLI overwrites these environment variables so that the baseline is not handi
 | `PYTORCH_TUNABLEOP_ENABLED=0`, `PYTORCH_TUNABLEOP_TUNING=0` | An inherited value could tune the OOTB row. |
 
 With `--oracle`, each PyTorch row also gets a tuned run: exhaustive MIOpen conv search and TunableOp GEMM tuning. The tool does not validate its outputs. The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`, because hipDNN reads them too. Results record both.
+
+With kept state, CUDA PyTorch reuses a tuned process. ROCm PyTorch, and any run with `--fresh-state`, starts a fresh tuned process for each graph.
 
 ## rocKE runtime
 
@@ -308,7 +321,7 @@ Rules:
 - Every other run uses `ootb/`. This includes `--fast` and the OOTB plans of `--oracle`. No tuned run writes to `ootb/`, so no tuned ranking can change its kernel selection.
 - Later commands reuse saved hipDNN rankings and MIOpen find results. Explicit MIOpen Find settings get their own `find-<hash>` subdirectory.
 - When hipDNN runs with PyTorch timing or validation, PyTorch runs in a separate worker process on its own state.
-- `--fresh-state` gives the suite process, the PyTorch worker, and each tuned child their own empty state in the system temp directory. The tool removes each at process exit. Use it for cold first-run numbers (`first_call_ms`, wall time). Recorded as `run.config.fresh_state`.
+- `--fresh-state` gives the suite process, the PyTorch worker, and each tuned hipDNN or PyTorch row their own empty state in the system temp directory. Tuned cuDNN searches again for each row. The tool removes each temporary state when its process exits. Use it for cold first-run numbers (`first_call_ms`, wall time). Recorded as `run.config.fresh_state`.
 - A profiling child runs on the timed row's state and creates none.
 - Selection state replaces inherited `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH`. Compile caches fill only unset variables. They replace inherited values when `--benchmark-work-dir` is given.
 - An unwritable work directory exits 2.
@@ -370,7 +383,7 @@ Requirements and limits:
 - An untimed OOTB build runs before the timed one on every run. The first build in a process pays provider setup and cold-cache reads.
 - Tuned runs reuse rankings and MIOpen finds. For a from-scratch search, use `--fresh-state`.
 - `--autotune` or a true `HIPDNN_FORCE_BENCHMARKING` would also tune the OOTB plan, so `--oracle` rejects both.
-- `--oracle-timeout` bounds each child. A timeout or crash sets `oracle_error` and keeps the row.
+- `--oracle-timeout` bounds each request. A timeout or crash sets `oracle_error`, keeps the row, and discards the worker.
 - `environment.selection_env` records relevant variables.
 - Validation shares GPU references between processes through IPC on Linux. `DNN_BENCH_DISABLE_GPU_IPC=1` uses files instead.
 
@@ -393,12 +406,15 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 ## Validation
 
 - `--validate {none,pytorch}`. `pytorch` adds a timed `reference` row, except for Philox forward.
+- The PyTorch reference supports MoE grouped matrix multiplication: forward (`NONE`, `GATHER`, `SCATTER` routing), data gradient and weight gradient. `first_token_offset_tensor_uid` selects the active rows.
 - `--rtol` and `--atol` are dtype-aware. Giving one sets both.
 - The timed `reference` row uses the `--pytorch-sdpa-backend` backend.
 - Output grading always uses a separate MATH SDPA pass. MATH can exhaust device memory on large graphs.
   - On output-pass failure, the row says `Reference output pass failed` and keeps its timings. A CPU reference is tried.
   - An unavailable explicit backend has no CPU fallback.
 - **Host memory rule.** If a CPU reference needs more than 80 % of the available host memory, the tool does not validate the graph. The rows get `unchecked` with a warning, and the run does not exit 3.
+- A GPU context fault in the shared PyTorch reference records a graph error and stops the suite.
+- Forward variable-length attention with ALiBi has no PyTorch reference: successful plans get `unchecked`.
 - Ragged outputs compare valid positions only (`correctness.n_total`). Padded outputs compare every element, padding included: past `seq_len_q`, O = 0 and `stats = -inf`. Gradients past a length are 0.
 - A graph layout that the tool cannot serve gives `no_engines` and exit 0. Example: `cu_seq_len` without `padding_mask = true`, or on a paged graph.
 - Pass rule: `|actual - expected| <= atol + rtol * |expected|`.
@@ -417,6 +433,7 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 - fp8: rtol is one ULP at the bottom of the binade of |expected|. atol is the smallest subnormal.
 - fp8 e8m0 compares log2 values with rtol 0 and atol 1: one step (2x or 0.5x) passes. `--rtol` and `--atol` also apply in log2.
 - SDPA backward outputs use their own tolerances. fp16: rtol 4e-3, atol 1e-3. bf16: rtol 3e-2, atol 2e-3.
+- FLOAT SDPA `stats`: rtol 0, atol 0.004 when Q or K is bf16, else the fp16 default when Q or K is fp16.
 
 ### Reference precision
 
@@ -434,14 +451,17 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 Formulas, dump check, and declined combinations: [methodology.md#dropout-validation](methodology.md#dropout-validation).
 
 - Explicit-mask graphs get one reference, as other graphs do. A strict `--pytorch-sdpa-backend` fails their engine rows.
-- Philox forward graphs validate only through their `rng_dump` output. Each engine row gets its own reference, and the graph has no `reference` row.
-- Philox rows with `rng_dump` write the dump in each timed launch. Their timings are not the time of a training step.
+- Philox forward graphs validate only through an `rng_dump` output. Each engine row gets its own reference, and the graph has no `reference` row.
+- For hipDNN and cuDNN, a dense graph without `rng_dump` gets one in a copy used only for validation. Timed launches use the original graph. Ragged or variable-length attention, or a plan that does not support the added dump, gets `unchecked`.
+- Graphs that specify `rng_dump` write it in each timed launch. Their timings are not the time of a training step.
+- With `--oracle` or `--autotune`, a tuned hipDNN plan whose kernels cannot be matched to the timed plan gets `unchecked`.
 - When the reference declines a dropout graph, its engine rows keep their timings:
 
 | Graph | Verdict |
 |---|---|
-| Philox forward without a FLOAT `rng_dump` | `failed` (exit 3) |
-| Philox backward; dropout with paged, ragged, or variable-length K/V; other declined combinations | `failed` (exit 3), or `unchecked` under the host memory rule |
+| Philox forward with a non-FLOAT `rng_dump` | `failed` (exit 3) |
+| Philox backward | `unchecked` |
+| Specified mask or dump with paged, ragged, or variable-length K/V; other declined combinations | `failed` (exit 3), or `unchecked` under the host memory rule |
 
 - The dump check needs up to three times the dump size in host memory. The 80 % limit applies: above it, the row gets `unchecked`.
 - `--runtime pytorch` runs explicit-mask graphs as separate fp32 ops, and declines Philox graphs.
@@ -518,12 +538,14 @@ The tool checks the output path before the first graph. It writes at most every 
 
 After Ctrl-C or SIGTERM, the file holds completed graphs with `run.complete = false`. On Linux, a run that does not finish the last write 30 s after SIGTERM (for example, blocked in a hung GPU kernel) exits 143 without that write. The file then holds the last periodic write.
 
+An unrecoverable fault in the suite's GPU context stops the suite. The final file includes that graph and has `run.complete = false`, and the diagnostic names the graph and fault. A tuned child fault alone sets `oracle_error`; the suite stops only if the parent context check also finds an unrecoverable fault.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. All rows skipped also exits 0. |
-| 1 | Engine row error, graph error, failed final write (failed periodic write alone does not count), no graph files, no graph matches `--tag`, unreadable tarball, graph store listing or read failure, runtime unavailable at startup (hipDNN, PyTorch, rocKE, reference provider). |
+| 1 | Engine row error, graph error, unrecoverable GPU context fault, failed final write (failed periodic write alone does not count), no graph files, no graph matches `--tag`, unreadable tarball, graph store listing or read failure, runtime unavailable at startup (hipDNN, PyTorch, rocKE, reference provider). |
 | 2 | Usage error: bad flag, `--tag` without `KEY=VALUE`, store URL without bucket, bad config, option unsupported by the runtime, unknown `--engine` or `--knob`, wrong `--knob` type, bad `--knob-candidates` file, unwritable output or `--profiling-output-dir`, missing profiler tool. A fatal `--knob` can fail mid-run. The `-o` file then holds the finished graphs with `run.complete = false`. |
 | 3 | At least one engine row failed validation. |
 | 130 | SIGINT |

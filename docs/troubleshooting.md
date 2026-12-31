@@ -32,6 +32,10 @@ $LD_LIBRARY_PATH
 - If `timing.mode` is `events`, read `timing.fallback_reason`. Do not compare that result with `staged` results.
 - Before a cross-vendor comparison, run `pytest -q tests/integration/test_cudnn_cuda.py -m cuda` on the target GPU. The deviceless tests do not exercise the gate or any plan.
 
+## NVIDIA runtime compilation
+
+The input-fill and synthetic kernels use NVIDIA Runtime Compilation (NVRTC). When NVRTC comes from a CUDA wheel, the tool loads the matching builtins library from the same directory. If compilation still reports a missing `libnvrtc-builtins` library, check that the NVRTC installation has the builtins library of the same major and minor release.
+
 ## What each profiling source needs
 
 `setup_env.py` prints this as a `Profiling sources:` block at the end of a run.

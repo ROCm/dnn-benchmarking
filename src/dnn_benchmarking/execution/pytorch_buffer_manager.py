@@ -45,6 +45,8 @@ class PyTorchCudaBufferManager:
     - Providing tensors for graph execution
     """
 
+    _logical_storage = True
+
     def __init__(
         self,
         tensor_infos: List[TensorInfo],
@@ -76,21 +78,14 @@ class PyTorchCudaBufferManager:
                     [tensor_info.value], dtype=dtype, device=self._device
                 )
                 continue
+            self._tensors[tensor_info.uid] = self._allocate_tensor(tensor_info, dtype)
 
-            if tensor_info.logical_strides:
-                tensor = torch.empty_strided(
-                    tensor_info.dims,
-                    tensor_info.logical_strides,
-                    dtype=dtype,
-                    device=self._device,
-                )
-            else:
-                tensor = torch.empty(
-                    tensor_info.dims,
-                    dtype=dtype,
-                    device=self._device,
-                )
-            self._tensors[tensor_info.uid] = tensor
+    def _allocate_tensor(self, info, dtype):
+        if info.logical_strides:
+            return torch.empty_strided(
+                info.dims, info.logical_strides, dtype=dtype, device=self._device
+            )
+        return torch.empty(info.dims, dtype=dtype, device=self._device)
 
     def load_input_data(self, input_data: Dict[int, np.ndarray] | InputSpec) -> None:
         """Copy pre-generated graph input data into CUDA tensors.
@@ -120,14 +115,14 @@ class PyTorchCudaBufferManager:
             if tensor is None:
                 continue
             source = torch.from_numpy(np.asarray(data))
-            if tuple(source.shape) != tuple(tensor.shape):
-                tensor.copy_(source)  # broadcast copy
-                continue
-            # A host-to-device copy_ that changes the dtype (float32 -> bfloat16
-            # or fp8) converts on the host first. Copying in blocks keeps that
-            # temporary at block size instead of the full tensor.
-            for index in iter_blocks(tuple(source.shape)):
-                tensor[index].copy_(source[index])
+            self._copy_logical_input(tensor_info, tensor, source)
+
+    def _copy_logical_input(self, info, tensor, source):
+        if tuple(source.shape) != tuple(tensor.shape):
+            tensor.copy_(source)
+            return
+        for index in iter_blocks(tuple(source.shape)):
+            tensor[index].copy_(source[index])
 
     def copy_inputs_from(self, source: "PyTorchCudaBufferManager") -> None:
         """Copy inputs from another buffer set with the same storage layout."""
@@ -158,7 +153,7 @@ class PyTorchCudaBufferManager:
                 backend,
                 write,
                 lambda uid: self._tensors[uid].data_ptr(),
-                logical=True,
+                logical=self._logical_storage,
                 view=self._tensors.__getitem__,
                 stream=stream,
             )
