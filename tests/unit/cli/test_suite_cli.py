@@ -26,9 +26,10 @@ from dnn_benchmarking.cli.main import main as cli_main
 from dnn_benchmarking.cli.parser import create_parser
 from dnn_benchmarking.common import pytorch_tuning
 from dnn_benchmarking.common.engine_ids import engine_name_id
+from dnn_benchmarking.common.exceptions import is_gpu_context_fault
 from dnn_benchmarking.common.work_dir import FRESH_STATE_PREFIX
 from dnn_benchmarking.config import SuiteConfig
-from dnn_benchmarking.execution import suite_runner
+from dnn_benchmarking.execution import suite_runner, tuned_cleanup
 from dnn_benchmarking.reporting import compare
 from dnn_benchmarking.reporting.reporter import Reporter
 from dnn_benchmarking.reporting.suite_results import (
@@ -164,6 +165,244 @@ def test_graph_exception_is_isolated_and_written(tmp_path, runtime) -> None:
     assert graphs[1]["status"] == "error" and graphs[1]["graph_id"] is None
     assert graphs[2]["status"] == "ok"
     assert doc["summary"]["graph_errors"] == 2
+
+
+_DEVICE_FAULTS = [
+    "CUDA_ERROR_MISALIGNED_ADDRESS",
+    "CUDA_ERROR_ILLEGAL_ADDRESS",
+    "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+    "CUDA_ERROR_LAUNCH_FAILED",
+    "CUDA_ERROR_HARDWARE_STACK_ERROR",
+    "CUDA_ERROR_ASSERT",
+    "CUDA_ERROR_ECC_UNCORRECTABLE",
+    "Sticky error detected",
+    "hipErrorIllegalAddress",
+    "hipErrorMisalignedAddress",
+    "hipErrorLaunchFailure",
+    "CUDA error: 716",
+    "cuDNN execution failed: CUDA status 700",
+    "CUDA error: device-side assert triggered",
+]
+
+
+@given(fault=st.sampled_from(_DEVICE_FAULTS), prefix=st.text(max_size=30))
+def test_sticky_fault_classification(fault, prefix):
+    assert is_gpu_context_fault(f"{prefix}\n{fault}")
+
+
+@given(
+    code=st.integers(min_value=0, max_value=999).filter(
+        lambda value: value not in {214, 700, 702, 710, 714, 715, 716, 717, 718, 719}
+    )
+)
+def test_other_cuda_status_codes_are_not_sticky(code):
+    assert not is_gpu_context_fault(f"CUDA error: {code}")
+
+
+@given(n=st.integers(min_value=1, max_value=10), data=st.data())
+def test_sticky_fault_preserves_graph_prefix(n, data):
+    fault_index = data.draw(st.integers(min_value=0, max_value=n - 1))
+    seen = []
+    with tempfile.TemporaryDirectory() as directory:
+        paths = _graphs(Path(directory), n)
+        output = Path(directory) / "results.json"
+        items = []
+        for index, path in enumerate(paths):
+
+            def run(index=index, path=path):
+                seen.append(path.stem)
+                if index == fault_index:
+                    return _graph(
+                        path,
+                        [
+                            _passed(),
+                            ProviderEngineResult.error_row(
+                                "cudnn", None, "CUDA error: 716"
+                            ),
+                        ],
+                    )
+                return _graph(path, [_passed()])
+
+            items.append((path.stem, run))
+        reporter = Reporter(output=io.StringIO())
+        config = SuiteConfig.from_namespace(_args())
+        code = suite_runner_cli._run_items(items, n, config, output, reporter, [], {})
+        doc = json.loads(output.read_text())
+    expected = [path.stem for path in paths[: fault_index + 1]]
+    assert code != 0
+    assert seen == expected
+    assert [graph["graph_name"] for graph in doc["graphs"]] == expected
+    assert doc["run"]["complete"] is False
+    assert doc["graphs"][-1]["results"][0]["verdict"] == "passed"
+    assert doc["graphs"][-1]["results"][1]["status"] == "error"
+
+
+@pytest.mark.parametrize("kind", ["graph", "row", "correctness"])
+def test_recorded_device_fault_stops_suite(tmp_path, runtime, kind):
+    paths = _graphs(tmp_path, 3)
+    output = tmp_path / "results.json"
+    seen = []
+    fault = "CUDA_ERROR_ILLEGAL_ADDRESS"
+
+    def run(path):
+        seen.append(path)
+        if path != paths[1]:
+            return _graph(path, [_passed()])
+        result = _graph(path, [_passed()])
+        if kind == "graph":
+            result.error = fault
+        elif kind == "row":
+            result.results.append(ProviderEngineResult.error_row("cudnn", None, fault))
+        else:
+            result.results[0].ootb.correctness.error_message = fault
+        return result
+
+    runtime(run)
+    code, text = _run(_args("-o", str(output)), paths)
+    doc = json.loads(output.read_text())
+    assert code != 0
+    assert seen == paths[:2]
+    assert [graph["graph_name"] for graph in doc["graphs"]] == ["g0", "g1"]
+    assert doc["run"]["complete"] is False
+    assert "g1" in text and fault in text
+
+
+@pytest.mark.parametrize(
+    "parent_fault",
+    [
+        None,
+        "CUDA error: unspecified launch failure",
+        "CUDA error: an illegal instruction was encountered",
+        "CUDA error: hardware stack error",
+        "CUDA error: the launch timed out and was terminated",
+    ],
+)
+def test_oracle_fault_stops_suite_only_if_parent_probe_fails(
+    tmp_path, runtime, monkeypatch, parent_fault
+):
+    paths = _graphs(tmp_path, 3)
+    output = tmp_path / "results.json"
+    child_fault = "CUDA error: an illegal memory access was encountered"
+
+    def synchronize():
+        if parent_fault:
+            raise RuntimeError(parent_fault)
+
+    cuda = types.SimpleNamespace(is_initialized=lambda: True, synchronize=synchronize)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(suite_runner_cli, "_loaded_hip_runtime", lambda: None)
+
+    def run(path):
+        row = _passed()
+        if path == paths[1]:
+            row.oracle_error = child_fault
+        return _graph(path, [row])
+
+    runtime(run)
+    code, text = _run(_args("-o", str(output)), paths)
+    doc = json.loads(output.read_text())
+    assert doc["graphs"][1]["results"][0]["oracle_error"] == child_fault
+    assert doc["run"]["complete"] is (parent_fault is None)
+    assert len(doc["graphs"]) == (3 if parent_fault is None else 2)
+    assert code == (0 if parent_fault is None else 1)
+    if parent_fault:
+        assert parent_fault in text
+        assert (
+            tuned_cleanup.dispatch_failure(f"dispatch: {parent_fault}") == parent_fault
+        )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["unsupported shape", "CUDA out of memory", "missing compiler"],
+)
+def test_recoverable_errors_continue_suite(tmp_path, runtime, monkeypatch, failure):
+    paths = _graphs(tmp_path, 3)
+    output = tmp_path / "results.json"
+    seen = []
+    monkeypatch.setattr(suite_runner_cli, "_probe_device_fault", lambda: None)
+
+    def run(path):
+        seen.append(path)
+        if path == paths[1]:
+            return _graph(
+                path, [ProviderEngineResult.error_row("cudnn", None, failure)]
+            )
+        return _graph(path, [_passed()])
+
+    runtime(run)
+    code, _ = _run(_args("-o", str(output)), paths)
+    doc = json.loads(output.read_text())
+    assert code == 1
+    assert seen == paths
+    assert len(doc["graphs"]) == 3 and doc["run"]["complete"] is True
+
+
+@pytest.mark.parametrize("fault", [None, "CUDA_ERROR_LAUNCH_FAILED"])
+def test_device_probe_after_graph_error(tmp_path, runtime, monkeypatch, fault):
+    paths = _graphs(tmp_path, 3)
+    output = tmp_path / "results.json"
+    seen = []
+    probes = []
+
+    def probe():
+        probes.append(True)
+        return fault
+
+    monkeypatch.setattr(suite_runner_cli, "_probe_device_fault", probe)
+
+    def run(path):
+        seen.append(path)
+        if path == paths[1]:
+            return _graph(
+                path, [ProviderEngineResult.error_row("cudnn", None, "failed")]
+            )
+        return _graph(path, [_passed()])
+
+    runtime(run)
+    code, _ = _run(_args("-o", str(output)), paths)
+    doc = json.loads(output.read_text())
+    assert code == 1
+    assert probes == [True]
+    assert seen == (paths[:2] if fault else paths)
+    assert doc["run"]["complete"] is (fault is None)
+
+
+def test_torch_probe_only_checks_initialized_context(monkeypatch):
+    calls = []
+    cuda = types.SimpleNamespace(
+        is_initialized=lambda: False,
+        synchronize=lambda: calls.append(True),
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    monkeypatch.setattr(suite_runner_cli, "_loaded_hip_runtime", lambda: None)
+    assert suite_runner_cli._probe_device_fault() is None
+    assert not calls
+    cuda.is_initialized = lambda: True
+
+    def synchronize():
+        raise RuntimeError("CUDA error: an illegal memory access was encountered")
+
+    cuda.synchronize = synchronize
+    assert "illegal memory access" in suite_runner_cli._probe_device_fault()
+
+
+def test_hip_probe_checks_active_context(monkeypatch):
+    calls = []
+
+    class Hip:
+        def hipCtxGetCurrent(self, pointer):
+            pointer._obj.value = 1
+            return 0
+
+        def hipDeviceSynchronize(self):
+            calls.append(True)
+            return 716
+
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    monkeypatch.setattr(suite_runner_cli, "_loaded_hip_runtime", lambda: Hip())
+    assert "716" in suite_runner_cli._probe_device_fault()
+    assert calls == [True]
 
 
 def test_intermediate_write_is_a_loadable_partial_file(

@@ -135,6 +135,7 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 
 - `ootb` is the first heuristic plan that builds. `oracle` is the tuning winner from the Frontend's ranked plan list, not from every engine knob combination.
 - Tuning takes five timed samples per candidate. With a reference, the fastest candidate that passes validation wins. The winner is then timed with the full timing policy.
+- The suite reuses one tuned cuDNN process while its environment stays the same. Each request creates its own handle and plans.
 - Operations and attributes that cuDNN cannot map are skipped: for example resampling, variance-based batch normalization, and ragged layouts.
 - Check `timing.mode` before you compare results. See [methodology.md#what-kernel_med-measures](methodology.md#what-kernel_med-measures).
 
@@ -165,6 +166,8 @@ The CLI overwrites these environment variables so that the baseline is not handi
 | `PYTORCH_TUNABLEOP_ENABLED=0`, `PYTORCH_TUNABLEOP_TUNING=0` | An inherited value could tune the OOTB row. |
 
 With `--oracle`, each PyTorch row also gets a tuned run: exhaustive MIOpen conv search and TunableOp GEMM tuning. The tool does not validate its outputs. The tool does not set `MIOPEN_FIND_MODE` or `MIOPEN_FIND_ENFORCE`, because hipDNN reads them too. Results record both.
+
+With kept state, CUDA PyTorch reuses a tuned process. ROCm PyTorch, and any run with `--fresh-state`, starts a fresh tuned process for each graph.
 
 ## rocKE runtime
 
@@ -299,7 +302,7 @@ Rules:
 - Every other run uses `ootb/`. This includes `--fast` and the OOTB plans of `--oracle`. No tuned run writes to `ootb/`, so no tuned ranking can change its kernel selection.
 - Later commands reuse saved hipDNN rankings and MIOpen find results. Explicit MIOpen Find settings get their own `find-<hash>` subdirectory.
 - When hipDNN runs with PyTorch timing or validation, PyTorch runs in a separate worker process on its own state.
-- `--fresh-state` gives the suite process, the PyTorch worker, and each tuned child their own empty state in the system temp directory. The tool removes each at process exit. Use it for cold first-run numbers (`first_call_ms`, wall time). Recorded as `run.config.fresh_state`.
+- `--fresh-state` gives the suite process, the PyTorch worker, and each tuned hipDNN or PyTorch row their own empty state in the system temp directory. Tuned cuDNN searches again for each row. The tool removes each temporary state when its process exits. Use it for cold first-run numbers (`first_call_ms`, wall time). Recorded as `run.config.fresh_state`.
 - A profiling child runs on the timed row's state and creates none.
 - Selection state replaces inherited `HIPDNN_CACHE_DIR` and `MIOPEN_USER_DB_PATH`. Compile caches fill only unset variables. They replace inherited values when `--benchmark-work-dir` is given.
 - An unwritable work directory exits 2.
@@ -361,7 +364,7 @@ Requirements and limits:
 - An untimed OOTB build runs before the timed one on every run. The first build in a process pays provider setup and cold-cache reads.
 - Tuned runs reuse rankings and MIOpen finds. For a from-scratch search, use `--fresh-state`.
 - `--autotune` or a true `HIPDNN_FORCE_BENCHMARKING` would also tune the OOTB plan, so `--oracle` rejects both.
-- `--oracle-timeout` bounds each child. A timeout or crash sets `oracle_error` and keeps the row.
+- `--oracle-timeout` bounds each request. A timeout or crash sets `oracle_error`, keeps the row, and discards the worker.
 - `environment.selection_env` records relevant variables.
 - Validation shares GPU references between processes through IPC on Linux. `DNN_BENCH_DISABLE_GPU_IPC=1` uses files instead.
 
@@ -384,6 +387,7 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 ## Validation
 
 - `--validate {none,pytorch}`. `pytorch` adds a timed `reference` row, except for Philox forward.
+- The PyTorch reference supports MoE grouped matrix multiplication: forward (`NONE`, `GATHER`, `SCATTER` routing), data gradient and weight gradient. `first_token_offset_tensor_uid` selects the active rows.
 - `--rtol` and `--atol` are dtype-aware. Giving one sets both.
 - The timed `reference` row uses the `--pytorch-sdpa-backend` backend.
 - Output grading always uses a separate MATH SDPA pass. MATH can exhaust device memory on large graphs.
@@ -509,12 +513,14 @@ The tool checks the output path before the first graph. It writes at most every 
 
 After Ctrl-C or SIGTERM, the file holds completed graphs with `run.complete = false`. On Linux, a run that does not finish the last write 30 s after SIGTERM (for example, blocked in a hung GPU kernel) exits 143 without that write. The file then holds the last periodic write.
 
+An unrecoverable fault in the suite's GPU context stops the suite. The final file includes that graph and has `run.complete = false`, and the diagnostic names the graph and fault. A tuned child fault alone sets `oracle_error`; the suite stops only if the parent context check also finds an unrecoverable fault.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | All engine rows ran. No engine row failed validation. All rows skipped also exits 0. |
-| 1 | Engine row error, graph error, failed final write (failed periodic write alone does not count), no graph files, no graph matches `--tag`, unreadable tarball, graph store listing or read failure, runtime unavailable at startup (hipDNN, PyTorch, rocKE, reference provider). |
+| 1 | Engine row error, graph error, unrecoverable GPU context fault, failed final write (failed periodic write alone does not count), no graph files, no graph matches `--tag`, unreadable tarball, graph store listing or read failure, runtime unavailable at startup (hipDNN, PyTorch, rocKE, reference provider). |
 | 2 | Usage error: bad flag, `--tag` without `KEY=VALUE`, store URL without bucket, bad config, option unsupported by the runtime, unknown `--engine` or `--knob`, wrong `--knob` type, bad `--knob-candidates` file, unwritable output or `--profiling-output-dir`, missing profiler tool. A fatal `--knob` can fail mid-run. The `-o` file then holds the finished graphs with `run.complete = false`. |
 | 3 | At least one engine row failed validation. |
 | 130 | SIGINT |

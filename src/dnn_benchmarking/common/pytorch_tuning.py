@@ -69,7 +69,9 @@ def apply_pytorch_environment(
     return dict(target), replaced
 
 
-def tuned_subprocess_env(state_dir: str, tuned: SelectionState) -> Dict[str, str]:
+def tuned_subprocess_env(
+    state_dir: str, tuned: SelectionState, *, env: Dict[str, str] | None = None
+) -> Dict[str, str]:
     """Return the environment for the isolated tuned-PyTorch child process.
 
     TunableOp tunes GEMMs on first use, into a results file in ``state_dir``
@@ -77,7 +79,7 @@ def tuned_subprocess_env(state_dir: str, tuned: SelectionState) -> Dict[str, str
     selection state for PyTorch. Set the state before the child imports torch.
     These settings override inherited values.
     """
-    env = profiler_child_env()
+    env = profiler_child_env() if env is None else dict(env)
     env.update(
         {
             "PYTORCH_TUNABLEOP_ENABLED": "1",
