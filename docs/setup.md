@@ -1,6 +1,6 @@
 # Setup
 
-`setup_env.py` creates a venv, installs PyTorch, builds hipDNN and provider plugins, and installs `dnn-benchmarking`. Run `python3 setup_env.py --help` for all options.
+`setup_env.py` creates a venv, installs PyTorch, reuses or builds hipDNN and provider plugins, and installs `dnn-benchmarking`. Run `python3 setup_env.py --help` for all options.
 
 - **Prerequisites:** Python 3.12+; source builds require `cmake >= 3.26` and `ninja` on `PATH`.
 - **Quick setup (ROCm):** Default `--mode rocm` uses PyTorch's bundled ROCm SDK (no system ROCm required).
@@ -20,6 +20,8 @@ dnn-benchmark -g graphs/sample_conv_fwd.json
 - `--reuse-artifacts` keeps an existing venv, PyTorch, and `hipdnn_frontend` (checks package presence only, does not import it) and reinstalls `dnn-benchmarking`. Rejects a fresh workspace, `--clean`, or a mismatched PyTorch build or source flag before modifying the workspace.
 - Workspace selection order: `--workspace` -> `$DNN_BENCH_WORKSPACE` -> writable `/workspace` (Linux) -> `.workspace`.
 - Linux venv activation exports `ROCM_PATH`, `LD_LIBRARY_PATH` (`$ROCM_PATH/lib` then toolchain `lib`), `DNN_BENCH_WORKSPACE`, `PYTHONPYCACHEPREFIX`, and `AITER_JIT_DIR`. Engine plugins load from `$ROCM_PATH/lib/hipdnn_plugins/engines/`.
+- Setup reuses the prebuilt hipDNN, MIOpen, and hipBLASLt binaries in the ROCm SDK prefix when they are present and match the pinned `rocm-libraries` commit. It then builds only `hip-kernel-provider` (skipped on Windows when all plugins are prebuilt).
+- `--build-from-source` builds hipDNN and every provider from source. `--rocm-libraries-ref` implies it. It cannot be combined with `--reuse-artifacts`.
 
 ## Installation modes
 
