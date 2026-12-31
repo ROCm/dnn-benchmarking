@@ -301,6 +301,7 @@ def test_backward_uses_supplied_inputs_and_rotates_gradients(
         assert kw["softmax_scale"] == 0.125 and kw["deterministic"]
         if name == "auto":
             assert kw["causal"] and kw["use_flydsl"]
+            assert kw["rng_state"].shape == (2,)
             dq, dk, dv = grads
         else:
             assert kw["is_causal"]

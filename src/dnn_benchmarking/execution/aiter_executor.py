@@ -271,6 +271,8 @@ def _backward_launch(
     # default. The dispatcher writes the supplied gradients and returns delta.
     if backend.name == "auto":
         use_flydsl = mha._use_dense_flydsl()
+        # The gfx950 assembly kernel reads this pointer even without dropout.
+        rng_state = q.new_empty((2,), dtype=torch.int64)
         return lambda: mha._flash_attn_backward(
             do,
             q,
@@ -290,6 +292,7 @@ def _backward_launch(
             bias=None,
             alibi_slopes=None,
             deterministic=True,
+            rng_state=rng_state,
             use_flydsl=use_flydsl,
         )
     if backend.name == "ck":
