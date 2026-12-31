@@ -42,8 +42,20 @@ class CudnnExecutor:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self._stream = torch.cuda.Stream(device=self.device)
         frontend.set_stream(handle, self._stream.cuda_stream)
-        self.graph = translate(graph_json, frontend, handle, tensor_infos)
         self._ragged = any(info.is_ragged for info in tensor_infos)
+        fp8_defaults = {}
+        self.graph = translate(
+            graph_json, frontend, handle, tensor_infos, fp8_defaults=fp8_defaults
+        )
+        self._fp8_scales = {}
+        if fp8_defaults:
+            with torch.cuda.stream(self._stream):
+                self._fp8_scales = {
+                    uid: torch.full(
+                        (1, 1, 1, 1), value, dtype=torch.float32, device=self.device
+                    )
+                    for uid, value in fp8_defaults.items()
+                }
         self._policy = policy
         self._scalars = {
             t["uid"]: t["value"]
@@ -104,7 +116,7 @@ class CudnnExecutor:
     def _bind(self, tensors):
         # Use the actual host address for pass-by-value tensors. The bound
         # torch tensors stay alive for all launches (including the host scalars).
-        return {
+        bound = {
             uid: (
                 self._torch.tensor(
                     [self._scalars[uid]], dtype=t.dtype, device="cpu"
@@ -114,6 +126,8 @@ class CudnnExecutor:
             )
             for uid, t in tensors.items()
         }
+        bound.update(self._fp8_scales)
+        return bound
 
     def _allocate_workspace(self, size):
         return (
