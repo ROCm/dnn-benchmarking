@@ -141,6 +141,7 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 ## PyTorch runtime
 
 - `--runtime pytorch` runs the whole graph through PyTorch on ROCm or CUDA.
+- Use `--pytorch-stock-env` in a fresh process for default PyTorch dispatch without the two layout and experimental overrides below. Unset both variables first. TunableOp stays disabled. Do not combine this with `--oracle`, a forced backend or a Flash library preference.
 - `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}`, default `default`.
   - A non-default value is strict. The run fails if that backend cannot run the graph.
   - GQA/MQA `enable_gqa` applies to `default` and `flash` only. Other backends expand K/V once before timing.
@@ -152,7 +153,11 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 
 ### Dispatch record
 
-hipDNN, cuDNN, and PyTorch rows record their GPU kernel names in `ootb.dispatch` and `oracle.dispatch`. PyTorch rows also record the SDPA backend. `--pytorch-dispatch` has no effect. See [methodology.md#dispatch-record](methodology.md#dispatch-record).
+hipDNN, cuDNN, AITER and PyTorch rows record GPU kernel names in `ootb.dispatch` and, where applicable, `oracle.dispatch`. PyTorch rows also record the SDPA backend. A library preference is not proof of dispatch. `--pytorch-dispatch` has no effect. See [methodology.md#dispatch-record](methodology.md#dispatch-record).
+
+Use `--runtime hipdnn --hipdnn-default` to time one unforced plan and record the selected engine after build. Do not combine this with engine filters, knobs, tuning, `--oracle` or `--fast`. Without the flag, the tool still benchmarks individual engines.
+
+Use `--raw-samples` to retain device and host samples in launch order. Compare staged device spans with the same cache policy. Exclude first-call time, build time and validation. Check `timed_work_notes` and the kernel list before interpreting a span as attention alone. An empty note list does not prove that only one kernel ran.
 
 ### PyTorch kernel selection
 
@@ -221,7 +226,11 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ --tag source=rocke --
 
 ## AITER runtime
 
-`--runtime aiter` launches AITER SDPA forward kernels without hipDNN and without PyTorch SDPA dispatch. The rows use the same inputs, timed loop, FLOP count, and result schema as hipDNN rows. AITER comes from the `aiter` submodule, at its pinned commit.
+`--runtime aiter` launches AITER SDPA without hipDNN or PyTorch SDPA dispatch. AITER comes from the pinned `aiter` submodule.
+
+Dense training uses `aiter:auto` and `aiter:ck` only. It requires packed BSHD data, packed float32 statistics and CK-compatible head sizes. Forward returns output and log-sum-exp. Backward consumes the graph's saved output, statistics and output gradient without timing a forward pass. The dispatcher or CK can still allocate scratch, clear accumulators or reduce gradients. These are API spans, not isolated kernel timings. AITER's CK is not an independent upstream FlashAttention build.
+
+The table describes inference forward.
 
 Rows per graph (`runtime = "aiter"`; the row name is also `engine.id`):
 

@@ -11,8 +11,8 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from dnn_benchmarking.execution import pytorch_ops
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
+from dnn_benchmarking.execution import pytorch_ops
 
 _SEQ_LENS = ("seq_len_q_tensor_uid", "seq_len_kv_tensor_uid")
 
@@ -1619,11 +1619,12 @@ class TestPyTorchOpsNewHandlers:
         )
 
         backward = sdpa._prepare_fused_backward(
-            q, k, v, o, stats, None, False, 0.125, rep, rep, False
+            q, k, v, o, do, stats, None, False, 0.125, rep, rep, False
         )
         expected_rep = rep if fallback else 1
         assert (backward.rep_k, backward.rep_v) == (expected_rep, expected_rep)
-        dq, dk, dv = backward.call(do)
+        with patch.object(torch.nn.functional, "pad", side_effect=AssertionError):
+            dq, dk, dv = backward.call()
         torch.testing.assert_close(dq, q + 10)
         torch.testing.assert_close(
             sdpa._sum_head_groups(dk, backward.rep_k), (k + 20) * expected_rep
@@ -4646,6 +4647,7 @@ class TestSdpaTimedRegion:
             pytorch_ops.compile_graph(self._graph(stats=True)).execute(replay)
 
         assert bool(replay.notes) is noted
+        assert "stats_recomputed" in replay.timed_work_notes
 
 
 class TestDefaultSdpaAvoidsMath:

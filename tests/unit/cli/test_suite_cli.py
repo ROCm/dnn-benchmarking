@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Callable, List
 
 import pytest
-from hypothesis import given, strategies as st
+from hypothesis import given
+from hypothesis import strategies as st
 
 from dnn_benchmarking.cli import internal_profiling, runtimes, suite_runner_cli
 from dnn_benchmarking.cli.config_file import apply_config_file
@@ -1387,9 +1388,17 @@ def test_final_write_survives_a_second_signal(
     assert all(signal.getsignal(s) is _sentinel_handler for s in _SIGNALS)
 
 
-def test_oracle_rejects_forced_hipdnn_baseline_tuning(tmp_path, monkeypatch):
+def test_hipdnn_default_records_unforced_selection():
+    config = SuiteConfig.from_namespace(_args("--hipdnn-default"))
+    recorded = suite_runner_cli._run_config(config)
+    assert recorded["hipdnn_default"] is True
+    assert recorded["engine_filter"] is None
+
+
+@pytest.mark.parametrize("flag", ["--oracle", "--hipdnn-default"])
+def test_rejects_forced_hipdnn_baseline_tuning(tmp_path, monkeypatch, flag):
     monkeypatch.setenv("HIPDNN_FORCE_BENCHMARKING", "1")
-    code, text = _run(_args("--oracle"), _graphs(tmp_path, 1))
+    code, text = _run(_args(flag), _graphs(tmp_path, 1))
     assert code == 2
     assert "HIPDNN_FORCE_BENCHMARKING" in text
 

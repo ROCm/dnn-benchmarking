@@ -46,6 +46,7 @@ class RuntimeName(str, Enum):
 RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     RuntimeName.HIPDNN: frozenset(
         {
+            "--hipdnn-default",
             "--engine",
             "--exclude-engine",
             "--knob",
@@ -478,6 +479,8 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
+    raw_samples: bool = False
+    pytorch_stock_env: bool = False
     #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
@@ -525,6 +528,7 @@ class SuiteConfig:
     aiter_rows: AiterRows = field(init=False)
     synthetic_op: Tuple[str, ...] = ()
     synthetic_size: Tuple[str, ...] = ()
+    hipdnn_default: bool = False
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "SuiteConfig":
@@ -551,6 +555,7 @@ class SuiteConfig:
             timing_block=args.timing_block,
             seed=args.seed,
             input_recipe=getattr(args, "input_recipe", "centered"),
+            hipdnn_default=getattr(args, "hipdnn_default", False),
             engine_filter=args.engine,
             excluded_engines=getattr(args, "exclude_engine", None),
             knobs=getattr(args, "knob", None),
@@ -586,6 +591,8 @@ class SuiteConfig:
                 str(args.benchmark_work_dir) if args.benchmark_work_dir else None
             ),
             fresh_state=args.fresh_state,
+            raw_samples=args.raw_samples,
+            pytorch_stock_env=args.pytorch_stock_env,
             oracle_timeout_s=args.oracle_timeout,
             fast=args.fast,
             stall_gate=args.stall_gate,
@@ -611,6 +618,19 @@ class SuiteConfig:
             stall_gate=self.stall_gate,
             rotate_buffers=self.rotate_buffers,
         )
+        if self.hipdnn_default:
+            for flag, active in (
+                ("--engine", self.engine_filter is not None),
+                ("--exclude-engine", self.excluded_engines),
+                ("--knob", self.knobs or self.engine_knobs),
+                ("--sweep-knobs", self.sweep_knobs),
+                ("--knob-candidates", self.knob_candidates),
+                ("--autotune", self.autotune),
+                ("--oracle", self.oracle),
+                ("--fast", self.fast),
+            ):
+                if active:
+                    raise ValueError(f"--hipdnn-default cannot be combined with {flag}")
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
         if self.excluded_engines is not None:
@@ -643,6 +663,16 @@ class SuiteConfig:
         except ValueError as e:
             raise ValueError(f"--runtime {e}") from e
         self.runtime = self.runtimes[0]
+        if self.pytorch_stock_env and (
+            self.pytorch_rocm_fa_library is not None
+            or self.pytorch_sdpa_backend != PyTorchSdpaBackendName.DEFAULT
+            or self.oracle
+            or RuntimeName.PYTORCH not in self.runtimes
+        ):
+            raise ValueError(
+                "--pytorch-stock-env requires the pytorch runtime with default "
+                "dispatch, no FA library override and no --oracle"
+            )
         if RuntimeName.SYNTHETIC in self.runtimes:
             if len(self.runtimes) != 1:
                 raise ValueError(
@@ -704,6 +734,7 @@ class SuiteConfig:
         if self.knob_candidates is not None and not self.sweep_knobs:
             raise ValueError("--knob-candidates requires --sweep-knobs")
         runtime_options = [
+            ("--hipdnn-default", self.hipdnn_default),
             ("--engine", self.engine_filter is not None),
             ("--exclude-engine", bool(self.excluded_engines)),
             ("--knob", bool(self.knobs)),

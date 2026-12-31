@@ -166,17 +166,31 @@ def _with_keys(d: Optional[Dict[str, Any]], keys: tuple) -> Dict[str, Any]:
     return {**dict.fromkeys(keys), **(d or {})}
 
 
-#: Significant digits kept for every float in a result file. Six resolve
+#: Significant digits kept for summary floats in a result file. Six resolve
 #: 0.1 ns on a 100 us kernel, well below timer and run-to-run noise.
 FLOAT_DIGITS = 6
 
 
+def _finite_samples(samples):
+    """Keep raw precision and reuse the list unless a non-finite value needs null."""
+    if all(v is None or math.isfinite(v) for v in samples):
+        return samples
+    return [v if v is None or math.isfinite(v) else None for v in samples]
+
+
 def _finite(obj: Any) -> Any:
-    """Round floats to FLOAT_DIGITS and map NaN/inf to None, recursively."""
+    """Round summary floats and map NaN/inf to None, recursively."""
     if isinstance(obj, float):
         return float(f"{obj:.{FLOAT_DIGITS}g}") if math.isfinite(obj) else None
     if isinstance(obj, dict):
-        return {k: _finite(v) for k, v in obj.items()}
+        return {
+            k: (
+                _finite_samples(v)
+                if k == "samples_ms" and isinstance(v, (list, tuple))
+                else _finite(v)
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, (list, tuple)):
         return [_finite(v) for v in obj]
     return obj
@@ -689,7 +703,7 @@ class SuiteResult:
         }
 
     def to_json(self, compact: bool = False) -> str:
-        """Serialize to strict JSON: NaN/inf become null, floats are rounded.
+        """Serialize to strict JSON: NaN/inf become null, summary floats are rounded.
 
         Indented by one space; ``compact`` drops all whitespace.
         """

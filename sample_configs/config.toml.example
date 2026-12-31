@@ -30,6 +30,9 @@ seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
 runtime = "hipdnn"
+hipdnn_default = false
+raw_samples = false
+pytorch_stock_env = false
 exclude_engine = []
 # Case-sensitive glob example: exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
 

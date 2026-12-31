@@ -23,8 +23,8 @@ import pytest
 
 import dnn_benchmarking.execution.executor as executor_module
 import dnn_benchmarking.execution.timing as timing_module
-from dnn_benchmarking.config.benchmark_config import TimingPolicy
 from dnn_benchmarking.common.exceptions import ExecutionError, UnsupportedGraphError
+from dnn_benchmarking.config.benchmark_config import TimingPolicy
 from dnn_benchmarking.reporting.suite_results import engine_id_hex
 
 
@@ -199,11 +199,28 @@ def test_prepare_discovery_uses_heuristic_plan_creation():
     """With no forced engine, prepare uses the heuristic create_execution_plans
     path."""
     executor = _executor()
-    graph = _StubGraph(ranked=[111, 222], selected=111)
-    with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
+    graph = _StubGraph(ranked=[111, 222], selected=222)
+    fake = _fake_module(graph)
+    fake.BehaviorNote = types.SimpleNamespace(SUPPORTS_GRAPH_CAPTURE="capture")
+    graph.get_behavior_notes_for_engine = lambda eid: ["capture"] if eid == 111 else []
+    with patch.dict(sys.modules, {"hipdnn_frontend": fake}):
         executor.prepare(handle=object(), engine_id=None)
-    assert graph.plans_created is True  # heuristic path taken
+        assert executor.active_engine_id == 222
+        assert (
+            executor._graph_capture_unavailable_reason()
+            == executor_module.GRAPH_CAPTURE_NOT_ADVERTISED
+        )
+    assert graph.plans_created and graph.plans_built
     assert graph.hard_engine_id is None  # hard selection not used
+
+
+def test_default_plan_never_substitutes_ranked_id_for_missing_identity():
+    executor = _executor()
+    graph = _StubGraph(ranked=[111], selected=None)
+    with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
+        executor.prepare(handle=object())
+        with pytest.raises(ExecutionError, match="identify active hipDNN engine"):
+            _ = executor.active_engine_id
 
 
 def test_graph_data_types_reach_the_hipdnn_setters():

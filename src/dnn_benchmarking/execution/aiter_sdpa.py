@@ -1,7 +1,10 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Select the AITER kernels that run one SDPA forward graph (``--runtime aiter``).
+"""Select the AITER kernels that run one SDPA graph (``--runtime aiter``).
+
+Training rows use only auto and CK. Backward uses ``_flash_attn_backward``
+and ``_mha_bwd_ck`` respectively, with the graph's forward results.
 
 Each graph gets one row for AITER's own dispatch (``aiter.flash_attn_func``)
 when that dispatch has a kernel for the graph, and one row for each AITER
@@ -37,6 +40,7 @@ This module needs neither torch nor AITER at import time.
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
+
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.tensor_info import TensorInfo
 from .sdpa_graph import DenseSdpa, dense_sdpa
@@ -94,7 +98,7 @@ class AiterDevice:
 def aiter_problem(
     graph_json: Dict[str, Any], tensor_infos: List[TensorInfo]
 ) -> DenseSdpa:
-    """Read the SDPA forward problem that AITER kernels can run.
+    """Read the SDPA problem that AITER kernels can run.
 
     AITER aligns a causal mask to the bottom right, as flash-attention does.
     A top-left causal mask is the same mask only when ``seqlen_q ==
@@ -103,7 +107,24 @@ def aiter_problem(
     Raises:
         UnsupportedGraphError: AITER kernels cannot run the graph.
     """
-    problem = dense_sdpa(graph_json, tensor_infos, "AITER")
+    problem = dense_sdpa(graph_json, tensor_infos, "AITER", allow_training=True)
+    if problem.stats_uid is not None:
+        if (
+            min(
+                problem.batch,
+                problem.num_query_heads,
+                problem.seqlen_q,
+                problem.seqlen_kv,
+                problem.head_size_qk,
+                problem.head_size_v,
+            )
+            <= 0
+        ):
+            raise UnsupportedGraphError("AITER training needs positive dimensions")
+        if problem.bottom_right and problem.seqlen_q > problem.seqlen_kv:
+            raise UnsupportedGraphError(
+                "AITER training cannot match fully masked row stats"
+            )
     if problem.causal and problem.seqlen_q != problem.seqlen_kv:
         raise UnsupportedGraphError(
             "AITER aligns causal masks to the bottom right; a top-left causal "
@@ -317,6 +338,9 @@ def backend_rows(
             f"AITER runtime runs on {', '.join(AITER_ARCHES)}, not {device.arch}"
         )
     candidates = _BACKENDS[:1] if auto_only else _BACKENDS
+    if problem.stats_uid is not None:
+        # No padding or slicing of training inputs or gradients in timed calls.
+        candidates = candidates[:2] if _ck_runs(problem, device) else ()
     rows = []
     for name, runs in candidates:
         if runs(problem, device):

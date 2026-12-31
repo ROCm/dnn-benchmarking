@@ -4,6 +4,7 @@
 """Benchmark statistics calculation."""
 
 import math
+import os
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -14,8 +15,7 @@ import numpy as np
 class BenchmarkStats:
     """Summary statistics of one timing sample set (milliseconds).
 
-    No field has a default: a partially built instance must fail loudly
-    rather than report a silent ``0.0``.
+    All summary fields are required. Raw samples are opt-in.
 
     Attributes:
         n: Number of samples.
@@ -28,6 +28,8 @@ class BenchmarkStats:
         p75_ms: 75th percentile.
         p95_ms: 95th percentile (console only; meaningful for n >= 20).
         max_ms: Maximum.
+        samples_ms: Original measurement order, one value per timed sample
+            (per-launch averages in block mode). Treat as read-only.
     """
 
     n: int
@@ -39,6 +41,7 @@ class BenchmarkStats:
     p75_ms: float
     p95_ms: float
     max_ms: float
+    samples_ms: Optional[Sequence[float]] = None
 
     @classmethod
     def from_timings(cls, timings: Sequence[float]) -> "BenchmarkStats":
@@ -64,6 +67,7 @@ class BenchmarkStats:
             p75_ms=p75,
             p95_ms=p95,
             max_ms=float(arr.max()),
+            samples_ms=timings if os.getenv("DNN_BENCH_RAW_SAMPLES") == "1" else None,
         )
 
     @property
@@ -78,8 +82,11 @@ class BenchmarkStats:
     SERIALIZED = ("p25_ms", "median_ms", "p75_ms")
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert to a JSON-ready dict of :attr:`SERIALIZED` keys."""
-        return {k: getattr(self, k) for k in self.SERIALIZED}
+        """Serialize the quartiles and any retained samples."""
+        result = {k: getattr(self, k) for k in self.SERIALIZED}
+        if self.samples_ms is not None:
+            result["samples_ms"] = self.samples_ms
+        return result
 
 
 # Heuristic thresholds. NOISY_IQR: quiet MI210 runs show IQR 1-2 % of the

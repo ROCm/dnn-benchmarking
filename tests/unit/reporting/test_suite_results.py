@@ -219,6 +219,35 @@ def _sample_suite(complete=True) -> SuiteResult:
 
 
 class TestWriteLoad:
+    @pytest.mark.parametrize("flag", [None, "0", "true", "1"])
+    def test_raw_samples_preserve_plan_and_launch_order(self, monkeypatch, flag):
+        if flag is None:
+            monkeypatch.delenv("DNN_BENCH_RAW_SAMPLES", raising=False)
+        else:
+            monkeypatch.setenv("DNN_BENCH_RAW_SAMPLES", flag)
+        row = _tuned_row(ootb=(3.123456789, 1.0, 2.0), tuned=(2.0, 0.5, 1.0))
+        row.ootb.host_stats = _kernel(0.1, 0.3, 0.2)
+        row.oracle.host_stats = _kernel(0.2, 0.1, 0.3)
+        suite = _suite([GraphResult("g", "g.json", [row], engine_ids=[1])])
+        result = json.loads(suite.to_json())["graphs"][0]["results"][0]
+        for plan, kernel, host in [
+            ("ootb", [3.123456789, 1.0, 2.0], [0.1, 0.3, 0.2]),
+            ("oracle", [2.0, 0.5, 1.0], [0.2, 0.1, 0.3]),
+        ]:
+            for key, expected in [("kernel", kernel), ("host", host)]:
+                stats = result[plan][key]
+                if flag == "1":
+                    assert stats["samples_ms"] == expected
+                else:
+                    assert "samples_ms" not in stats
+
+    def test_nonfinite_raw_sample_keeps_its_position(self, monkeypatch):
+        monkeypatch.setenv("DNN_BENCH_RAW_SAMPLES", "1")
+        row = _tuned_row(ootb=(3.123456789, float("nan"), 2.0))
+        suite = _suite([GraphResult("g", "g.json", [row], engine_ids=[1])])
+        result = json.loads(suite.to_json(compact=True))["graphs"][0]["results"][0]
+        assert result["ootb"]["kernel"]["samples_ms"] == [3.123456789, None, 2.0]
+
     def test_round_trip(self, tmp_path) -> None:
         suite = _sample_suite()
         path = tmp_path / "out" / "r.json"

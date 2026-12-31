@@ -79,6 +79,9 @@ the keys below.
 | `benchmark_work_dir` | string or null | The work directory. For `synthetic`, `null` when no explicit directory enables the cache. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
 | `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
+| `hipdnn_default` | bool | `true` for unforced hipDNN selection. Absent means false. |
+| `pytorch_stock_env` | bool | `true` when the tool leaves the experimental AOTriton and NHWC switches unset. Absent means false. |
+| `raw_samples` | bool | `true` when `kernel.samples_ms` and `host.samples_ms` retain samples in measurement order. Absent means false. Each entry is milliseconds per launch, or `null` for a non-finite sample. |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
 | `pytorch_dispatch` | bool or null | `true` when PyTorch runs as a runtime or reference provider. `null` otherwise. Older files can use `false` or omit this key. |

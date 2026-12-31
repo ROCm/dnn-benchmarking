@@ -1,18 +1,18 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""Read one dense SDPA forward graph for a runtime that launches kernels directly.
+"""Read one dense SDPA graph for a runtime that launches kernels directly.
 
 The rocKE and AITER runtimes launch attention kernels on the graph tensors
 without hipDNN. Both accept the same graph form: one ``SdpaAttributes`` node,
 fp16 or bf16 Q/K/V/O in packed BSHD memory, and a mask that is either absent
-or causal. Each runtime adds its own limits on top of :func:`dense_sdpa`.
+or causal. AITER also accepts training forward and backward with packed stats.
 
 This module needs neither torch nor a kernel library at import time.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.tensor_info import TensorInfo
@@ -43,7 +43,6 @@ _UNSUPPORTED_INPUTS = (
     "scale_o_tensor_uid",
 )
 _UNSUPPORTED_OUTPUTS = (
-    "stats_tensor_uid",
     "max_tensor_uid",
     "sum_exp_tensor_uid",
     "rng_dump_tensor_uid",
@@ -54,7 +53,7 @@ _UNSUPPORTED_OUTPUTS = (
 
 @dataclass(frozen=True)
 class DenseSdpa:
-    """One dense SDPA forward problem read from a graph.
+    """One dense SDPA problem read from a graph.
 
     Q is ``[batch, num_query_heads, seqlen_q, head_size_qk]``, K is
     ``[batch, num_kv_heads, seqlen_kv, head_size_qk]``, V is
@@ -81,6 +80,11 @@ class DenseSdpa:
     k_uid: int
     v_uid: int
     o_uid: int
+    stats_uid: Optional[int] = None
+    do_uid: Optional[int] = None
+    dq_uid: Optional[int] = None
+    dk_uid: Optional[int] = None
+    dv_uid: Optional[int] = None
 
 
 def is_packed_bshd(dims: Sequence[int], strides: Sequence[int]) -> bool:
@@ -94,28 +98,40 @@ def is_packed_bshd(dims: Sequence[int], strides: Sequence[int]) -> bool:
 
 
 def dense_sdpa(
-    graph_json: Dict[str, Any], tensor_infos: List[TensorInfo], runtime: str
+    graph_json: Dict[str, Any],
+    tensor_infos: List[TensorInfo],
+    runtime: str,
+    *,
+    allow_training: bool = False,
 ) -> DenseSdpa:
-    """Read the dense SDPA forward problem from a graph.
+    """Read the dense SDPA problem from a graph.
 
     Args:
         graph_json: The hipDNN graph.
         tensor_infos: The graph's tensors.
         runtime: Runtime label for the error messages, for example ``rocKE``.
+        allow_training: Accept forward with LSE and backward with supplied LSE.
 
     Raises:
-        UnsupportedGraphError: The graph is not one dense SDPA forward node
+        UnsupportedGraphError: The graph is not one supported dense SDPA node
             in the form described in the module docstring.
     """
-    from .pytorch_ops._common import _node_param, _optional_uid
+    from .pytorch_ops._common import _node_param, _node_uid, _optional_uid
     from .pytorch_ops.handlers.sdpa import _sdpa_derive_mask
 
     nodes = graph_json.get("nodes") or []
-    if len(nodes) != 1 or nodes[0].get("type") != "SdpaAttributes":
+    types = (
+        ("SdpaAttributes", "SdpaBackwardAttributes")
+        if allow_training
+        else ("SdpaAttributes",)
+    )
+    if len(nodes) != 1 or nodes[0].get("type") not in types:
         raise UnsupportedGraphError(
-            f"{runtime} runtime runs graphs with one SdpaAttributes node only"
+            f"{runtime} runtime runs graphs with one {' or '.join(types)} node only"
         )
     node = nodes[0]
+    backward = node["type"] == "SdpaBackwardAttributes"
+    stats = _optional_uid(node, "stats_tensor_uid")
 
     present = [
         key
@@ -125,7 +141,15 @@ def dense_sdpa(
     for flag in ("alibi_mask", "padding_mask"):
         if _node_param(node, flag, False):
             present.append(flag)
-    if _node_param(node, "generate_stats", False):
+    if not allow_training and stats is not None:
+        present.append("stats_tensor_uid")
+    if allow_training:
+        for key in ("dbias_tensor_uid", "dropout_scale_inv_tensor_uid"):
+            if _optional_uid(node, key) is not None:
+                present.append(key)
+    if not backward and _node_param(node, "generate_stats", stats is not None) != (
+        stats is not None
+    ):
         present.append("generate_stats")
     # The planner sees unresolved TensorInfo; ``is_ragged`` needs no layout.
     if any(info.is_ragged for info in tensor_infos):
@@ -149,13 +173,21 @@ def dense_sdpa(
 
     infos = {info.uid: info for info in tensor_infos}
     uids = {}
-    for role, key in (
-        ("q", "q_tensor_uid"),
-        ("k", "k_tensor_uid"),
-        ("v", "v_tensor_uid"),
-        ("o", "o_tensor_uid"),
-    ):
-        uid = _optional_uid(node, key)
+    inputs = ("q", "k", "v")
+    outputs = ("o",)
+    if backward:
+        inputs += ("o", "do", "stats")
+        outputs = ("dq", "dk", "dv")
+    elif stats is not None:
+        outputs += ("stats",)
+    for role in inputs + outputs:
+        key = f"{role}_tensor_uid"
+        section = "inputs" if role in inputs else "outputs"
+        uid = (
+            _node_uid(node, key, (section,), required=False)
+            if backward or stats is not None
+            else _optional_uid(node, key)
+        )
         if uid is None or uid not in infos:
             raise UnsupportedGraphError(f"SDPA node has no {role} tensor")
         uids[role] = uid
@@ -193,6 +225,35 @@ def dense_sdpa(
                 f"strides {list(t.strides)}"
             )
 
+    if stats is not None:
+        if len(set(uids.values())) != len(uids):
+            raise UnsupportedGraphError(
+                f"{runtime} training needs distinct tensor UIDs"
+            )
+        lse = infos[stats]
+        if (
+            lse.data_type != "float"
+            or list(lse.dims) != [batch, hq, sq, 1]
+            or any(
+                n != 1 and s != expected
+                for n, s, expected in zip(lse.dims, lse.strides, (hq * sq, sq, 1, 1))
+            )
+        ):
+            raise UnsupportedGraphError(
+                f"{runtime} needs packed float32 stats [B,H,S,1]"
+            )
+    if backward:
+        for role, source in (("do", o), ("dq", q), ("dk", k), ("dv", v)):
+            grad = infos[uids[role]]
+            if (
+                grad.data_type != source.data_type
+                or list(grad.dims) != list(source.dims)
+                or not is_packed_bshd(grad.dims, grad.strides)
+            ):
+                raise UnsupportedGraphError(
+                    f"{runtime} needs packed BSHD {role} matching {source.name}"
+                )
+
     scale = _node_param(node, "attn_scale_value", None)
     return DenseSdpa(
         data_type=q.data_type,
@@ -211,4 +272,9 @@ def dense_sdpa(
         k_uid=uids["k"],
         v_uid=uids["v"],
         o_uid=uids["o"],
+        stats_uid=stats,
+        do_uid=uids.get("do"),
+        dq_uid=uids.get("dq"),
+        dk_uid=uids.get("dk"),
+        dv_uid=uids.get("dv"),
     )

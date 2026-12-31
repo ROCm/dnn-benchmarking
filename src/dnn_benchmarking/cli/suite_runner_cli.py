@@ -25,9 +25,9 @@ from ..common.work_dir import (
 )
 from ..config.benchmark_config import (
     INPUT_RECIPE_VERSION,
-    RuntimeName,
     PyTorchSdpaBackendName,
     ReferenceProviderName,
+    RuntimeName,
     SuiteConfig,
 )
 from ..graph.loader import GraphLoader
@@ -42,7 +42,7 @@ from ..reporting.suite_results import (
     engine_id_hex,
     graph_id_for,
 )
-from .runtimes import RuntimeStartupError, GraphRunner, start_runtime
+from .runtimes import GraphRunner, RuntimeStartupError, start_runtime
 
 #: Minimum seconds between intermediate result writes.
 WRITE_INTERVAL_S = 10.0
@@ -128,12 +128,13 @@ def run_suite_cli(
     if tuned_child:
         config.tuned_child_input_spec = getattr(args, "internal_input_spec", None)
     if (
-        config.oracle
+        (config.oracle or config.hipdnn_default)
         and RuntimeName.HIPDNN in config.runtimes
         and env_switch_on("HIPDNN_FORCE_BENCHMARKING")
     ):
+        flag = "--oracle" if config.oracle else "--hipdnn-default"
         reporter.error(
-            "--oracle requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
+            f"{flag} requires untuned hipDNN baselines; unset HIPDNN_FORCE_BENCHMARKING"
         )
         return 2
 
@@ -174,6 +175,15 @@ def run_suite_cli(
     # exit path, while the selection state that ``cli.main`` owns still
     # exists.
     with ExitStack() as resources:
+        sample_env = "DNN_BENCH_RAW_SAMPLES"
+        if config.raw_samples or sample_env in os.environ:
+            if sample_env in os.environ:
+                resources.callback(
+                    os.environ.__setitem__, sample_env, os.environ[sample_env]
+                )
+            else:
+                resources.callback(os.environ.pop, sample_env, None)
+            os.environ[sample_env] = "1" if config.raw_samples else "0"
         if config.runtime is RuntimeName.SYNTHETIC:
             from ..execution.synthetic_executor import SyntheticExecutor
             from ..execution.synthetic_kernels import select_specs
@@ -198,7 +208,11 @@ def run_suite_cli(
         if config.fast:
             reporter.info("--fast: one process, one handle for every graph")
         _warn_ignored_options(config, reporter)
-        _apply_pytorch_environment(config, reporter, tuned=tuned_child)
+        try:
+            _apply_pytorch_environment(config, reporter, tuned=tuned_child)
+        except ValueError as e:
+            reporter.error(str(e))
+            return 2
         if RuntimeName.HIPDNN in config.runtimes:
             _apply_tuning_environment(config, reporter)
             if config.oracle:
@@ -304,6 +318,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
             config.validation.precision.value if config.validation.enabled else None
         ),
         "oracle": config.oracle,
+        **({"hipdnn_default": True} if config.hipdnn_default else {}),
         "autotune": config.autotune,
         "benchmark_work_dir": (
             str(work_dir(config.benchmark_work_dir))
@@ -311,6 +326,8 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
             else None
         ),
         "fresh_state": config.fresh_state,
+        **({"pytorch_stock_env": True} if config.pytorch_stock_env else {}),
+        **({"raw_samples": True} if config.raw_samples else {}),
         "fast": config.fast,
         "pytorch_sdpa_backend": config.pytorch_sdpa_backend.value if pytorch else None,
         "pytorch_rocm_fa_library": config.pytorch_rocm_fa_library if pytorch else None,
@@ -533,7 +550,9 @@ def _apply_pytorch_environment(
         or config.validation.provider is ReferenceProviderName.PYTORCH
     ):
         return
-    effective, replaced = apply_pytorch_environment(tuned=tuned)
+    effective, replaced = apply_pytorch_environment(
+        tuned=tuned, stock=config.pytorch_stock_env
+    )
     for name, old in replaced.items():
         reporter.warning(
             f"PyTorch kernel selection: {name}={old!r} from the environment is "

@@ -219,8 +219,7 @@ dK and dV at the K/V head count. With expanded K and V, the iteration also sums 
 over each head group.
 
 For Flash, PyTorch pads the Q, K and V head dims to multiples of 8. Setup reuses the padded
-tensors of the forward probe and pads O to match. Each timed call pads dO when necessary,
-as a PyTorch training step does, and the timing record then lists `head_padding`. The
+tensors of the forward probe and pads O and dO once per input set before timing. The
 gradients are sliced back as views, with no added kernel launch.
 
 - Default selection: the backward kernel is the one the forward dispatches to. If
