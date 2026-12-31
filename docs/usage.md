@@ -137,10 +137,17 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 - Tuning takes five timed samples per candidate. With a reference, the fastest candidate that passes validation wins. The winner is then timed with the full timing policy.
 - The suite reuses one tuned cuDNN process while its environment stays the same. Each request creates its own handle and plans.
 - Operations and attributes that cuDNN cannot map are skipped: for example resampling and variance-based batch normalization.
+- Layer normalization backward needs saved mean and inverse variance tensors, so epsilon has no effect. Graphs without them are skipped. Tensor shapes must agree with `normalized_dim_count`.
+- PyTorch layer normalization backward uses the saved statistics when both are present. Otherwise it recomputes them, with epsilon `1e-5` when the graph has none.
 - With cuDNN 9.24.0 or earlier, graphs that chain `MoeGroupedMatmul` operations are skipped, because the heuristics query can crash. Single and parallel grouped matmuls run.
 - Ragged SDPA binds packed buffers at the graph's element offsets and strides. Ragged `stats` needs packed token-major or head-major strides, and a head-major stride must cover the packed query token range. Other layouts are skipped.
 - SDPA `sink_token` and `dSink_token` must be FLOAT. SDPA backward passes `is_deterministic_algorithm` to cuDNN when the graph sets it, which does not guarantee an applicable plan.
 - Check `timing.mode` before you compare results. See [methodology.md#what-kernel_med-measures](methodology.md#what-kernel_med-measures).
+
+For layer normalization backward, cuDNN requires saved mean and inverse
+variance tensors. When both are present, epsilon does not affect the
+backward calculation. Graphs without saved statistics are not translated.
+The tensor shapes must agree with `normalized_dim_count`.
 
 ## PyTorch runtime
 

@@ -267,7 +267,6 @@ class TestPyTorchOpsSupportsGraph:
     @pytest.mark.parametrize(
         "op_type",
         [
-            "LayernormBackwardAttributes",
             "CustomOpAttributes",
             "BlockScaleDequantizeAttributes",
             "BlockScaleQuantizeAttributes",
@@ -961,6 +960,157 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(
             tensors[7], torch.rsqrt(x.var(dim=2, unbiased=False, keepdim=True) + 1e-5)
         )
+
+    @pytest.mark.parametrize("saved", [False, True])
+    @pytest.mark.parametrize("epsilon", [False, True])
+    def test_layernorm_backward_matches_autograd(self, saved, epsilon) -> None:
+        x = (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 7
+        ).requires_grad_()
+        scale = torch.tensor([1.0, 0.5, 2.0, -1.0], requires_grad=True)
+        bias = torch.tensor([0.3, -0.5, 0.1, 0.4], requires_grad=True)
+        dy = torch.linspace(-0.5, 0.7, 24).reshape_as(x)
+        used_epsilon = 0.125 if epsilon and not saved else 1e-5
+        y = torch.nn.functional.layer_norm(x, (4,), scale, bias, used_epsilon)
+        y.backward(dy)
+        inputs = {"dy_tensor_uid": 1, "x_tensor_uid": 2, "scale_tensor_uid": 3}
+        tensors = {1: dy, 2: x.detach(), 3: scale.detach().reshape(1, 1, 4)}
+        if saved:
+            inputs.update(mean_tensor_uid=4, inv_variance_tensor_uid=5)
+            tensors[4] = x.detach().mean(dim=-1, keepdim=True)
+            tensors[5] = torch.rsqrt(
+                x.detach().var(dim=-1, unbiased=False, keepdim=True) + used_epsilon
+            )
+        if epsilon:
+            inputs["epsilon_tensor_uid"] = 6
+            tensors[6] = torch.tensor([0.125])
+        graph_json = {
+            "tensors": [
+                {"uid": 7, "dims": [2, 3, 4]},
+                {"uid": 8, "dims": [1, 1, 4]},
+                {"uid": 9, "dims": [1, 1, 4]},
+            ],
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": inputs,
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ],
+        }
+
+        pytorch_ops.execute_graph(graph_json, tensors)
+
+        torch.testing.assert_close(tensors[7], x.grad, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(
+            tensors[8].reshape(4), scale.grad, rtol=1e-4, atol=1e-5
+        )
+        torch.testing.assert_close(tensors[9].reshape(4), bias.grad)
+
+    def test_layernorm_backward_declines_mismatched_geometry(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                        "inv_variance_tensor_uid": 5,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ]
+        }
+        tensors = {
+            1: torch.ones(2, 4, 1, 1),
+            2: torch.ones(2, 4, 1, 1),
+            3: torch.ones(1, 1, 1, 4),
+            4: torch.zeros(2, 1, 1, 1),
+            5: torch.ones(2, 1, 1, 1),
+        }
+        with pytest.raises(UnsupportedGraphError):
+            pytorch_ops.execute_graph(graph_json, tensors)
+
+    def test_layernorm_backward_declines_partial_statistics(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                }
+            ]
+        }
+        with pytest.raises(UnsupportedGraphError):
+            pytorch_ops.execute_graph(graph_json, {})
+
+    def test_layernorm_backward_uses_supplied_statistics(self) -> None:
+        graph_json = {
+            "nodes": [
+                {
+                    "type": "LayernormBackwardAttributes",
+                    "inputs": {
+                        "dy_tensor_uid": 1,
+                        "x_tensor_uid": 2,
+                        "scale_tensor_uid": 3,
+                        "mean_tensor_uid": 4,
+                        "inv_variance_tensor_uid": 5,
+                        "epsilon_tensor_uid": 6,
+                    },
+                    "outputs": {
+                        "dx_tensor_uid": 7,
+                        "dscale_tensor_uid": 8,
+                        "dbias_tensor_uid": 9,
+                    },
+                    "normalized_dim_count": 1,
+                }
+            ]
+        }
+        x = torch.tensor([[1.0, 2.0, 4.0]])
+        dy = torch.tensor([[0.5, 1.5, -0.5]])
+        scale = torch.tensor([1.0, 2.0, -1.0])
+        mean = torch.tensor([[0.25]])
+        inv = torch.tensor([[0.75]])
+        tensors = {
+            1: dy,
+            2: x,
+            3: scale,
+            4: mean,
+            5: inv,
+            6: torch.tensor([10.0]),
+        }
+        normalized = (x - mean) * inv
+        weighted = dy * scale
+        expected_dx = inv * (
+            weighted
+            - weighted.mean(dim=-1, keepdim=True)
+            - normalized * (weighted * normalized).mean(dim=-1, keepdim=True)
+        )
+        pytorch_ops.execute_graph(graph_json, tensors)
+        torch.testing.assert_close(tensors[7], expected_dx)
+        torch.testing.assert_close(tensors[8], (dy * normalized).sum(dim=0))
+        torch.testing.assert_close(tensors[9], dy.sum(dim=0))
 
     def test_rmsnorm_trailing_matches_manual_formula(self) -> None:
         x = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4) / 10.0
