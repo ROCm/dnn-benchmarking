@@ -60,6 +60,14 @@ def test_frontend_ir_preserves_serialized_tensor_layout(path, frontend):
         assert t.is_pass_by_value == ("value" in spec)
 
 
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_sdpa_backward_preserves_determinism(frontend, deterministic):
+    graph = json.loads((GRAPHS / "sample_sdpa_backward.json").read_text())
+    graph["nodes"][0]["parameters"]["is_deterministic_algorithm"] = deterministic
+    (op,) = translate(graph, frontend).nodes
+    assert op.params["use_deterministic_algorithm"] is deterministic
+
+
 def test_frontend_fusion_reuses_the_produced_tensor(frontend):
     fe = frontend
     graph = json.loads((GRAPHS / "sample_add.json").read_text())

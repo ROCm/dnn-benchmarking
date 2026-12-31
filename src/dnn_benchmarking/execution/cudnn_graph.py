@@ -196,6 +196,8 @@ def _sdpa(g, fe, backward, ins, outs, p, tensors, descriptor, common):
     )
     if backward:
         ports.update(o="o", do="dO", stats="stats")
+        if (deterministic := p.pop("is_deterministic_algorithm", None)) is not None:
+            args["use_deterministic_algorithm"] = deterministic
         auxiliary = {"dbias": "dBias"}
         result_ports = "dq dk dv"
     else:
