@@ -1,26 +1,5 @@
 # Troubleshooting
 
-## cuDNN Frontend on NVIDIA
-
-If `--runtime cudnn` fails at startup, use a CUDA build of PyTorch with a
-visible NVIDIA GPU and run `setup_env.py --mode cuda`. Check that
-`cudnn_frontend_backend_version` matches the intended library. A different
-`libcudnn` on `LD_LIBRARY_PATH` can override the backend bundled with PyTorch.
-
-If `timing.mode` is `events`, read `timing.fallback_reason` and stderr.
-Do not compare that result with `staged` results as equal device spans.
-
-On the target NVIDIA GPU, run the gate and execution checks before using
-the results for cross-vendor comparisons:
-
-```bash
-pytest -q tests/integration/test_cudnn_cuda.py -m cuda
-```
-
-The checks exercise the mapped signal, device watchdog, output validation,
-and both runtimes' OOTB and tuned rows. The deviceless tests do not prove
-the driver can run the gate or that any plan runs on a particular GPU.
-
 ## Using ROCm libraries from the venv
 
 Prefer the venv ROCm SDK libraries first to avoid LLVM symbol mismatches:
@@ -45,6 +24,13 @@ $VENV_SITE/_rocm_sdk_libraries_gfx90X_dcgpu/lib:\
 $VENV_SITE/triton/backends/amd/lib:\
 $LD_LIBRARY_PATH
 ```
+
+## cuDNN Frontend on NVIDIA
+
+- If `--runtime cudnn` fails at startup, use CUDA PyTorch, a visible NVIDIA GPU, and `setup_env.py --mode cuda`.
+- Check `cudnn_frontend_backend_version`. A `libcudnn` on `LD_LIBRARY_PATH` can override the one from PyTorch.
+- If `timing.mode` is `events`, read `timing.fallback_reason`. Do not compare that result with `staged` results.
+- Before a cross-vendor comparison, run `pytest -q tests/integration/test_cudnn_cuda.py -m cuda` on the target GPU. The deviceless tests do not exercise the gate or any plan.
 
 ## What each profiling source needs
 
@@ -126,8 +112,8 @@ python -m dnn_benchmarking --profiling-timeout 0 ...
 
 - The budget applies per subprocess. `--pmc basic --trace --perf --roofline`
   can use up to 4 x the budget.
-- `--profiling-timeout` does not bound the tuned children of `--oracle`. Use
-  `--oracle-timeout SECONDS` for them. Default: `1800`, one limit per child.
+- `--profiling-timeout` does not bound tuned children or OOTB PyTorch worker
+  requests. Use `--oracle-timeout SECONDS` for them. Default: `1800`.
 
 ### Profiling VRAM headroom
 
@@ -174,5 +160,14 @@ The profiling sources write raw artefacts and record their paths in
 - `l2_hit_rate` = `TCC_HIT / (TCC_HIT + TCC_MISS)`. It appears only for sets that collect both.
 - Do not divide `--perf` counts by the timed iterations. Most of the process
   time is start-up. Compare them only between runs of the same graph and engine.
-- For viewers and the `-v` console output, run `rocprof-compute analyze --help`
-  and `dnn-benchmark --help`.
+- `rocprof-compute analyze` needs its own venv. Its requirements downgrade numpy
+  to 1.26 and break torch in the dnn-benchmarking venv. `--block 4` prints only
+  the roofline. Without it, `analyze` floods stdout with warnings for counters
+  that `--roof-only` does not collect.
+
+```bash
+python3 -m venv /tmp/rcompute-venv
+/tmp/rcompute-venv/bin/pip install -r /opt/rocm/libexec/rocprofiler-compute/requirements.txt
+source /tmp/rcompute-venv/bin/activate
+rocprof-compute analyze --path <workload_path> --block 4
+```
