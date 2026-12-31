@@ -136,7 +136,10 @@ dnn-benchmark -g graphs/sample_matmul_batched.json --runtime cudnn --validate py
 - `ootb` is the first heuristic plan that builds. `oracle` is the tuning winner from the Frontend's ranked plan list, not from every engine knob combination.
 - Tuning takes five timed samples per candidate. With a reference, the fastest candidate that passes validation wins. The winner is then timed with the full timing policy.
 - The suite reuses one tuned cuDNN process while its environment stays the same. Each request creates its own handle and plans.
-- Operations and attributes that cuDNN cannot map are skipped: for example resampling, variance-based batch normalization, and ragged layouts.
+- Operations and attributes that cuDNN cannot map are skipped: for example resampling and variance-based batch normalization.
+- With cuDNN 9.24.0 or earlier, graphs that chain `MoeGroupedMatmul` operations are skipped, because the heuristics query can crash. Single and parallel grouped matmuls run.
+- Ragged SDPA binds packed buffers at the graph's element offsets and strides. Ragged `stats` needs packed token-major or head-major strides, and a head-major stride must cover the packed query token range. Other layouts are skipped.
+- SDPA `sink_token` and `dSink_token` must be FLOAT. SDPA backward passes `is_deterministic_algorithm` to cuDNN when the graph sets it, which does not guarantee an applicable plan.
 - Check `timing.mode` before you compare results. See [methodology.md#what-kernel_med-measures](methodology.md#what-kernel_med-measures).
 
 ## PyTorch runtime
@@ -394,6 +397,8 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
   - On output-pass failure, the row says `Reference output pass failed` and keeps its timings. A CPU reference is tried.
   - An unavailable explicit backend has no CPU fallback.
 - **Host memory rule.** If a CPU reference needs more than 80 % of the available host memory, the tool does not validate the graph. The rows get `unchecked` with a warning, and the run does not exit 3.
+- A GPU context fault in the shared PyTorch reference records a graph error and stops the suite.
+- Forward variable-length attention with ALiBi has no PyTorch reference: successful plans get `unchecked`.
 - Ragged outputs compare valid positions only (`correctness.n_total`). Padded outputs compare every element, padding included: past `seq_len_q`, O = 0 and `stats = -inf`. Gradients past a length are 0.
 - A graph layout that the tool cannot serve gives `no_engines` and exit 0. Example: `cu_seq_len` without `padding_mask = true`, or on a paged graph.
 - Pass rule: `|actual - expected| <= atol + rtol * |expected|`.
@@ -412,6 +417,7 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 - fp8: rtol is one ULP at the bottom of the binade of |expected|. atol is the smallest subnormal.
 - fp8 e8m0 compares log2 values with rtol 0 and atol 1: one step (2x or 0.5x) passes. `--rtol` and `--atol` also apply in log2.
 - SDPA backward outputs use their own tolerances. fp16: rtol 4e-3, atol 1e-3. bf16: rtol 3e-2, atol 2e-3.
+- FLOAT SDPA `stats`: rtol 0, atol 0.004 when Q or K is bf16, else the fp16 default when Q or K is fp16.
 
 ### Reference precision
 
@@ -429,14 +435,17 @@ Result fields: [results-schema.md#oracle](results-schema.md#oracle).
 Formulas, dump check, and declined combinations: [methodology.md#dropout-validation](methodology.md#dropout-validation).
 
 - Explicit-mask graphs get one reference, as other graphs do. A strict `--pytorch-sdpa-backend` fails their engine rows.
-- Philox forward graphs validate only through their `rng_dump` output. Each engine row gets its own reference, and the graph has no `reference` row.
-- Philox rows with `rng_dump` write the dump in each timed launch. Their timings are not the time of a training step.
+- Philox forward graphs validate only through an `rng_dump` output. Each engine row gets its own reference, and the graph has no `reference` row.
+- For hipDNN and cuDNN, a dense graph without `rng_dump` gets one in a copy used only for validation. Timed launches use the original graph. Ragged or variable-length attention, or a plan that does not support the added dump, gets `unchecked`.
+- Graphs that specify `rng_dump` write it in each timed launch. Their timings are not the time of a training step.
+- With `--oracle` or `--autotune`, a tuned hipDNN plan whose kernels cannot be matched to the timed plan gets `unchecked`.
 - When the reference declines a dropout graph, its engine rows keep their timings:
 
 | Graph | Verdict |
 |---|---|
-| Philox forward without a FLOAT `rng_dump` | `failed` (exit 3) |
-| Philox backward; dropout with paged, ragged, or variable-length K/V; other declined combinations | `failed` (exit 3), or `unchecked` under the host memory rule |
+| Philox forward with a non-FLOAT `rng_dump` | `failed` (exit 3) |
+| Philox backward | `unchecked` |
+| Specified mask or dump with paged, ragged, or variable-length K/V; other declined combinations | `failed` (exit 3), or `unchecked` under the host memory rule |
 
 - The dump check needs up to three times the dump size in host memory. The 80 % limit applies: above it, the row gets `unchecked`.
 - `--runtime pytorch` runs explicit-mask graphs as separate fp32 ops, and declines Philox graphs.

@@ -35,6 +35,7 @@ from ..reporting.suite_results import (
     ProviderEngineResult,
 )
 from ..validation import ReferenceOutput
+from .correctness import unchecked
 from .pytorch_dispatch import DISPATCH_NOT_RECORDED, DISPATCH_NOTICE
 from .timing import (
     STALL_RERUN_REASON,
@@ -148,6 +149,13 @@ def _tuned_run(pool, argv, timeout_s, config, root, env=None):
         yield run_capped(argv, timeout_s, env=env())
     else:
         yield run_capped(argv, timeout_s)
+
+
+def save_outputs(out_dir: Path, buffers: Any) -> None:
+    for info in buffers.get_output_tensors():
+        data = buffers.get_output_data(info.uid)
+        if data is not None:
+            np.save(output_file(out_dir, info.uid), data)
 
 
 @dataclass(frozen=True)
@@ -327,7 +335,7 @@ def run_hipdnn_tuned(
             )
             _set_throughputs(oracle, row)
             _set_tuned_correctness(
-                oracle, result, reference_outputs, validate_philox, out_dir
+                row, oracle, result, reference_outputs, validate_philox, out_dir, config
             )
             if oracle.correctness is not None and oracle.correctness.explicitly_failed:
                 warn_once(
@@ -344,13 +352,22 @@ def run_hipdnn_tuned(
     _record_tuned_dispatch_warning(row, result)
 
 
-def _set_tuned_correctness(oracle, result, reference_outputs, validate_philox, out_dir):
+def _set_tuned_correctness(
+    row, oracle, result, reference_outputs, validate_philox, out_dir, config
+):
     if result.get("correctness") is not None:
         oracle.correctness = CorrectnessResult(**result["correctness"])
     elif reference_outputs is not None:
         raise RuntimeError("tuned child returned no verdict")
+    elif (reason := result.get("validation_skip_reason")) is not None:
+        oracle.correctness = unchecked(config, reason)
     elif validate_philox is not None:
         oracle.correctness = validate_philox(_SavedOutputs(out_dir))
+    elif (
+        row.ootb.correctness is not None
+        and row.ootb.correctness.tolerance_match is None
+    ):
+        oracle.correctness = row.ootb.correctness
 
 
 def _record_tuned_dispatch_warning(
@@ -482,7 +499,7 @@ def run_cudnn_tuned(
             )
             _set_throughputs(oracle, row)
             _set_tuned_correctness(
-                oracle, result, reference_outputs, validate_philox, out_dir
+                row, oracle, result, reference_outputs, validate_philox, out_dir, config
             )
             row.oracle = oracle
             _record_tuned_dispatch_warning(row, result)

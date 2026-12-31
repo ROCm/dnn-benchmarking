@@ -1556,6 +1556,50 @@ class TestPyTorchProviderNewOps:
             )
             assert not out[b, :, lq:].any()
 
+    @pytest.mark.parametrize(
+        "attributes,kv_len,expected_unbiased,expected_biased",
+        [
+            (
+                {"left_bound": 2, "right_bound": 1, "diagonal_alignment": "TOP_LEFT"},
+                4,
+                [3, 14 / 3, 28 / 3, 12, 0],
+                [4, 4, 10, 16, 0],
+            ),
+            (
+                {"right_bound": 0, "diagonal_alignment": "BOTTOM_RIGHT"},
+                3,
+                [0, 2, 3, 14 / 3, 0],
+                [0, 0, 4, 4, 0],
+            ),
+        ],
+        ids=["window", "trimmed-causal"],
+    )
+    def test_sdpa_varlen_forward_applies_both_band_and_bias(
+        self, attributes, kv_len, expected_unbiased, expected_biased
+    ):
+        provider = ReferenceProviderRegistry.get_provider("pytorch")
+        graph = self._varlen_graph(
+            attributes,
+            seq_len_q_tensor_uid=5,
+            seq_len_kv_tensor_uid=6,
+            attn_mask_tensor_uid=7,
+        )
+        inputs = {
+            1: np.zeros((1, 1, 5, 1), np.float32),
+            2: np.zeros((1, 1, 5, 1), np.float32),
+            3: np.array([2, 4, 8, 16, 32], np.float32).reshape(1, 1, 5, 1),
+            5: np.array([4], np.int32),
+            6: np.array([kv_len], np.int32),
+        }
+        neutral = np.zeros((1, 1, 1, 5), np.float32)
+        bias = np.array([-np.inf, 0, -np.inf, 0, 0], np.float32).reshape(1, 1, 1, 5)
+
+        unbiased = provider.compute_reference(graph, {**inputs, 7: neutral})
+        biased = provider.compute_reference(graph, {**inputs, 7: bias})
+
+        np.testing.assert_allclose(unbiased[4].data.ravel(), expected_unbiased)
+        np.testing.assert_allclose(biased[4].data.ravel(), expected_biased)
+
     def test_sdpa_forward_paged_refuses_cu_seq_len(self) -> None:
         provider = ReferenceProviderRegistry.get_provider("pytorch")
         q = np.array([[[[1.0, 0.0], [0.0, 1.0]]]], dtype=np.float32)
@@ -2328,6 +2372,39 @@ class TestPyTorchProviderNewOps:
             (self._DQ, self._DK, self._DV, self._DBIAS), (dq, dk, dv, dbias)
         ):
             np.testing.assert_allclose(out[uid].data, grad, rtol=1e-4, atol=1e-4)
+
+    @pytest.mark.parametrize("with_inverse", [False, True])
+    def test_sdpa_backward_sink_is_not_scaled_by_dropout(self, with_inverse):
+        provider = ReferenceProviderRegistry.get_provider("pytorch")
+        sink_uid, dsink_uid = 19, 20
+        sink_shape = [1, 4, 1, 1]
+        graph = self._backward_dropout_graph(
+            scale_inv=(1,) if with_inverse else None,
+            extra_inputs={"sink_token_tensor_uid": (sink_uid, sink_shape)},
+        )
+        graph["nodes"][0]["outputs"]["dsink_token_tensor_uid"] = dsink_uid
+        graph["tensors"].append(
+            {"uid": dsink_uid, "dims": sink_shape, "data_type": "float"}
+        )
+        inputs = self._backward_dropout_inputs(graph, seed=29)
+        q, k, v, do, mask = (
+            torch.from_numpy(inputs[uid]).double()
+            for uid in (_Q, _K, _V, self._DO, _DROP_MASK)
+        )
+        sink = torch.from_numpy(inputs[sink_uid]).double().requires_grad_()
+        scores = q @ k.repeat_interleave(2, dim=1).transpose(-1, -2) * _ATTN_SCALE
+        logits = torch.cat((scores, sink.expand(2, 4, 5, 1)), dim=-1)
+        weights = logits.softmax(dim=-1)[..., :-1] * mask * _KEEP_SCALE
+        o = weights @ v.repeat_interleave(2, dim=1)
+        (dsink,) = torch.autograd.grad((do * o).sum(), sink)
+        inputs[_O] = o.detach().float().numpy()
+        inputs[_STATS] = logits.logsumexp(dim=-1, keepdim=True).detach().float().numpy()
+
+        result = provider.compute_reference(graph, inputs)
+
+        np.testing.assert_allclose(
+            result[dsink_uid].data, dsink.numpy(), rtol=1e-5, atol=1e-6
+        )
 
     def test_sdpa_backward_scale_inv_absent_uses_one(self) -> None:
         """Without ``dropout_scale_inv``, ``D = rowsum(dO * O)``: inv is 1,

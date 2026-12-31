@@ -7,6 +7,10 @@ These handlers execute on the device of the input tensors (CPU or CUDA).
 Used by both PyTorchReferenceProvider (CPU) and PyTorchCudaExecutor (CUDA).
 """
 
+import torch
+
+from ...common.torch_support import _disable_affected_bmm_override
+
 from ._registry import (
     CompiledGraph,
     CompiledOp,
@@ -45,6 +49,8 @@ from .handlers import (  # noqa: F401
     resample,
     sdpa,
 )
+
+_disable_affected_bmm_override(torch)
 
 __all__ = [
     "OpHandler",

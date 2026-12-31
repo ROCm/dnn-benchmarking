@@ -80,6 +80,10 @@ def tolerance_for(config: SuiteConfig, tensor_info: TensorInfo) -> Tuple[float, 
     """``--rtol/--atol`` when given, else the op and dtype default for this
     output (``OP_TOLERANCES``, then ``TOLERANCES``)."""
     name = tensor_info.dtype.name
+    if name == "float" and tensor_info.sdpa_stats_input_dtype == "bfloat16":
+        return config.validation.tolerance_override or (0.0, 4e-3)
+    if name == "float" and tensor_info.sdpa_stats_input_dtype == "half":
+        name = "half"
     return (
         config.validation.tolerance_override
         or OP_TOLERANCES.get((tensor_info.producer, name))
@@ -114,22 +118,17 @@ _RNG_DUMP_CHUNK = 1 << 22
 
 
 def check_rng_dump(
-    values: np.ndarray, p: float, config: SuiteConfig
+    values: np.ndarray, p: float, config: SuiteConfig, *, runtime: str
 ) -> Optional[CorrectnessResult]:
     """Check an engine's ``rng_dump``.
 
     Returns None when the dump is acceptable, else a mismatch. First, ``p``
     must be in [0, 1), the range the reference accepts. Then every value
     must be 0.0 or 1.0 (-0.0 is 0; NaN fails). Then the count of ones must
-    be within ``6 * sqrt(keep * (1 - keep) * n) + 1`` of ``keep * n``, with
-    ``keep = 1 - p`` (``p`` rounded to float32) and the bound in double.
-    In exact arithmetic this count form is the hipDNN integration harness's
-    rate form (``|rate - keep| <= 6 * sqrt(keep * (1 - keep) / n) + 1 / n``)
-    multiplied through by ``n``; the two diverge only at floating-point
-    rounding edges. The harness's rate form can reject a dump with exactly
-    one off-keep element that this count form accepts (e.g. ``p = 0``, one
-    zero in an all-ones dump): dividing the bound by ``n`` to compare rates
-    can round it one ULP past the bound. An empty dump passes.
+    be within ``quantization + 6 * sqrt(keep * (1 - keep) * n) + 1`` of
+    ``keep * n``. Only cuDNN with ``p > 0`` gets the ``n / 256`` allowance.
+    Round ``p`` to float32, then compute ``keep = 1 - p`` in double precision.
+    Compare counts to preserve the one-element allowance. An empty dump passes.
     """
     if not 0.0 <= p < 1.0:  # NaN fails too.
         return mismatch(
@@ -155,16 +154,13 @@ def check_rng_dump(
         return None
 
     keep = 1.0 - float(np.float32(p))
-    rate = ones / n
-    # Compare counts, not rates: dividing the bound by n to compare rates
-    # can round a dump with exactly one off-keep element one ULP past the
-    # bound (e.g. p = 0, one zero in an all-ones dump).
-    bound = 6.0 * math.sqrt(keep * (1.0 - keep) * n) + 1.0
+    quantization = n / 256.0 if runtime == "cudnn" and p > 0.0 else 0.0
+    bound = quantization + 6.0 * math.sqrt(keep * (1.0 - keep) * n) + 1.0
     if abs(ones - keep * n) > bound:
         return mismatch(
             config,
             f"rng_dump keep rate check failed: {ones} of {n} elements are 1 "
-            f"(rate {rate:.6g}). The rate must be within {bound / n:.6g} of "
+            f"(rate {ones / n:.6g}). The rate must be within {bound / n:.6g} of "
             f"the keep rate {keep:.6g} (dropout_probability {p}).",
         )
     return None

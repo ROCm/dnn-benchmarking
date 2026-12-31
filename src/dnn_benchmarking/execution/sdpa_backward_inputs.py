@@ -82,6 +82,7 @@ def attention_forward(
     mask: Optional[np.ndarray] = None,
     band: Band = (None, None, False),
     alibi: Optional[np.ndarray] = None,
+    sink: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Exact float32 attention: ``(O [B, Hq, Sq, Dv], stats [B, Hq, Sq, 1],
     max |dV|)``, where ``dV = P^T dO`` summed over the query heads of each
@@ -95,8 +96,8 @@ def attention_forward(
     """
     torch = _torch()
     if torch is None:
-        return _numpy_forward(q, k, v, d_out, scale, mask, band, alibi)
-    return _torch_forward(torch, q, k, v, d_out, scale, mask, band, alibi)
+        return _numpy_forward(q, k, v, d_out, scale, mask, band, alibi, sink)
+    return _torch_forward(torch, q, k, v, d_out, scale, mask, band, alibi, sink)
 
 
 def _torch_forward(
@@ -109,6 +110,7 @@ def _torch_forward(
     mask: Optional[np.ndarray],
     band: Band,
     alibi: Optional[np.ndarray],
+    sink: Optional[np.ndarray],
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """``attention_forward`` in PyTorch, all heads of one batch at a time."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -131,6 +133,13 @@ def _torch_forward(
         None
         if alibi is None
         else torch.from_numpy(alibi.astype(np.float32)).to(device)[:, None, None]
+    )
+    sink_logits = (
+        None
+        if sink is None
+        else torch.as_tensor(sink, dtype=torch.float32, device=device).reshape(
+            heads, 1, 1
+        )
     )
 
     def on_device(array: np.ndarray, rep: int = 1) -> Any:
@@ -163,6 +172,8 @@ def _torch_forward(
                 if right is not None:
                     scores.masked_fill_(keys > diagonal + right, float("-inf"))
                 lse = torch.logsumexp(scores, dim=-1, keepdim=True)
+                if sink_logits is not None:
+                    lse = torch.logaddexp(lse, sink_logits)
                 visible = torch.isfinite(lse)
                 lse = torch.where(visible, lse, 0.0)
                 probs = scores.masked_fill_(~visible, -torch.inf).sub_(lse).exp_()
@@ -187,6 +198,7 @@ def _numpy_forward(
     mask: Optional[np.ndarray],
     band: Band,
     alibi: Optional[np.ndarray],
+    sink: Optional[np.ndarray],
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """``attention_forward`` in NumPy, one head at a time."""
     batch, heads, q_len, _ = q.shape
@@ -198,8 +210,14 @@ def _numpy_forward(
     left, right, bottom_right = band
     offset = kv_len - q_len if bottom_right else 0
     keys = np.arange(kv_len)
+    sink_logits = (
+        None if sink is None else np.asarray(sink, dtype=np.float32).reshape(heads)
+    )
     if kv_len == 0:
-        return np.zeros_like(out), np.zeros_like(stats), 0.0
+        stats.fill(0)
+        if sink_logits is not None:
+            stats[...] = sink_logits.reshape(1, heads, 1, 1)
+        return np.zeros_like(out), stats, 0.0
     rows_per_block = max(1, _SCORE_BLOCK_ELEMENTS // max(kv_len, 1))
     full_mask = (
         None if mask is None else np.broadcast_to(mask, (batch, heads, q_len, kv_len))
@@ -227,12 +245,16 @@ def _numpy_forward(
                 if right is not None:
                     scores[keys[None, :] > diagonal + right] = -np.inf
                 peak = scores.max(axis=-1, keepdims=True)
+                if sink_logits is not None:
+                    np.maximum(peak, sink_logits[h], out=peak)
                 visible = np.isfinite(peak)
                 scores[~visible[:, 0]] = -np.inf
                 peak = np.where(visible, peak, np.float32(0))
                 np.subtract(scores, peak, out=scores)
                 np.exp(scores, out=scores)
                 total = scores.sum(axis=-1, keepdims=True)
+                if sink_logits is not None:
+                    total += np.exp(sink_logits[h] - peak)
                 safe = np.where(visible, total, np.float32(1))
                 scores /= safe
                 out[b, h, start:end] = scores @ v_bh
@@ -314,22 +336,13 @@ def set_sdpa_backward_inputs(
         return
     forward = attention_forward if use_torch else _numpy_forward
     infos = {info.uid: info for info in tensor_infos}
-    for node in graph_json.get("nodes", []) or []:
-        if node.get("type") != "SdpaBackwardAttributes":
-            continue
-        uids = {
-            name: _uid(node, f"{name}_tensor_uid")
-            for name in ("q", "k", "v", "o", "do", "stats", "attn_mask")
-        }
-        if any(
-            uids[name] not in input_data for name in ("q", "k", "v", "o", "do", "stats")
-        ):
-            continue
+    for node, uids, sink_uid in backward_input_nodes(graph_json, input_data):
+        sink = input_data.get(sink_uid)
         try:
             band = sdpa_band(node)
         except ValueError:
             continue  # hipDNN rejects the mask, so no engine reads O or stats
-        mask_uid = uids["attn_mask"]
+        mask_uid = _uid(node, "attn_mask_tensor_uid")
         q, k, v = (input_data[uids[name]] for name in ("q", "k", "v"))
         out_shape = (*q.shape[:3], v.shape[3])
         d_out = input_data[uids["do"]]
@@ -342,7 +355,7 @@ def set_sdpa_backward_inputs(
         scale = _scale(node, input_data)
         mask = None if mask_uid is None else input_data.get(mask_uid)
         alibi = alibi_slopes(q.shape[1]) if node_param(node, "alibi_mask") else None
-        out, stats, dv_max = forward(q, k, v, d_out_4d, scale, mask, band, alibi)
+        out, stats, dv_max = forward(q, k, v, d_out_4d, scale, mask, band, alibi, sink)
         lengths = _lengths(node, graph_json, input_data)
         if lengths is not None:
             # The live rows of each batch, sliced as the PyTorch reference
@@ -352,7 +365,7 @@ def set_sdpa_backward_inputs(
                 if lq <= 0:
                     continue
                 one = slice(b, b + 1)
-                if lkv <= 0:
+                if lkv <= 0 and sink is None:
                     out[one, :, :lq] = 0
                     stats[one, :, :lq] = 0
                     continue
@@ -365,6 +378,7 @@ def set_sdpa_backward_inputs(
                     _batch_mask(mask, b, lq, lkv),
                     band,
                     alibi,
+                    sink,
                 )
                 out[one, :, :lq] = out_b
                 stats[one, :, :lq] = stats_b
@@ -393,8 +407,11 @@ def backward_input_nodes(graph, uids):
         if node.get("type") != "SdpaBackwardAttributes":
             continue
         operands = {name: _uid(node, f"{name}_tensor_uid") for name in _FORWARD_INPUTS}
-        if all(uid in uids for uid in operands.values()):
-            yield node, operands
+        sink_uid = _uid(node, "sink_token_tensor_uid")
+        if all(uid in uids for uid in operands.values()) and (
+            sink_uid is None or sink_uid in uids
+        ):
+            yield node, operands, sink_uid
 
 
 def set_sdpa_backward_device_inputs(graph, infos, spec, view):
@@ -402,7 +419,7 @@ def set_sdpa_backward_device_inputs(graph, infos, spec, view):
 
     by_uid = {t.uid: t for t in infos}
     uids = spec.controls.keys() | spec.draws.keys()
-    for node, t in backward_input_nodes(graph, uids):
+    for node, t, sink_uid in backward_input_nodes(graph, uids):
         try:
             band = sdpa_band(node)
         except ValueError:
@@ -455,11 +472,21 @@ def set_sdpa_backward_device_inputs(graph, infos, spec, view):
             if mask_uid in uids
             else None
         )
+        sink = None if sink_uid is None else view(sink_uid).float().reshape(heads)
         with torch.no_grad():
             peak = torch.zeros((), dtype=torch.float32, device=device)
             for lq, lkv, batches in buckets:
                 _device_bucket(
-                    torch, operands, (lq, lkv), batches, scale, mask, band, slopes, peak
+                    torch,
+                    operands,
+                    (lq, lkv),
+                    batches,
+                    scale,
+                    mask,
+                    band,
+                    slopes,
+                    sink,
+                    peak,
                 )
             loss_scale = _d_out_scale(peak.item())
             if loss_scale > 1:
@@ -535,6 +562,7 @@ def _device_bucket(
     mask,
     band,
     slopes,
+    sink,
     peak,
 ):
     q, k, v, out, d_out, stats = (operands[name] for name in _FORWARD_INPUTS)
@@ -567,6 +595,7 @@ def _device_bucket(
         for h_start in range(0, q_per_v, head_step):
             h_stop = min(h_start + head_step, q_per_v)
             h = vh * q_per_v + torch.arange(h_start, h_stop, device=device)
+            sink_logits = None if sink is None else sink[h, None, None]
             rows = max(1, budget // (h.numel() * row_width))
             if lkv:
                 kh = h[:, :1] // q_per_k if shared_k else h // q_per_k
@@ -576,7 +605,14 @@ def _device_bucket(
                 stop = min(row + rows, lq)
                 if not lkv:
                     out.write(torch, b, h, row, stop, 0)
-                    stats.write(torch, b, h, row, stop, 0)
+                    stats.write(
+                        torch,
+                        b,
+                        h,
+                        row,
+                        stop,
+                        0 if sink_logits is None else sink_logits,
+                    )
                     continue
                 qb = q.read(torch, b, h, row, stop).float()
                 lhs = qb.flatten(1, 2) if shared_k else qb.flatten(0, 1)
@@ -598,6 +634,8 @@ def _device_bucket(
                     if right is not None:
                         scores.masked_fill_(keys > query + offset + right, -torch.inf)
                 lse = scores.logsumexp(dim=-1, keepdim=True)
+                if sink_logits is not None:
+                    lse = torch.logaddexp(lse, sink_logits)
                 visible = lse.isfinite()
                 lse = torch.where(visible, lse, 0.0)
                 probs = scores.masked_fill_(~visible, -torch.inf).sub_(lse).exp_()
