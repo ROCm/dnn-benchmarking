@@ -58,7 +58,8 @@ the keys below.
 | `engine_filter` | array of string or null | Explicit selections as hex engine IDs, after glob expansion but before exclusions. `null` means all discovered engines. |
 | `excluded_engines` | array of string or null | Unique excluded hipDNN engine IDs in hex, in first-seen order. `null` when none were excluded. Files written before this key do not have it; read it as `null`. |
 | `plugin_paths` | array of string or null | Plugin directories or libraries. Multiple paths for hipDNN follow `engine_filter` after glob expansion. With `--runtime rocke`, the directories supply rocKE descriptors. `null` if no paths apply. |
-| `warmup_iters` | int | `--warmup`. |
+| `warmup_iters` | int | `--warmup` (minimum untimed warmup launches). |
+| `warmup_ms` | float or null | `--warmup-ms` (minimum device warmup time in ms). `0` means a fixed `--warmup` count. `null` in files written before this key. |
 | `iters` | int | `--iters` (minimum timed iterations). |
 | `min_time_ms` | float | `--min-time-ms`. `0` means exactly `iters` samples. |
 | `cache_mode` | string | `warm`, `cold` (read-only capacity sweep), or `rotate` (rotating I/O buffer sets). |
@@ -284,8 +285,10 @@ search wall time, including builds and checks), and `search_timing_mode`.
 |---|---|---|
 | `mode` | string | `staged` (stall-gated device event span), `events` (event pair around each launch), or `block` (event pair around `timing_block` back-to-back launches; samples are `elapsed / timing_block`). |
 | `timer` | string | `hip` (HIP events), `cuda` (native CUDA events for `synthetic`), or `torch` (`torch.cuda.Event`). |
-| `warmup_iters` | int | Untimed launches that actually ran inside `measure()`: priming (and, for torch-driven runtimes — PyTorch, rocKE and AITER — the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
-| `requested_warmup_iters` | int or null | The requested `--warmup` value before adding priming/probe launches. |
+| `warmup_iters` | int | Untimed launches that actually ran inside `measure()`: priming (and, for torch-driven runtimes — PyTorch, rocKE and AITER — the host-sync probe and its rerun) plus the discarded warmups. Always 1 or more. In `block` mode, also the `--warmup-ms` batches and the `--warmup` launches before every sample, the discarded first sample included. See [methodology.md](methodology.md#warmup). |
+| `requested_warmup_iters` | int or null | The requested `--warmup` value before adding priming/probe or `--warmup-ms` launches. |
+| `requested_warmup_ms` | float or null | The requested `--warmup-ms` value. |
+| `warmup_time_ms` | float or null | Summed device time in ms of the warmup launches on the timed path. In `block` mode, only the `--warmup-ms` batches. Priming launches are not included. |
 | `samples` | int | Number of timed samples behind `kernel` and `host` (`n` below). Equal to `--iters` unless `--min-time-ms` extends the loop. |
 | `first_call_ms` | float | Wall time of the first launch inside `measure()` plus a device sync. Includes one-time costs not already paid in `prepare()`. |
 | `capped` | bool | `true` when the `max_iters` cap (`max(10000, --iters)`) stopped the loop before `--min-time-ms` was reached. |

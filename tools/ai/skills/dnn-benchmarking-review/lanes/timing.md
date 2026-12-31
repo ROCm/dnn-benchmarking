@@ -21,12 +21,12 @@ Common machinery, `src/dnn_benchmarking/execution/timing.py` (the only loop; `AG
 | Prime: `enqueue()` + `device_sync`, wall-timed as `first_call_ms` | `timing.py`, `measure` | no |
 | `after_iteration` / `post_first_call` hooks | `timing.py`, `measure` | no |
 | Torch-driven only: second prime `enqueue` under `set_sync_debug_mode("error")` (+1 unchecked rerun if it syncs), `device_sync` | `timing.py`, `_probe_host_sync` | no |
-| Warmup `range(primed, warmup_iters)` through the same flush and gate | `timing.py`, `measure` | discarded |
+| Warmup until `warmup_iters` launches and `warmup_ms` of device time (cap `max_warmup_iters`) through the same flush and gate | `timing.py`, `measure` | discarded |
 | Cold: `_flush_cache` (read sweep, then `device_sync`) before each warmup and timed iteration | `timing.py`, `_flush_cache` | no |
 | Staged: arm gate, `start.record`, `t0`, `enqueue()`, `t1`, `stop.record`, release, `stop.synchronize`, `timed_out` check | `timing.py`, staged measure (HIP and CUDA variants) | start to stop |
 | Events (fallback): `start.record`, `t0`, `enqueue()`, `t1`, `stop.record`, `elapsed_ms()` | `timing.py`, `measure` | includes host gaps |
 | `after_iteration()` after each sample | `timing.py`, `measure` | no |
-| Block (`--timing-block N>1`): per sample `warmup_iters` untimed enqueues + `device_sync`, then N enqueues between one event pair; first sample dropped; no gate | `timing.py`, `_measure_blocks` | span / N |
+| Block (`--timing-block N>1`): untimed batches of N until `warmup_ms`; then per sample `warmup_iters` untimed enqueues + `device_sync`, then N enqueues between one event pair; first sample dropped; no gate | `timing.py`, `_measure_blocks` | span / N |
 | Stop rule: `len>=iters and sum(kernel)>=min_time_ms`, cap `max_iters` | `timing.py`, `measure` and `_measure_blocks` | n/a |
 
 `kernel_ms` is the device event span. `host_ms` is `perf_counter` around `enqueue()` only (`timing.py`).
@@ -45,7 +45,7 @@ What the `enqueue` closure holds, per runtime:
 | rocKE (all) | `after_iteration=_release_retained` (outside span); eager 3D scratch is allocated per launch, so allocation is inside the call for 3D | | | `rocke_executor.py` |
 | AITER | `launch()` under `no_grad` + `torch.cuda.stream`; `auto`/`triton`/`gluon` allocate output inside the call (triton also zero-fills O and LSE; gluon does not); the copy to the graph O is not timed | `hip`/`torch`, default stream | JIT compile (setup `prebuild`); `o.copy_(out)` in `_run_once` only | `aiter_executor.py` |
 | cuDNN | `graph.execute(pack, workspace, handle)` on a dedicated `torch.cuda.Stream` (`wait_stream` on current first); `timer="torch"` always | CUDA events + CUDA gate | plan build; workspace alloc (`_allocate_workspace`) | `cudnn_executor.py`; `timing.py` |
-| cuDNN tune | each candidate through `measure` with `search_policy(warmup=3, iters=5, min_time=0)`; winner = lowest median of 5; mixed staged/events across candidates raises `MixedModeFallbackError` | | candidate plan build in `Timer`s | `cudnn_executor.py` |
+| cuDNN tune | each candidate through `measure` with `search_policy(warmup=3, warmup_ms=0, iters=5, min_time=0)`; winner = lowest median of 5; mixed staged/events across candidates raises `MixedModeFallbackError` | | candidate plan build in `Timer`s | `cudnn_executor.py` |
 | Profiling child | not `measure()`: `warmup+iters` plain `executor.enqueue` with `vps[idx % n_rot]`, one drain; must keep the same submissions as the timed loop (no workspace reset) | | | `cli/internal_profiling.py` |
 
 The worker adds no timed loop; `AGENTS.md` "one timed loop" still holds. It changes which process times PyTorch rows: hipDNN and PyTorch run in separate processes, so check same-device conditions across the two.
@@ -118,13 +118,13 @@ Disclosure check (local, no torch): for each backend name in the `aiter_executor
 
 ### DB-29: Warmup, stop-rule and default drift
 
-**Applies when:** a diff edits `measure` or `_measure_blocks`, `TimingPolicy` (config/benchmark_config.py), or the defaults or semantics of `--warmup`, `--iters`, `--min-time-ms`, `--timing-block`, or `max_iters`.
+**Applies when:** a diff edits `measure` or `_measure_blocks`, `TimingPolicy` (config/benchmark_config.py), or the defaults or semantics of `--warmup`, `--warmup-ms`, `--iters`, `--min-time-ms`, `--timing-block`, or `max_iters`.
 
 **Look for:** a change to warmup count semantics, the stop rule, block-mode per-sample warmup or first-sample discard, or policy defaults. These shift every historical result (clock-ramp samples, bimodality) with no schema signal: running warmup through the timed path changes default timing on every architecture, run-to-run CV, and which mode a bimodal row (for example `conv_dgrad`) lands in (`docs/methodology.md`). Block timing reports the upper median. Warmup runs through the timed path in `measure`; block mode is `_measure_blocks`; cold plus block is refused in `benchmark_config.py`; compare `Measurement.warmup_iters` against `requested_warmup_iters`.
 
 **Prove it:**
 
-- Local mutants (fakes): `range(primed, warmup)` to `range(warmup)`; flip `or` to `and` in the stop rule; drop `discard_first`. Expect the enqueue-count and ordering tests red: `test_warmups_run_the_timed_path_and_are_discarded`, `test_zero_warmup...`, `test_max_iters_caps...`, and the block tests (all in tests/unit/execution/test_timing.py).
+- Local mutants (fakes): start `warmup_done` at 0 instead of `primed`; flip `or` to `and` in the stop rule; drop `discard_first`. Expect the enqueue-count and ordering tests red: `test_warmups_run_the_timed_path_and_are_discarded`, `test_zero_warmup...`, `test_max_iters_caps...`, and the block tests (all in tests/unit/execution/test_timing.py).
 - GPU (GPU host, after approval): before and after runs on every `graphs/*.json`, both runtimes, 2 repeats on one GPU. For a PR that claims no behavior change, `dnn-benchmark compare` (default threshold) must report every pair within noise. For warmup semantics, run the CV experiment (back-to-back warmup against timed-path warmup).
 
 **Tier:** IMPORTANT. BLOCKING if the PR claims no behavior change and `dnn-benchmark compare` reports a regression beyond noise that repeats across runs.

@@ -20,7 +20,8 @@ graphs = [
 # tags = ["workload=headline", "operation=convolution"]
 
 # --- Run ---------------------------------------------------------------------
-warmup = 10          # untimed warmup launches per engine
+warmup = 10          # minimum untimed warmup launches per engine
+warmup_ms = 25.0     # minimum device warmup time per engine in ms (0 = fixed warmup count)
 iters = 100          # minimum timed iterations per engine
 min_time_ms = 0.0    # keep timing until summed kernel time reaches this (0 = exactly iters)
 cache_mode = "warm"  # "warm", "cold" (read-only sweep), or "rotate" (I/O buffer ring)

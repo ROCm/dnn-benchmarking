@@ -293,6 +293,7 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         ),
         "plugin_paths": [str(p) for p in plugin_paths] if plugin_paths else None,
         "warmup_iters": config.warmup_iters,
+        "warmup_ms": config.warmup_ms,
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
         "cache_mode": config.cache_mode,

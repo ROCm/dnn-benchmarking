@@ -182,6 +182,9 @@ class TimingPolicy:
     Attributes:
         warmup_iters: Untimed enqueues before the loop. The loop always runs
             at least one untimed enqueue (priming) even when this is 0.
+        warmup_ms: Keep warming up until the summed device time of the
+            warmups reaches this budget (0 gives a fixed count).
+        max_warmup_iters: Hard cap on untimed enqueues before the loop.
         iters: Minimum number of timed iterations.
         min_time_ms: Keep sampling until the summed device time reaches this
             budget (0 disables the time budget; the loop is then fixed-count).
@@ -200,6 +203,8 @@ class TimingPolicy:
     """
 
     warmup_iters: int = 10
+    warmup_ms: float = 25.0
+    max_warmup_iters: int = 10_000
     iters: int = 100
     min_time_ms: float = 0.0
     max_iters: int = 10_000
@@ -213,6 +218,10 @@ class TimingPolicy:
         """Validate loop bounds and the cache mode; messages name CLI flags."""
         if self.warmup_iters < 0:
             raise ValueError("--warmup must be >= 0")
+        if self.warmup_ms < 0:
+            raise ValueError("--warmup-ms must be >= 0")
+        if self.max_warmup_iters < self.warmup_iters:
+            raise ValueError("max_warmup_iters must be >= warmup_iters")
         if self.iters <= 0:
             raise ValueError("--iters must be >= 1")
         if self.min_time_ms < 0:
@@ -424,7 +433,8 @@ class SuiteConfig:
     correctness for each graph.
 
     Attributes:
-        warmup_iters: Number of warmup iterations per provider/engine.
+        warmup_iters: Minimum number of warmup iterations per provider/engine.
+        warmup_ms: Minimum device warmup time per provider/engine.
         benchmark_iters: Number of benchmark iterations for timing.
         seed: Random seed for reproducible inputs.
         engine_filter: If set, ordered engine selections to run.
@@ -453,6 +463,7 @@ class SuiteConfig:
     """
 
     warmup_iters: int = 10
+    warmup_ms: float = 25.0
     benchmark_iters: int = 100
     seed: int = 0
     engine_filter: Optional[List[int | str]] = None
@@ -545,6 +556,7 @@ class SuiteConfig:
             plugin_paths = default_hipdnn_plugin_paths()
         return cls(
             warmup_iters=args.warmup,
+            warmup_ms=getattr(args, "warmup_ms", SuiteConfig.warmup_ms),
             benchmark_iters=args.iters,
             min_time_ms=args.min_time_ms,
             cache_mode=args.cache_mode,
@@ -604,6 +616,8 @@ class SuiteConfig:
             self.knob_candidates = Path(self.knob_candidates)
         self.timing_policy = TimingPolicy(
             warmup_iters=self.warmup_iters,
+            warmup_ms=self.warmup_ms,
+            max_warmup_iters=max(TimingPolicy.max_warmup_iters, self.warmup_iters),
             iters=self.benchmark_iters,
             min_time_ms=self.min_time_ms,
             max_iters=max(TimingPolicy.max_iters, self.benchmark_iters),

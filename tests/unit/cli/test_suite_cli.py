@@ -769,6 +769,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "engine_filter": None,
         "excluded_engines": None,
         "warmup_iters": 3,
+        "warmup_ms": 25.0,
         "iters": 11,
         "min_time_ms": 5.0,
         "cache_mode": "cold",

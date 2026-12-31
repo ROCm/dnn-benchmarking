@@ -548,6 +548,8 @@ def _pytorch_tuned_argv(
         str(graph_path),
         "--warmup",
         str(config.warmup_iters),
+        "--warmup-ms",
+        str(config.warmup_ms),
         "--iters",
         str(config.benchmark_iters),
         "--min-time-ms",

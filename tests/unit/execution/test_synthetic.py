@@ -460,7 +460,7 @@ def test_config_filters_replace_with_cli(tmp_path, monkeypatch, sizes):
 def test_native_cold_and_rotate_timing(tmp_path, monkeypatch, backend):
     _, native = _install(monkeypatch, backend)
     path = tmp_path / "report.json"
-    flags = ["--synthetic-op", "conv", "--synthetic-size", "small"]
+    flags = ["--synthetic-op", "conv", "--synthetic-size", "small", "--warmup-ms", "0"]
     rc, cold = _result(path, *flags, "--cache-mode", "cold", "--min-time-ms", "1.25")
     assert rc == 0
     plan = cold["graphs"][0]["results"][0]["ootb"]

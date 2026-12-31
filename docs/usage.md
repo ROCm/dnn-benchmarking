@@ -55,7 +55,8 @@ See [graph-store.md](graph-store.md) for the store layout and workload tags.
 
 Defaults and rules. Run `--help` for descriptions.
 
-- `--warmup` default 10. The first launch is timed as `first_call_ms`. Other warmup launches are discarded. At least one launch runs.
+- `--warmup` default 10, minimum applies. The first launch is timed as `first_call_ms`. Other warmup launches are discarded. At least one launch runs.
+- `--warmup-ms` default 25. Warmup continues until the launches reach this device time. 0 gives exactly `--warmup` launches. The cap is `max(10000, --warmup)` launches.
 - `--iters` default 100, minimum applies.
 - `--min-time-ms` 0 gives exactly `--iters` samples. The cap is `max(10000, --iters)`.
 - `--cache-mode {warm,cold,rotate}`, default `warm`.

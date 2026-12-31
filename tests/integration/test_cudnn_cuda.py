@@ -114,7 +114,9 @@ def test_cuda_staging_excludes_host_gap():
                 stream=stream.cuda_stream,
                 torch_stream=stream,
                 timer="torch",
-                policy=TimingPolicy(warmup_iters=2, iters=3, stall_gate=stall_gate),
+                policy=TimingPolicy(
+                    warmup_iters=2, warmup_ms=0.0, iters=3, stall_gate=stall_gate
+                ),
             )
 
         staged, events = run(True), run(False)

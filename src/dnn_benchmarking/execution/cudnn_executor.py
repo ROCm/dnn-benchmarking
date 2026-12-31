@@ -192,7 +192,12 @@ class CudnnExecutor:
         input_ms = 0.0
         timed = declined = 0
         search_policy = replace(
-            self._policy, warmup_iters=3, iters=5, min_time_ms=0, max_iters=5
+            self._policy,
+            warmup_iters=3,
+            warmup_ms=0.0,
+            iters=5,
+            min_time_ms=0,
+            max_iters=5,
         )
         with Timer() as search:
             for index in range(graph.get_execution_plan_count()):

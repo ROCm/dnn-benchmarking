@@ -276,10 +276,15 @@ not copy that operand.
 
 ## Warmup
 
-`--warmup N` (default 10) is a launch count, not a time budget. Priming launches count
-toward N. The remaining `N - 1` launches (`N - 2` for the PyTorch runtime) run through
+`--warmup N` (default 10) sets the minimum launch count. `--warmup-ms MS` (default 25)
+sets the minimum device time. Warmup stops when it meets both limits, or at
+`max(10000, N)` launches. `--warmup-ms 0` gives a fixed count.
+
+Priming launches count toward N, but not toward MS. The other warmup launches run through
 the timed-iteration path. They use the same mode (`staged` or `events`), the same
 per-iteration sync and, in `cold` mode, the same flush. The tool discards their samples.
+In `cold` mode, the wall time of the warmup also meets MS. Thus slow flushes on short
+kernels do not extend the warmup.
 
 This brings GPU clocks and caches to the timed-loop state before the first sample.
 Back-to-back warmup does not: the timed loop syncs after each launch, so clocks can
@@ -288,12 +293,16 @@ warmup gave a kernel CV of 9.7 %. Warmup through the timed path gave 0.95 %. The
 did not change.
 
 - `timing.warmup_iters` is the number of untimed launches that ran inside `measure()`.
-  Outside block mode it is `max(priming launches, --warmup)`. Priming is 1 launch for
+  Outside block mode it is at least `max(priming launches, --warmup)`. Priming is 1 launch for
   hipDNN, and 2 for torch-driven runtimes (PyTorch, rocKE and AITER: first call plus
   host-sync probe). It is 3 when the probe finds a host sync and runs the launch again.
-- `timing.requested_warmup_iters` records the requested `--warmup`.
-- In block mode, `warmup_iters` is the priming launches plus `--warmup` for every sample.
-  The discarded first sample is included.
+- `timing.requested_warmup_iters` and `timing.requested_warmup_ms` record the requested
+  `--warmup` and `--warmup-ms`. `timing.warmup_time_ms` records the summed device time of
+  the warmup launches on the timed path.
+- In block mode, batches of launches run until they reach `--warmup-ms`, before the first
+  sample. `warmup_iters` is the priming launches, these batches, and `--warmup` for every
+  sample. The discarded first sample is included.
+- Each candidate of the cuDNN tuning search uses a fixed count, without `--warmup-ms`.
 
 ## Event-span overhead
 
@@ -378,9 +387,10 @@ samples. With `--min-time-ms 100` it gives about 10000 samples.
 `measure()`). It sets `timing.mode = block`:
 
 1. Run the priming launch (timed as `first_call_ms`).
-2. For each sample: run `--warmup` untimed launches, then drain the device.
-3. Time `N` back-to-back launches in one event pair. Record `elapsed / N`.
-4. Discard the first sample.
+2. Run untimed batches of `N` launches until they reach `--warmup-ms` of device time.
+3. For each sample: run `--warmup` untimed launches, then drain the device.
+4. Time `N` back-to-back launches in one event pair. Record `elapsed / N`.
+5. Discard the first sample.
 
 The stall gate is not used. `N` gated launches can fill the HIP queue and block the
 host before the gate opens. Block timing hides the launch gap between back-to-back
@@ -798,7 +808,7 @@ protocol is the block protocol.
 
 | Feature | dnn-benchmarking | rocKE | PyTorch / Triton |
 |---|---|---|---|
-| Warmup | Fixed count (default 10), through the timed path. Per sample in block mode. | Fixed count (default 5) per sample | `do_bench`: 25 ms budget. Timer: block-size estimate. |
+| Warmup | Minimum count (default 10) and minimum device time (default 25 ms), through the timed path. Block mode repeats the count per sample. | Fixed count (default 5) per sample | `do_bench`: 25 ms budget. Timer: block-size estimate. |
 | Iterations | `--iters` floor plus optional `--min-time-ms`; cap `max(10000, --iters)` | Fixed (default 100) | `do_bench`: 100 ms budget. `blocked_autorange`: 0.2 s minimum. |
 | Event granularity | One pair per launch, stall-gated. Block: one pair around N launches. | One pair around N launches | `do_bench`: one pair per launch |
 | Host launch gaps | Removed (stall gate) | Amortized over N | Amortized (`do_bench`) |
