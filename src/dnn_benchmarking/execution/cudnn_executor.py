@@ -10,6 +10,7 @@ from statistics import median
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from .cudnn_graph import translate
 from .pytorch_dispatch import capture_plan_kernels
+from .sdpa_dropout import rng_dump_pass
 from .timing import MixedModeFallbackError, Timer, measure
 from .tuned_cleanup import is_gpu_failure
 
@@ -32,7 +33,7 @@ def require_cuda_frontend():
 
 
 class CudnnExecutor:
-    def __init__(self, graph_json, policy, frontend, handle):
+    def __init__(self, graph_json, policy, frontend, handle, tensor_infos=()):
         import torch
 
         self._torch = torch
@@ -41,7 +42,8 @@ class CudnnExecutor:
         self.device = torch.device("cuda", torch.cuda.current_device())
         self._stream = torch.cuda.Stream(device=self.device)
         frontend.set_stream(handle, self._stream.cuda_stream)
-        self.graph = translate(graph_json, frontend, handle)
+        self.graph = translate(graph_json, frontend, handle, tensor_infos)
+        self._ragged = any(info.is_ragged for info in tensor_infos)
         self._policy = policy
         self._scalars = {
             t["uid"]: t["value"]
@@ -54,6 +56,16 @@ class CudnnExecutor:
         self.selection = None
         self._workspace = None
         self._pack = None
+
+    @property
+    def buffer_manager(self):
+        if self._ragged:
+            from .cudnn_buffer_manager import CudnnPackedBufferManager
+
+            return CudnnPackedBufferManager
+        from .pytorch_buffer_manager import PyTorchCudaBufferManager
+
+        return PyTorchCudaBufferManager
 
     def _plan(self):
         self.graph.validate()
@@ -282,4 +294,30 @@ class CudnnExecutor:
             candidates_invalid=rejected,
             search_ms=search.elapsed_ms + validation_timer.elapsed_ms - input_ms,
             search_timing_mode=m.mode,
+        )
+
+    def rng_dump_pass(self, graph, infos, inputs, dump_uids):
+        engine_id, knobs = self.graph.get_engine_and_knobs_at_index(
+            self.selection["plan_index"]
+        )
+        self._pack = self._workspace = None
+        try:
+            replay = CudnnExecutor(graph, self._policy, self._fe, self._handle, infos)
+            replay.graph.validate()
+            replay.graph.build_operation_graph()
+            replay.graph.create_execution_plan(engine_id, knobs)
+            replay.graph.build_plan_at_index(0)
+            replay.workspace_size = replay.graph.get_workspace_size()
+        except (*self._declines, ValueError) as e:
+            raise UnsupportedGraphError(str(e)) from e
+
+        def execute(buffers):
+            replay.prepare(buffers.get_tensors())
+            replay.execute_once()
+
+        return rng_dump_pass(
+            lambda: replay.buffer_manager(infos, device=replay.device),
+            inputs,
+            dump_uids,
+            execute,
         )

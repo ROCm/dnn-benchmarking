@@ -112,7 +112,7 @@ def _sdpa_scratch_bytes(
         dropout.mask_uid is not None
         or (dropout.rng_dump_uid is not None and dropout.probability is not None)
     )
-    manual = has_sink or has_dropout  # a manual fp32 forward
+    manual = not backward and (has_sink or has_dropout)
     alibi = _sdpa_bool(node, "alibi_mask")
     try:
         causal, window, bottom_right = _sdpa_derive_mask(node)
@@ -140,6 +140,12 @@ def _sdpa_scratch_bytes(
         if not manual and q_size < 4 and has_stats is not None:
             temporaries = 3
     block = row_bytes * block_rows * temporaries
+    if (
+        backward
+        and _uid_tensor(node.get("outputs") or {}, "dsink_token_tensor_uid", tensors)
+        is not None
+    ):
+        block += rows * block_rows * 4
     if alibi and temporaries:
         # The per-block ALiBi bias (float64, then float32) has no batch
         # dimension: it broadcasts across batch, unlike the score blocks.

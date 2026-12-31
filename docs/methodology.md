@@ -147,6 +147,8 @@ The PyTorch runtime builds SDPA setup from the inputs of the first `enqueue()`.
   fp32 ops: score matmul, softmax with the sinks, output matmul. The fp32 copies of
   Q, K and V, the K/V expansion, the mask and the sink logits are built once. The
   softmax denominator is also the `stats` output.
+- **CPU reference.** It computes dense `stats` from the FP32 scores. It does not use the
+  fused kernel's saved log-sum-exp.
 - **Unsupported GQA rows.** With the default backend, a GQA call that neither Flash
   nor memory-efficient accepts would use math. That backend copies K and V to the
   query head count inside the call. The tool skips these rows and does not time them.
@@ -232,8 +234,16 @@ gradients are sliced back as views, with no added kernel launch.
   `Sq > 1` and `Sq != Skv`, and top-left causal graphs with `Sq != Skv`.
   `--pytorch-rocm-fa-library` applies to the timed backward call too. The tool binds no
   backward for `math`, `cudnn` or `overrideable`, so the row is an error.
-- With `--validate pytorch` on the host, the CPU reference uses the manual fp32 formula
-  of hipDNN's CPU reference.
+- The validation reference uses the manual fp32 formula on both CPU and GPU. For one
+  query row, it accumulates dK and dV in place, without a temporary outer product.
+- PyTorch 2.13 and 2.14 run `bmm` with inner dimension 1 in a Triton kernel with 32-bit
+  offsets, which large outputs overflow
+  ([PyTorch issue 202202](https://github.com/pytorch/pytorch/issues/202202)). The tool
+  disables this override at PyTorch load. CUDA `bmm` then uses cuBLAS.
+- Backward attention sinks use the manual formula. The probabilities use the saved
+  log-sum-exp, which includes the sink. The optional sink gradient is
+  `-P_sink * sum(dO * O)`, summed over batches and query rows per query head. A
+  non-default PyTorch backend cannot time this graph.
 - The timed backward gets the same mask as the forward of setup step 1. A sliding
   window, a bottom-right band with `Sq != Skv` and a bias reach the kernel as one
   additive mask tensor. ALiBi graphs use the manual fp32 formula. The backward has no
@@ -641,7 +651,9 @@ before dropout, `M` is the dropout mask and `s` is the dropout scale.
   before dropout. With attention sinks, the sink joins the softmax before the mask applies.
 - Forward with Philox: same formula, with the engine row's `rng_dump` as `M`.
   `s = 1 / (1 - p)` in float32, where `p` is `dropout_probability`. At `p = 0` the dump
-  applies as is, with `s = 1`. `seed` and `offset` values are not read.
+  applies as is, with `s = 1`. `seed` and `offset` values are not read. For hipDNN and
+  cuDNN, a dense graph without `rng_dump` gets a packed FLOAT dump for one validation
+  launch. The timed graph does not change.
 - Backward with an explicit mask: `inv` is the `dropout_scale_inv` input, or 1 when
   absent. `O` is the forward output the graph gives.
   - `D = rowsum(dO * O) * inv`
@@ -671,27 +683,31 @@ Backward node: `dropout_probability` 0 without a mask, `dropout_scale` or
 `dropout_scale_inv` counts as no dropout, with or without `seed` or `offset`
 (rocm-libraries #15643). Gradients are then those without dropout.
 
-hipDNN backward references still decline `dropout_probability` above 0. The backward
-graph API has no `rng_dump` (rocm-libraries #14358). The FlyDSL backward engines
-(rocm-libraries #15643) serve Philox dropout in backward, but no reference validates them.
+The backward graph API has no `rng_dump` (rocm-libraries #14358), so no reference can
+replay the Philox mask of a backward graph. With `--validate pytorch`, its default and
+tuned plans get `unchecked`.
 
 The Philox mask differs per row. The tool builds each engine row's reference from that
 row's dump. The graph has no `reference` row. All outputs are compared except the dump.
 
-Before the reference is built, the tool checks the dump with the bound the hipDNN
-integration tests use, applied to the count of ones. `n` is the element count, `ones` is
-the count of ones, and `keep = 1 - p` in double precision from float32 `p`:
+Before the reference is built, the tool checks the dump. `n` is the element count, `ones`
+is the count of ones, and `keep = 1 - p` in double precision from float32 `p`:
 
 1. Each value must be 0 or 1. -0.0 counts as 0. NaN fails; the message names the first bad index.
-2. `|ones - keep*n| <= 6*sqrt(keep*(1-keep)*n) + 1`. An empty dump passes.
+2. `|ones - keep*n| <= q + 6*sqrt(keep*(1-keep)*n) + 1`. An empty dump passes.
 
-The count form and the hipDNN rate form are algebraically identical. They diverge at
-rounding. The rate form can reject a dump the count form accepts, for example one
-off-keep element in an all-kept dump at `p = 0`.
+`q = n / 256` for cuDNN with `p > 0`, because its 8-bit threshold can shift the keep rate
+by `1 / 256`. Otherwise `q = 0`. hipDNN uses a 32-bit Philox threshold.
 
 The tool fills the dump with NaN before the validation run. An engine that does not write
 the dump fails step 1 for all `n` and `p`. Without the fill, zeros can pass step 2 for
 small `n` and high `p` (for example `p = 0.9`, `n = 256`).
+
+When hipDNN benchmarks kernels (`--oracle`, `--autotune`), a graph copy with a new
+`rng_dump` can select a different kernel. The tool lets the copy finish its search, then
+records the kernel names, ignoring the FlyDSL dump writer. If the names are unavailable
+or differ from the timed plan, the plan gets `unchecked`. If they match, the tool fills
+the dump with NaN and runs the selected plan again.
 
 The tool does not regenerate the Philox stream from `seed` and `offset`. Neither do the
 hipDNN references, which decline a Philox graph without `rng_dump`. The check shows two things only:
@@ -704,6 +720,14 @@ tolerance cannot tell the dumped mask from another mask. It also cannot catch an
 that does not apply the scale `1 / (1 - p)`, or one that normalizes the softmax again
 after the mask. Such an engine has outputs about `p` too small. It passes when `p` is
 below about the output relative tolerance: 0.03 for bf16, 0.001 for fp16.
+
+A FLOAT `stats` output uses (rtol 0, atol 0.004) when Q or K is bf16, and otherwise the
+fp16 tolerance when Q or K is fp16. `--rtol` and `--atol` take precedence. The bf16 value
+covers rounding the QK product to bf16 before the scale. PyTorch 2.16.0 on CPU (seed 0,
+256 normal queries of size 128, 64 to 4096 keys, scale `1/sqrt(128)`) gave a maximum
+log-sum-exp error against float64 of 3.14e-3 with bf16 products and 8.2e-7 with float32
+products. With equal scores, losing the last 1/64 of the keys changes log-sum-exp by
+about 0.0158.
 
 ## SDPA backward inputs
 
@@ -855,9 +879,10 @@ ends. The tool measures one isolated launch.
   reference does not fit in host memory (see [Validation](usage.md#validation)).
 - **Dropout reference coverage.** The reference supports an explicit dropout mask (forward
   and backward), `dropout_probability` 0 in backward, and Philox forward graphs with an
-  `rng_dump` output. See [Dropout validation](#dropout-validation). It declines:
-  - Philox forward graphs without `rng_dump`;
-  - Philox backward graphs (`dropout_probability` above 0, with `seed` or `offset`);
+  original or synthesized `rng_dump` output. See [Dropout validation](#dropout-validation).
+  It declines:
+  - Philox backward graphs (`dropout_probability` above 0, with `seed` or `offset`), which
+    get `unchecked`;
   - dropout with paged, ragged or variable-length K/V. This is a limit of this tool. hipDNN
     densifies paged and ragged dropout in its own reference.
 - **Per-document masking.** Not supported (`varlen_docmask`). Variable-length SDPA with

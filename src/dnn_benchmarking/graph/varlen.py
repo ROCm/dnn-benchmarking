@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import numpy as np
 
 from ..common.exceptions import UnsupportedGraphError
-from .loader import output_uids, tensors_by_uid
+from .loader import output_uids, tensor_data_type, tensors_by_uid
 from .tensor_info import TensorInfo, VarlenLayout, ragged_fields, tensor_label
 
 _Node = Dict[str, Any]
@@ -147,6 +147,21 @@ def has_varlen_source(node: _Node, tensors_by_uid: Dict[int, Dict[str, Any]]) ->
     return any(uid is not None for uid in sources) or has_ragged_operand(
         operands, tensors_by_uid
     )
+
+
+def sdpa_varlen_alibi_skip_reason(
+    node: _Node, tensors: Dict[int, Dict[str, Any]]
+) -> Optional[str]:
+    if (
+        node.get("type") == "SdpaAttributes"
+        and node_value(
+            node, "alibi_mask", ("parameters", "attributes", "inputs", "outputs")
+        )
+        and not sdpa_operands(node).is_paged
+        and has_varlen_source(node, tensors)
+    ):
+        return "PyTorch does not support ALiBi with variable-length SDPA forward"
+    return None
 
 
 def _is_backward(node: _Node, operands: SdpaOperands) -> bool:
@@ -700,6 +715,27 @@ def _resolve_paged_node(
             )
 
 
+def _sdpa_stats_input_dtype(
+    operands: SdpaOperands,
+    tensors_json: Dict[int, Dict[str, Any]],
+    graph_json: Dict[str, Any],
+) -> Optional[str]:
+    types = set()
+    for uid in (operands.q, operands.k):
+        tensor = tensors_json.get(uid, {})
+        if tensor.get("virtual") and tensor.get("data_type") == "unset":
+            dtype = graph_json.get("intermediate_data_type")
+        else:
+            dtype = tensor_data_type(tensor, graph_json)
+        if dtype is not None:
+            types.add(dtype.lower())
+    if "bfloat16" in types:
+        return "bfloat16"
+    if "half" in types:
+        return "half"
+    return None
+
+
 def resolve_varlen_layouts(
     tensor_infos: List[TensorInfo],
     graph_json: Dict[str, Any],
@@ -723,14 +759,16 @@ def resolve_varlen_layouts(
         uid for uid, t in tensors_json.items() if t.get("virtual")
     }
     layouts: Dict[int, VarlenLayout] = {}
-    stats: Set[int] = set()
+    stats: Dict[int, Optional[str]] = {}
     claimed: Set[int] = set()
     for node in graph_json.get("nodes") or []:
         if not str(node.get("type", "")).startswith("Sdpa"):
             continue
         operands = sdpa_operands(node)
         if node.get("type") == "SdpaAttributes" and operands.stats in infos:
-            stats.add(operands.stats)
+            stats[operands.stats] = _sdpa_stats_input_dtype(
+                operands, tensors_json, graph_json
+            )
         operand_infos = [
             infos[uid] for uid in operands.q_side + operands.kv_side if uid in infos
         ]
@@ -759,6 +797,7 @@ def resolve_varlen_layouts(
                 info,
                 varlen=layouts.get(info.uid, info.varlen),
                 matching_infinities=info.uid in stats or info.matching_infinities,
+                sdpa_stats_input_dtype=stats.get(info.uid, info.sdpa_stats_input_dtype),
             )
             if info.uid in layouts or info.uid in stats
             else info

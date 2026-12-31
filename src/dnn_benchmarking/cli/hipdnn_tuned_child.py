@@ -32,8 +32,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import List, Optional
 
-import numpy as np
-
+from ..common.exceptions import UnsupportedGraphError
 from ..common.rocm_runtime import initialize_pip_rocm_runtime
 from ..config.benchmark_config import TimingPolicy
 from ..execution.buffer_manager import (
@@ -43,16 +42,16 @@ from ..execution.buffer_manager import (
     initialize_buffer_ring,
     load_input_spec,
 )
-from ..execution.executor import Executor
+from ..execution.executor import Executor, hipdnn_rng_dump_pass
 from ..execution.oracle import (
     BENCHMARKING_KNOB,
     FAILURE_FILE,
     RESULT_FILE,
     TUNED_CHILD_ENV,
-    output_file,
+    save_outputs,
 )
 from ..execution.pytorch_dispatch import preload_torch, try_capture_dispatch
-from ..execution.sdpa_dropout import find_rng_dump
+from ..execution.sdpa_dropout import find_rng_dumps, synthesize_rng_dumps
 from ..execution.suite_runner import set_plugin_path
 from ..execution.timing import StallFallbackError
 from ..execution.tuned_validation import (
@@ -140,7 +139,6 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
     graph_json = loader.load_json(args.graph)
     loader.validate(graph_json)
     tensor_infos = loader.extract_tensor_info(graph_json)
-    rng_dump = find_rng_dump(graph_json)
     graph_json_str = json.dumps(graph_json)
     policy: TimingPolicy = args.timing_policy
 
@@ -163,6 +161,8 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
         else hipdnn_input_device(input_data)
     )
     n_rot = max(1, int(args.rotate_count))
+    dump_graph = None
+    validation_skip_reason = None
     with ExitStack() as stack:
         bms = [
             stack.enter_context(BufferManager(tensor_infos, device=device))
@@ -183,24 +183,46 @@ def _measure(args: argparse.Namespace, handle, validation) -> dict:
             lambda: executor.capture_dispatch(handle, variant_pack)
         )
         correctness = None
-        if validation is not None or args.save_outputs:
-            bm.zero_outputs(nan_uids={rng_dump.uid} if rng_dump is not None else ())
-            executor.execute_once(handle, variant_pack)
         if validation is not None:
+            bm.zero_outputs()
+            executor.execute_once(handle, variant_pack)
             correctness = asdict(validation.check(bm, tensor_infos))
         elif args.save_outputs:
-            for tensor_info in bm.get_output_tensors():
-                data = bm.get_output_data(tensor_info.uid)
-                if data is not None:
-                    np.save(output_file(args.out_dir, tensor_info.uid), data)
+            dump_graph = synthesize_rng_dumps(graph_json)
+            if dump_graph is None:
+                bm.zero_outputs(
+                    nan_uids={dump.uid for dump in find_rng_dumps(graph_json)}
+                )
+                executor.execute_once(handle, variant_pack)
+                save_outputs(args.out_dir, bm)
+    build_ms, workspace_bytes = executor.build_time_ms, executor.workspace_size
+    if dump_graph is not None:
+        del executor
+        try:
+            with hipdnn_rng_dump_pass(
+                dump_graph.graph,
+                [*tensor_infos, *dump_graph.outputs],
+                input_data,
+                {dump.uid for dump in find_rng_dumps(dump_graph.graph)},
+                policy,
+                handle,
+                args.engine,
+                knobs,
+                device,
+                expected_kernels=(dispatch or {}).get("kernels") or (),
+            ) as buffers:
+                save_outputs(args.out_dir, buffers)
+        except UnsupportedGraphError as e:
+            validation_skip_reason = f"validation skipped: {e}"
     return {
         "measurement": asdict(m),
-        "build_ms": executor.build_time_ms,
-        "workspace_bytes": executor.workspace_size,
+        "build_ms": build_ms,
+        "workspace_bytes": workspace_bytes,
         "tuning_available": tuning_available,
         "dispatch": dispatch,
         "dispatch_warning": warning,
         "correctness": correctness,
+        "validation_skip_reason": validation_skip_reason,
     }
 
 
