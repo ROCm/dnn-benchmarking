@@ -195,7 +195,12 @@ def _resolve_graphs(args, reporter) -> tuple[list, Optional[List[str]], Optional
     return tmpdirs, files, tarball_source
 
 
-def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> int:
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    tuned_child: bool = False,
+    tuned_worker: bool = False,
+) -> int:
     """CLI entry point.
 
     Args:
@@ -274,6 +279,7 @@ def main(argv: Optional[Sequence[str]] = None, *, tuned_child: bool = False) -> 
             tarball_source=tarball_source,
             argv=[sys.argv[0], *argv],
             tuned_child=tuned_child,
+            tuned_worker=tuned_worker,
         )
     finally:
         for td in tmpdirs:

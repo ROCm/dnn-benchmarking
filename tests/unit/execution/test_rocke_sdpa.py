@@ -69,6 +69,12 @@ def test_size_one_dimension_strides_do_not_matter() -> None:
             id="flag-with-left-bound",
         ),
         pytest.param(
+            lambda g: g["nodes"][0]["attributes"].update(
+                causal_mask=False, right_bound=4
+            ),
+            id="forward-looking-band",
+        ),
+        pytest.param(
             lambda g: g["nodes"][0]["inputs"].update(cu_seq_len_q_tensor_uid=5),
             id="cu_seq_len_q",
         ),

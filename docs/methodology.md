@@ -118,7 +118,8 @@ The PyTorch runtime builds SDPA setup from the inputs of the first `enqueue()`.
   once, before the timed loop. This applies when K and V head counts differ, and
   with `math`, `efficient`, `cudnn` or `overrideable`. Those strict backends can
   reject `enable_gqa`.
-- **Masks and paged layout.** Sliding-window and bottom-right masks are built once.
+- **Masks and paged layout.** Diagonal band masks, including forward-looking and
+  bottom-right bounds, are built once when a graph needs one.
   The dense per-sequence K and V of paged graphs are also built once. A timed paged
   iteration does one SDPA call per sequence. A packed Q (one batch row for all
   sequences) gets one `torch.cat` along the query axis. A Q with one batch row per
@@ -151,7 +152,7 @@ The PyTorch runtime builds SDPA setup from the inputs of the first `enqueue()`.
   query head count inside the call. The tool skips these rows and does not time them.
   On ROCm, Flash rejects any `attn_mask`, and memory-efficient rejects GQA. Skipped
   rows are GQA graphs that need a mask tensor:
-  - a sliding window (any `left_bound`);
+  - a sliding window (any `left_bound` or positive `right_bound`);
   - bottom-right causal with query length above 1 that differs from KV length;
   - an explicit `attn_mask` input;
   - causal (top-left) with query and KV lengths that differ.
@@ -348,6 +349,10 @@ kernel is unchanged. `--input-recipe` selects a named, seeded, versioned recipe
 | `heavy_tail` | 99 % `N(0, 0.8^2)` + 1 % `N(0, 6^2)`, clipped to `±16`. |
 | `legacy` | `U[0, 1)` (with `U[-1, 1)` for fp16 conv). |
 | `zeros` | Zero fill where the data type can represent zero. Positive norm values and E8M0 scales stay at `1.0`. |
+
+For MoE grouped matrix multiplication, the tool divides routed rows evenly among expert
+groups, and generates valid `GATHER` token indices and unique `SCATTER` output slots.
+These routing values do not change with `--input-recipe`.
 
 Recipe version 2:
 
@@ -626,8 +631,13 @@ Find results and rankings of earlier commands remove that setup work. In such a 
 - `kernel_med` measures the kernel the stored result selects. It compares with a cold run
   when both select the same kernel.
 
+Tuned hipDNN and ROCm PyTorch rows use a fresh process for each graph, because consecutive
+MIOpen searches in one process can deadlock. With kept state, CUDA PyTorch can reuse
+in-memory tuning results within a suite. cuDNN reuses its process but searches candidate
+plans for each row.
+
 Use `--fresh-state` for cold first-run numbers. Each OOTB runtime then starts on an empty
-state, which its graphs share. Each tuned child gets its own empty state.
+state, which its graphs share. Each tuned hipDNN or PyTorch row gets its own empty state.
 
 ## Dropout validation
 
