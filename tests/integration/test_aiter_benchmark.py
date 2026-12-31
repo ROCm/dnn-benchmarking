@@ -101,14 +101,63 @@ def test_every_planned_aiter_row_runs_and_matches_pytorch(
 
 
 @pytest.mark.parametrize("dtype", ["half", "bfloat16"])
-@pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
-def test_training_rows_match_pytorch_and_record_kernels(aiter_session, backward, dtype):
-    graph = sdpa_training_graph(backward, b=2, hq=16, hkv=4, s=256, d=128, dtype=dtype)
+def test_training_forward_matches_pytorch_and_records_kernels(aiter_session, dtype):
+    graph = sdpa_training_graph(b=2, hq=16, hkv=4, s=256, d=128, dtype=dtype)
     infos = GraphLoader().extract_tensor_info(graph)
     rows = _validated_rows(aiter_session, graph, infos)
     assert [r.engine_name for r in rows] == ["aiter:auto", "aiter:ck"]
     for row in rows:
         assert row.ootb.dispatch and row.ootb.dispatch["kernels"], row.warnings
+
+
+@pytest.mark.parametrize("dtype", ["half", "bfloat16"])
+@pytest.mark.parametrize("backend", ["auto", "ck"])
+def test_backward_matches_aiter_autograd(aiter_session, backend, dtype):
+    """The supplied O, LSE and dO give the gradients of AITER's own backward.
+
+    The bound ignores kernel rounding, which can exceed the element-wise
+    tolerance of ``--validate``, but not a wrong mask, scale or gradient port.
+    """
+    import torch
+    from aiter.ops import mha
+
+    from dnn_benchmarking.execution.aiter_executor import AiterExecutor, _aiter_asm_dir
+    from dnn_benchmarking.execution.aiter_sdpa import AiterBackend, aiter_problem
+
+    graph = sdpa_training_graph(True, b=2, hq=16, hkv=4, s=256, d=128, dtype=dtype)
+    problem = aiter_problem(graph, GraphLoader().extract_tensor_info(graph))
+    torch.manual_seed(0)
+    q, k, v, do = (
+        torch.randn(2, 256, h, 128, device="cuda").to(getattr(torch, dtype))
+        for h in (16, 4, 4, 16)
+    )
+    leaves = [x.clone().requires_grad_() for x in (q, k, v)]
+    with _aiter_asm_dir():
+        o, lse = mha.flash_attn_func(
+            *leaves,
+            dropout_p=0.0,
+            softmax_scale=problem.scale,
+            causal=True,
+            return_lse=True,
+        )
+        o.backward(do)
+
+    grads = [torch.full_like(x, 7) for x in (q, k, v)]
+    uids = (1, 2, 3, 4, 6, 7, 8, 9)
+    tensors = {
+        uid: x.detach().transpose(1, 2)
+        for uid, x in zip(uids, (q, k, v, o, do, *grads))
+    }
+    tensors[5] = lse.detach().unsqueeze(-1)
+    executor = AiterExecutor(
+        AiterBackend(backend), problem, SuiteConfig().timing_policy
+    )
+    executor.prepare(tensors)
+
+    for got, leaf in zip(grads, leaves):
+        want = leaf.grad.float()
+        assert (got.float() - want).norm() < 0.02 * want.norm()
+    assert executor.capture_dispatch()["kernels"]
 
 
 def _validated_rows(session, graph, infos):

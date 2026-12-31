@@ -31,15 +31,19 @@ from dnn_benchmarking.reporting.suite_results import engine_id_hex
 class _StubResult:
     """hipDNN Error stub with a configurable bad/message state."""
 
-    def __init__(self, bad: bool = False, message: str = ""):
+    def __init__(self, bad: bool = False, message: str = "", code: str = ""):
         self._bad = bad
         self._message = message
+        self._code = code
 
     def is_bad(self) -> bool:
         return self._bad
 
     def get_message(self) -> str:
         return self._message
+
+    def get_code(self) -> str:
+        return self._code
 
 
 class _StubGraph:
@@ -58,7 +62,7 @@ class _StubGraph:
         selected=None,
         hard_fails=False,
         rank_error=None,
-        plans_fail=False,
+        plans_fail=None,
         support_fails=False,
         build_fails=False,
         engine_knobs=None,
@@ -104,7 +108,11 @@ class _StubGraph:
     def create_execution_plans(self):
         self.tick()
         self.plans_created = True
-        return _StubResult(bad=self._plans_fail, message="plan creation failed")
+        return _StubResult(
+            bad=self._plans_fail is not None,
+            message="plan creation failed",
+            code=self._plans_fail,
+        )
 
     def create_execution_plan_ext(self, engine_id, knob_settings):
         self.tick()
@@ -156,6 +164,7 @@ def _executor(warmup_iters: int = 0):
 def _fake_module(graph):
     fake = types.ModuleType("hipdnn_frontend")
     fake.Graph = lambda: graph
+    fake.ErrorCode = types.SimpleNamespace(GRAPH_NOT_SUPPORTED="GRAPH_NOT_SUPPORTED")
     fake.KnobSetting = lambda knob_id, value: types.SimpleNamespace(
         knob_id=knob_id, value=value
     )
@@ -266,14 +275,21 @@ def test_prepare_forced_engine_mismatch_is_skip():
     assert engine_id_hex(111) in str(exc.value)
 
 
-def test_prepare_create_execution_plans_failure_is_execution_error():
-    """A bad create_execution_plans() result on the discovery path is a hard
-    ExecutionError, not an unsupported-graph skip."""
+@pytest.mark.parametrize(
+    "code, error",
+    [
+        ("HIPDNN_BACKEND_ERROR", ExecutionError),
+        ("GRAPH_NOT_SUPPORTED", UnsupportedGraphError),
+    ],
+)
+def test_prepare_create_execution_plans_failure_kind(code, error):
+    """On the unforced path, only "no applicable engine" is a skip."""
     executor = _executor()
-    graph = _StubGraph(ranked=[1], plans_fail=True)
+    graph = _StubGraph(ranked=[1], plans_fail=code)
     with patch.dict(sys.modules, {"hipdnn_frontend": _fake_module(graph)}):
-        with pytest.raises(ExecutionError) as exc:
+        with pytest.raises(error) as exc:
             executor.prepare(handle=object(), engine_id=None)
+    assert exc.type is error  # UnsupportedGraphError is an ExecutionError
     assert "plan creation failed" in str(exc.value)
 
 

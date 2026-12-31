@@ -229,7 +229,9 @@ class Executor:
             self._validated_knobs = None
             result = self._graph.create_execution_plans()
             if result.is_bad():
-                raise ExecutionError(
+                # No applicable engine is a skip, as in discover_engines().
+                unsupported = result.get_code() == hipdnn.ErrorCode.GRAPH_NOT_SUPPORTED
+                raise (UnsupportedGraphError if unsupported else ExecutionError)(
                     f"Failed to create execution plans: {result.get_message()}"
                 )
 
@@ -268,7 +270,8 @@ class Executor:
         Raises:
             ValueError: If ``knobs`` is given without ``engine_id``.
             ExecutionError: If graph building fails.
-            UnsupportedGraphError: If strict knob validation or support fails.
+            UnsupportedGraphError: If no engine applies, or strict knob
+                validation or support fails.
         """
         if knobs and engine_id is None:
             raise ValueError("knobs require an explicit engine_id")
