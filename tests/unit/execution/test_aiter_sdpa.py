@@ -126,13 +126,19 @@ def test_causal_mask_keeps_a_bottom_right_alignment() -> None:
         pytest.param(
             GFX950,
             dict(dtype="bfloat16", d=128),
-            ["auto", "ck", "asm_v3", "opus", "triton", "gluon"],
+            ["auto", "ck", "flydsl", "asm_v3", "opus", "triton", "gluon"],
             id="gfx950-bf16-d128",
         ),
         pytest.param(
             GFX950,
+            dict(dtype="bfloat16", d=64),
+            ["auto", "ck", "flydsl", "opus", "triton", "gluon"],
+            id="gfx950-bf16-d64",
+        ),
+        pytest.param(
+            GFX950,
             dict(dtype="half", d=128),
-            ["auto", "ck", "triton", "gluon"],
+            ["auto", "ck", "flydsl", "triton", "gluon"],
             id="gfx950-fp16-has-no-bf16-only-kernels",
         ),
         pytest.param(
@@ -168,20 +174,27 @@ def test_causal_mask_keeps_a_bottom_right_alignment() -> None:
             ["auto", "ck"],
             id="gfx90a-has-no-triton-config",
         ),
-        pytest.param(GFX950, dict(d=60), ["auto", "triton", "gluon"], id="d-not-x8"),
+        pytest.param(
+            GFX950, dict(d=60), ["auto", "flydsl", "triton", "gluon"], id="d-not-x8"
+        ),
         pytest.param(
             GFX950,
             dict(d=64, d_v=60, causal_mask=False),
-            ["auto"],
+            ["auto", "flydsl"],
             id="v-not-x8-no-ck-no-pe-split",
         ),
         # flash_attn_func pads 250 to 256, which mha_fwd still takes.
-        pytest.param(GFX950, dict(d=250), ["auto", "triton", "gluon"], id="d250"),
+        pytest.param(
+            GFX950, dict(d=250), ["auto", "flydsl", "triton", "gluon"], id="d250"
+        ),
         # Padded above 256, flash_attn_func has no kernel left.
         pytest.param(GFX950, dict(d=257), ["triton", "gluon"], id="d257"),
         pytest.param(GFX950, dict(d=512), ["triton", "gluon"], id="d512"),
         pytest.param(
-            GFX950, dict(d=176, d_v=128), ["auto", "ck"], id="pe-not-power-of-two"
+            GFX950,
+            dict(d=176, d_v=128),
+            ["auto", "ck", "flydsl"],
+            id="pe-not-power-of-two",
         ),
     ],
 )

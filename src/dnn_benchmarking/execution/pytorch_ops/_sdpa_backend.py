@@ -188,15 +188,12 @@ def _selected_sdp_backend(
 
 @contextmanager
 def _prefer_rocm_fa_library(
-    selection: PyTorchSdpaBackendName,
     library: Optional[str],
 ) -> Iterator[None]:
     """Temporarily set PyTorch's ROCm Flash implementation preference."""
     if library is None:
         yield
         return
-    if selection is not PyTorchSdpaBackendName.FLASH:
-        raise ValueError("ROCm Flash preference requires the Flash SDPA category")
     if not torch_support.is_rocm_build():
         raise _rocm_fa_library_unavailable_error(
             library,
@@ -227,13 +224,11 @@ def _prefer_rocm_fa_library(
 
 
 def rocm_fa_library(state: PyTorchSdpaBackendState) -> Optional[str]:
-    """The ROCm Flash library that a Flash call under ``state`` prefers.
+    """Return the ROCm Flash Attention preference under ``state``.
 
-    ``ck`` or ``aotriton``: PyTorch serves its ``Default`` preference with
-    AOTriton. A strict Flash selection applies ``--pytorch-rocm-fa-library``
-    only around each call, so it is applied here too; PyTorch keeps the
-    previous preference when it refuses a library. None on a CUDA build or
-    when torch does not expose the preference.
+    PyTorch uses AOTriton for ``Default``. Return ``None`` when the API is
+    unavailable. Raise ``PyTorchSdpaBackendUnavailableError`` if PyTorch
+    refuses the library.
     """
     if not torch_support.is_rocm_build():
         return None
@@ -241,12 +236,8 @@ def rocm_fa_library(state: PyTorchSdpaBackendState) -> Optional[str]:
     preference = getattr(cuda_backends, "preferred_rocm_fa_library", None)
     if not callable(preference):
         return None
-    with _SDPA_SELECTION_LOCK:
-        if state.selection is PyTorchSdpaBackendName.FLASH:
-            with _prefer_rocm_fa_library(state.selection, state.rocm_fa_library):
-                value = preference()
-        else:
-            value = preference()
+    with _SDPA_SELECTION_LOCK, _prefer_rocm_fa_library(state.rocm_fa_library):
+        value = preference()
     name = str(getattr(value, "name", value)).rsplit(".", 1)[-1].lower()
     return "ck" if name == "ck" else "aotriton"
 
@@ -273,24 +264,16 @@ def strict_sdpa_selection() -> Optional[PyTorchSdpaBackendName]:
 
 @contextmanager
 def native_sdpa_call() -> Iterator[None]:
-    """Scope a native SDPA kernel call made outside ``execute_selected_sdpa``.
+    """Apply the ROCm Flash preference to a default forward or fused backward.
 
-    A backward replays the fused kernel its forward probe selected. PyTorch
-    reads the ROCm Flash preference on each call, so the call runs under the
-    selected preference. Each call counts as a native call of the selected
-    category.
+    Hold the selection lock and count a successful call as native.
     """
     state = _ACTIVE_SDPA_BACKEND.get()
-    if state is None or state.selection is PyTorchSdpaBackendName.DEFAULT:
-        with _SDPA_SELECTION_LOCK:
-            yield
-        return
-    with (
-        _SDPA_SELECTION_LOCK,
-        _prefer_rocm_fa_library(state.selection, state.rocm_fa_library),
-    ):
+    library = state.rocm_fa_library if state is not None else None
+    with _SDPA_SELECTION_LOCK, _prefer_rocm_fa_library(library):
         yield
-    state._native_sdpa_executed = True
+    if state is not None:
+        state._native_sdpa_executed = True
 
 
 def _sdpa_kwargs(
@@ -321,36 +304,39 @@ def default_sdpa_avoids_math(
     scale: Optional[float],
     enable_gqa: bool,
 ) -> bool:
-    """Whether default dispatch picks a fused (Flash/Efficient) kernel.
+    """Whether PyTorch selects a backend other than math for these inputs."""
+    from torch.nn.attention import SDPBackend
 
-    Default dispatch falls back to the math backend only when no fused kernel
-    accepts the call, so this runs the call once restricted to the fused
-    kernels. cuDNN is left out: its default priority relative to math varies
-    across torch releases, so its acceptance proves nothing about the default.
-    """
-    from torch.nn.attention import SDPBackend, sdpa_kernel
-
-    with _SDPA_SELECTION_LOCK:
+    state = _ACTIVE_SDPA_BACKEND.get()
+    library = state.rocm_fa_library if state is not None else None
+    with _SDPA_SELECTION_LOCK, _prefer_rocm_fa_library(library):
         try:
-            with sdpa_kernel(
-                [SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION]
-            ):
-                torch.nn.functional.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    **_sdpa_kwargs(attn_mask, dropout_p, is_causal, scale, enable_gqa),
-                )
+            backend = torch._fused_sdp_choice(
+                query,
+                key,
+                value,
+                **_sdpa_kwargs(attn_mask, dropout_p, is_causal, scale, enable_gqa),
+            )
         except RuntimeError as error:
             if _is_backend_unavailable_error(error):
                 return False
             raise
-    return True
+    return backend != SDPBackend.MATH.value
 
 
 # Where each fused forward saves its log-sum-exp for backward: Flash (GPU and
 # CPU) uses ``logsumexp``, memory-efficient uses ``log_sumexp``.
 _SAVED_LOGSUMEXP_ATTRS = ("_saved_logsumexp", "_saved_log_sumexp")
+
+
+def _sdpa_grad_fn(output: torch.Tensor) -> Any:
+    """Find the SDPA node under Flash's optional output-unpadding slice."""
+    grad_fn = output.grad_fn
+    if grad_fn is not None and grad_fn.name() == "SliceBackward0":
+        ((parent, _),) = grad_fn.next_functions
+        if parent is not None and "FlashAttentionBackward" in parent.name():
+            return parent
+    return grad_fn
 
 
 def fused_logsumexp(output: torch.Tensor, q_len: int) -> Optional[torch.Tensor]:
@@ -361,7 +347,7 @@ def fused_logsumexp(output: torch.Tensor, q_len: int) -> Optional[torch.Tensor]:
     read back from ``output.grad_fn``. ``None`` when the backend saves none
     (the math backend) or the call recorded no autograd node.
     """
-    grad_fn = output.grad_fn
+    grad_fn = _sdpa_grad_fn(output)
     for name in _SAVED_LOGSUMEXP_ATTRS:
         lse = getattr(grad_fn, name, None)
         if isinstance(lse, torch.Tensor):
@@ -399,7 +385,7 @@ def execute_selected_sdpa(
                 query, key, value, **kwargs
             )
     if state is None or state.selection is PyTorchSdpaBackendName.DEFAULT:
-        with _SDPA_SELECTION_LOCK:
+        with native_sdpa_call():
             return torch.nn.functional.scaled_dot_product_attention(
                 query, key, value, **kwargs
             )
@@ -408,10 +394,7 @@ def execute_selected_sdpa(
     with _SDPA_SELECTION_LOCK:
         try:
             with (
-                _prefer_rocm_fa_library(
-                    state.selection,
-                    state.rocm_fa_library,
-                ),
+                _prefer_rocm_fa_library(state.rocm_fa_library),
                 sdpa_kernel(backend),
             ):
                 result = torch.nn.functional.scaled_dot_product_attention(

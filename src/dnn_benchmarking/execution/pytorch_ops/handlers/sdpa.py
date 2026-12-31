@@ -19,10 +19,16 @@ from ....graph.varlen import (
     sdpa_operands,
 )
 from ....metrics.analytical.sdpa import alibi_slopes, sdpa_band
+from ...pytorch_dispatch import (
+    MATH_BACKWARD_NOTE,
+    MATH_FORWARD_NOTE,
+    MANUAL_FORWARD_NOTE,
+)
 from ...sdpa_dropout import SdpaDropout, read_dropout
 from .._common import *  # noqa: F401,F403
 from .._registry import CompiledOp, register_handler
 from .._sdpa_backend import (
+    _sdpa_grad_fn,
     current_philox_dumps,
     default_sdpa_avoids_math,
     execute_selected_sdpa,
@@ -644,6 +650,35 @@ _MATH_BACKEND_MESSAGE = (
 )
 
 
+def _note_default_math(
+    tensors: Dict[int, torch.Tensor],
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_mask: Optional[torch.Tensor],
+    dropout_p: float,
+    is_causal: bool,
+    scale: Optional[float],
+    enable_gqa: bool,
+) -> None:
+    if (
+        isinstance(tensors, ReplayTensors)
+        and strict_sdpa_selection() is None
+        and MATH_FORWARD_NOTE not in tensors.notes
+        and not default_sdpa_avoids_math(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+            is_causal=is_causal,
+            scale=scale,
+            enable_gqa=enable_gqa,
+        )
+    ):
+        tensors.note(MATH_FORWARD_NOTE)
+
+
 def _require_fused_default_sdpa(
     tensors: Dict[int, torch.Tensor],
     q: torch.Tensor,
@@ -660,6 +695,9 @@ def _require_fused_default_sdpa(
     copy this handler keeps out of the timed region.
     """
     if not _gqa_call_is_timed_on_gpu(tensors, q, enable_gqa):
+        _note_default_math(
+            tensors, q, k, v, attn_mask, 0.0, is_causal, scale, enable_gqa
+        )
         return
     if not default_sdpa_avoids_math(
         q,
@@ -706,6 +744,9 @@ def _fused_kv_for_call(
     A call that math would still serve after that is refused.
     """
     if not _gqa_call_is_timed_on_gpu(tensors, q, enable_gqa):
+        _note_default_math(
+            tensors, q, k, v, attn_mask, dropout_p, is_causal, scale, enable_gqa
+        )
         return k, v, enable_gqa
     if default_sdpa_avoids_math(
         q,
@@ -1644,6 +1685,16 @@ def compile_sdpa(
             plan.scale_uid,
             plan.attn_scale_value,
         )
+        if (
+            isinstance(tensors, ReplayTensors)
+            and (
+                plan.sink_uid is not None
+                or philox_dump is not None
+                or plan.dropout_form == _EXPLICIT_DROPOUT
+            )
+            and not reference_sdpa_call()
+        ):
+            tensors.note(MANUAL_FORWARD_NOTE)
         sink = None
         if plan.sink_uid is not None:
             sink = _sink_logits(_tensor(tensors, plan.sink_uid, node), q)
@@ -2112,14 +2163,6 @@ def _check_backward_dropout(
         _check_explicit_dropout(node, graph_json, dropout)
 
 
-_MATH_BACKWARD_NOTE = (
-    "PyTorch SDPA: no fused backward kernel applies (default dispatch chose "
-    "neither the Flash nor the memory-efficient kernel, or the graph uses "
-    "ALiBi, variable lengths or dropout), so the backward runs as a manual "
-    "fp32 flash-attention formula"
-)
-
-
 class _FusedBackward(NamedTuple):
     """A fused SDPA backward kernel call, built once from a forward probe.
 
@@ -2134,6 +2177,7 @@ class _FusedBackward(NamedTuple):
     call: Callable[[torch.Tensor], Tuple[torch.Tensor, ...]]
     rep_k: int
     rep_v: int
+    pads_grad_output: bool
 
 
 def _saved(grad_fn: Any, *names: str) -> Any:
@@ -2188,15 +2232,18 @@ def _prepare_fused_backward(
     """
     k_op, v_op, enable_gqa = _sdpa_kv_operands(k, v, rep_k, rep_v)
     out = _backward_probe(q, k_op, v_op, attn_mask, is_causal, scale, enable_gqa)
-    if enable_gqa and "FlashAttentionBackward" not in _grad_fn_name(out):
+    grad_fn = _sdpa_grad_fn(out)
+    name = grad_fn.name() if grad_fn is not None else ""
+    if enable_gqa and "FlashAttentionBackward" not in name:
         k_op = k.repeat_interleave(rep_k, dim=-3)
         v_op = v.repeat_interleave(rep_v, dim=-3)
         enable_gqa = False
         out = _backward_probe(q, k_op, v_op, attn_mask, is_causal, scale, False)
+        grad_fn = _sdpa_grad_fn(out)
+        name = grad_fn.name() if grad_fn is not None else ""
     if enable_gqa:
         rep_k = rep_v = 1
-    grad_fn = out.grad_fn
-    name = _grad_fn_name(out)
+    pad_do = 0
     if "FlashAttentionBackward" in name:
         aten = torch.ops.aten._scaled_dot_product_flash_attention_backward
         lse_saved = _saved(grad_fn, "_saved_logsumexp")
@@ -2211,8 +2258,33 @@ def _prepare_fused_backward(
             _saved(grad_fn, "_saved_unused", "_saved_philox_offset"),
         )
 
-        def kernel(do, o, lse):
-            return aten(do, q, k_op, v_op, o, lse, *args, scale=scale)
+        q_saved = _saved(grad_fn, "_saved_query")
+        d_qk, d_v = q.shape[-1], v_op.shape[-1]
+        out = _saved(grad_fn, "_saved_output").detach()
+        pad_qk = q_saved.shape[-1] - d_qk
+        pad_v = out.shape[-1] - d_v
+        pad_do = out.shape[-1] - o.shape[-1]
+        if pad_qk or pad_v or pad_do:
+            q_saved = q_saved.detach()
+            k_saved = _saved(grad_fn, "_saved_key").detach()
+            v_saved = _saved(grad_fn, "_saved_value").detach()
+
+            def kernel(do, o, lse):
+                if pad_do:
+                    do = torch.nn.functional.pad(do, (0, pad_do))
+                dq, dk, dv = aten(
+                    do, q_saved, k_saved, v_saved, o, lse, *args, scale=scale
+                )
+                if pad_qk:
+                    dq, dk = dq[..., :d_qk], dk[..., :d_qk]
+                if pad_v:
+                    dv = dv[..., :d_v]
+                return dq, dk, dv
+
+        else:
+
+            def kernel(do, o, lse):
+                return aten(do, q, k_op, v_op, o, lse, *args, scale=scale)
 
     elif "EfficientAttentionBackward" in name:
         aten = torch.ops.aten._scaled_dot_product_efficient_attention_backward
@@ -2252,18 +2324,20 @@ def _prepare_fused_backward(
     # filled once with the graph's O: both are constant inputs.
     lse = torch.zeros_like(lse_saved)
     lse[..., : int(stats.shape[-2])] = stats[..., 0]
-    o_kernel = torch.empty_like(out).copy_(o)
+    o_kernel = torch.empty_like(out)
+    d_o = o.shape[-1]
+    if o_kernel.shape[-1] != d_o:
+        o_kernel[..., :d_o].copy_(o)
+        o_kernel[..., d_o:].zero_()
+    else:
+        o_kernel.copy_(o)
     del out, grad_fn
 
     def call(do: torch.Tensor) -> Tuple[torch.Tensor, ...]:
         with native_sdpa_call():
             return kernel(do, o_kernel, lse)
 
-    return _FusedBackward(call, rep_k, rep_v)
-
-
-def _grad_fn_name(out: torch.Tensor) -> str:
-    return out.grad_fn.name() if out.grad_fn is not None else ""
+    return _FusedBackward(call, rep_k, rep_v, pad_do > 0)
 
 
 def _backward_probe(
@@ -2521,7 +2595,7 @@ def compile_sdpa_backward(
                 "--pytorch-sdpa-backend"
             )
         attn_mask, causal, scale, rep_k, rep_v = resolve(tensors, q, k, v)
-        return _prepare_fused_backward(
+        kernel = _prepare_fused_backward(
             q,
             k,
             v,
@@ -2534,6 +2608,13 @@ def compile_sdpa_backward(
             rep_v,
             dbias_uid is not None,
         )
+        if (
+            kernel is not None
+            and kernel.pads_grad_output
+            and isinstance(tensors, ReplayTensors)
+        ):
+            tensors.timed_work_note("head_padding")
+        return kernel
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
         q = _tensor(tensors, q_uid, node)
@@ -2570,7 +2651,7 @@ def compile_sdpa_backward(
                     )
                 return
             if isinstance(tensors, ReplayTensors):
-                tensors.note(_MATH_BACKWARD_NOTE)
+                tensors.note(MATH_BACKWARD_NOTE)
 
         attn_mask, is_causal, scale_value, rep_k, rep_v = _replay_constant(
             tensors, ("sdpa_bwd_bounds", dq_uid), lambda: resolve(tensors, q, k, v)

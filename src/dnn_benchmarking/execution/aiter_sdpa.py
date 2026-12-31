@@ -11,13 +11,18 @@ forward backend that can run the graph:
 Row                       AITER entry point
 ========================  ======================================================
 ``aiter:auto``            ``aiter.flash_attn_func`` (AITER selects the backend)
-``aiter:ck``              ``aiter.mha_fwd`` (CK tile)
+``aiter:ck``              ``aiter.ops.mha._mha_fwd_ck`` (CK tile)
+``aiter:flydsl``          ``aiter.ops.flydsl.fmha_kernels.flydsl_mha_fwd``
+                          (FlyDSL, gfx950)
 ``aiter:asm_v3``          ``aiter.fmha_v3_fwd`` (hand-written assembly)
 ``aiter:opus``            ``aiter.fmha_fwd_bf16_opus_fwd`` (OPUS, gfx950)
 ``aiter:native_splitkv``  ``aiter.mha_fwd_native_splitkv`` (HIP split-KV, gfx942)
 ``aiter:triton``          ``aiter.ops.triton.attention.mha.flash_attn_func``
 ``aiter:gluon``           the same function with ``backend="gluon"`` (gfx950)
 ========================  ======================================================
+
+The public ``aiter.mha_fwd`` runs FlyDSL on gfx950 and CK tile on the other
+arches, so the ``ck`` and ``flydsl`` rows call the function of one backend.
 
 AITER decides between its compiled backends inside ``_flash_attn_forward``
 with nested ``can_impl_*`` checks that callers cannot reach. :func:`backend_rows`
@@ -30,27 +35,26 @@ pins another commit: check these copies and the entry-point arguments of
 This module needs neither torch nor AITER at import time.
 """
 
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 from ..common.exceptions import UnsupportedGraphError
 from ..graph.tensor_info import TensorInfo
 from .sdpa_graph import DenseSdpa, dense_sdpa
 
-#: Arches where AITER's CK forward kernels, and so ``aiter:auto``, run.
+#: Arches where AITER's CK forward kernels and ``aiter:auto`` run.
 #: AITER's other backends are subsets of these.
 AITER_ARCHES = ("gfx90a", "gfx942", "gfx950")
 
-#: The AITER commit (v0.1.28.post1) whose backend checks :func:`backend_rows`
-#: repeats. It must equal the commit of the ``aiter`` submodule.
-VERIFIED_AITER_COMMIT = "ad0554a97858d8089e92c2d8b5db7017a6efc0f2"
+#: The AITER commit whose backend checks :func:`backend_rows` repeats. It must
+#: equal the commit of the ``aiter`` submodule.
+VERIFIED_AITER_COMMIT = "04fea636d4b324b90309d156760992f7c2435a42"
 
 #: KV byte extent at which the 32-bit buffer offsets of some kernels wrap
 #: (AITER ``_fmha_kv_byte_extent_ge_u32``).
 _KV_EXTENT_LIMIT = 1 << 32
 
-#: Largest head size that AITER's CK forward instances cover.
-_CK_MAX_HEAD_SIZE = 256
+#: Largest head size that AITER's CK and dense FlyDSL forward kernels cover.
+_MAX_HEAD_SIZE = 256
 
 
 @dataclass(frozen=True)
@@ -187,57 +191,48 @@ def _ck_asm_asymmetric_decode_bug(p: DenseSdpa) -> bool:
     )
 
 
-def _env_flag_nonzero(name: str) -> bool:
-    """Match AITER's ``int(os.getenv(name, "0")) != 0`` flag parsing."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return False
-    try:
-        return int(raw.strip()) != 0
-    except ValueError:
-        return False
+def _auto_may_run_opus(p: DenseSdpa) -> bool:
+    """True when ``aiter:auto`` can select OPUS for this problem on gfx950.
 
-
-def _auto_routes_to_opus(p: DenseSdpa, device: AiterDevice) -> bool:
-    """True when ``aiter:auto`` dispatches to OPUS on this device and env."""
-    if device.arch != "gfx950" or p.data_type != "bfloat16":
-        return False
-    heads = _padded_head_sizes(p)
-    if heads == (192, 128):
-        return not _env_flag_nonzero("AITER_DISABLE_FMHA_OPUS")
+    AITER ``_gfx950_bf16_fwd_backend`` selects FlyDSL, ASM or OPUS from
+    measured crossovers in the shape. This repeats only its limits on OPUS.
+    """
     return (
-        heads == (128, 128)
-        and _kv_extent_fits(p, 128)
-        and _env_flag_nonzero("AITER_ENABLE_FMHA_OPUS")
+        p.data_type == "bfloat16"
+        and _padded_head_sizes(p) in ((128, 128), (192, 128))
+        and p.seqlen_q > 128
     )
 
 
 def _auto_runs(p: DenseSdpa, device: AiterDevice) -> bool:
     # flash_attn_func pads both head sizes to a multiple of 8. Above 256 no
     # v3, native, OPUS or FlyDSL path takes a dense fp16/bf16 problem, and the
-    # Triton fallback runs only with CK disabled, so it ends in mha_fwd, which
-    # checks head sizes <= 256 (csrc/py_itfs_ck/mha_fwd_kernels.cu).
-    if max(_padded_head_sizes(p)) > _CK_MAX_HEAD_SIZE:
+    # Triton fallback runs only with CK disabled, so it ends in mha_fwd, whose
+    # CK and FlyDSL kernels both check head sizes <= 256.
+    if max(_padded_head_sizes(p)) > _MAX_HEAD_SIZE:
         return False
-    routes_opus = _auto_routes_to_opus(p, device)
-    # OPUS replaces explicit nonpositive scale with 1/sqrt(Dqk).
-    if routes_opus and p.scale <= 0:
-        return False
-    # When auto does not route to OPUS, asymmetric GQA decode hits CK/ASM's
-    # output reshape bug.
-    if _ck_asm_asymmetric_decode_bug(p) and not routes_opus:
-        return False
-    return True
+    if device.arch == "gfx950":
+        # FlyDSL runs what OPUS and ASM do not take; CK never runs. OPUS
+        # replaces an explicit nonpositive scale with 1/sqrt(Dqk).
+        return p.scale > 0 or not _auto_may_run_opus(p)
+    return not _ck_asm_asymmetric_decode_bug(p)
 
 
 def _ck_runs(p: DenseSdpa, device: AiterDevice) -> bool:
-    # mha_fwd takes head sizes that are multiples of 8 up to 256; this row
-    # launches mha_fwd itself, without flash_attn_func's padding.
+    # The CK kernels take head sizes that are multiples of 8 up to 256; this
+    # row launches them without flash_attn_func's padding.
     heads = (p.head_size_qk, p.head_size_v)
     return (
         all(h % 8 == 0 for h in heads)
-        and max(heads) <= _CK_MAX_HEAD_SIZE
+        and max(heads) <= _MAX_HEAD_SIZE
         and not _ck_asm_asymmetric_decode_bug(p)
+    )
+
+
+def _flydsl_runs(p: DenseSdpa, device: AiterDevice) -> bool:
+    # AITER flydsl_mha_fwd. It pads the head sizes itself.
+    return (
+        device.arch == "gfx950" and max(p.head_size_qk, p.head_size_v) <= _MAX_HEAD_SIZE
     )
 
 
@@ -254,14 +249,14 @@ def _asm_v3_runs(p: DenseSdpa, device: AiterDevice) -> bool:
 
 
 def _opus_runs(p: DenseSdpa, device: AiterDevice) -> bool:
-    # AITER can_impl_fmha_fwd_bf16_opus. aiter:auto runs the 128/128 kernel
-    # only with AITER_ENABLE_FMHA_OPUS=1; this row runs it directly.
+    # AITER can_impl_fmha_fwd_bf16_opus. aiter:auto runs these kernels only
+    # for the shapes that it prefers, and never for 64/64.
     # OPUS replaces scale <= 0 with 1/sqrt(Dqk) instead of honoring the graph.
     if p.scale <= 0:
         return False
     heads = (p.head_size_qk, p.head_size_v)
-    if heads == (128, 128):
-        fits = _kv_extent_fits(p, 128)
+    if heads in ((64, 64), (128, 128)):
+        fits = _kv_extent_fits(p, p.head_size_v)
     else:
         fits = heads == (192, 128)
     return device.arch == "gfx950" and p.data_type == "bfloat16" and fits
@@ -294,6 +289,7 @@ def _gluon_runs(p: DenseSdpa, device: AiterDevice) -> bool:
 _BACKENDS = (
     ("auto", _auto_runs),
     ("ck", _ck_runs),
+    ("flydsl", _flydsl_runs),
     ("asm_v3", _asm_v3_runs),
     ("opus", _opus_runs),
     ("native_splitkv", _native_runs),

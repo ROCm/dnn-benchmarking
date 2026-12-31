@@ -23,14 +23,14 @@ from dnn_benchmarking.reporting.suite_results import (
 TOP_KEYS = {"schema_version", "tool", "run", "environment", "summary", "graphs"}
 RUN_KEYS = {"started_at", "finished_at", "complete", "argv", "config"}
 CONFIG_KEYS = {
-    "runtime", "runtimes", "engine_filter", "plugin_paths", "warmup_iters",
+    "runtime", "runtimes", "engine_filter", "excluded_engines", "plugin_paths", "warmup_iters",
     "warmup_ms", "iters",
     "min_time_ms", "cache_mode", "rotate_buffers", "timing_block", "seed",
-    "input_recipe", "input_recipe_version", "knobs", "sweep_knobs", "validate",
+    "input_recipe", "input_recipe_version", "knobs", "engine_knobs", "sweep_knobs", "validate",
     "rtol", "atol", "reference_precision", "oracle", "autotune",
     "benchmark_work_dir", "fresh_state", "fast",
     "pytorch_sdpa_backend", "pytorch_rocm_fa_library", "pytorch_dispatch",
-    "aiter_rows", "metrics",
+    "aiter_rows", "synthetic_op", "synthetic_size", "metrics",
     "profiling",
 }  # fmt: skip
 PROFILING_KEYS = {"pmc", "trace", "perf", "roofline"}
@@ -52,6 +52,7 @@ GRAPH_KEYS = {
     "graph_id",
     "graph_name",
     "graph_path",
+    "operation",
     "status",
     "error",
     "message",

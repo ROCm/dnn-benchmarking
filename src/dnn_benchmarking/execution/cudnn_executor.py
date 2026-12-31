@@ -9,6 +9,7 @@ from statistics import median
 
 from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from .cudnn_graph import translate
+from .pytorch_dispatch import capture_plan_kernels
 from .timing import MixedModeFallbackError, Timer, measure
 
 
@@ -163,24 +164,39 @@ class CudnnExecutor:
             finally:
                 self._stream.synchronize()
 
-    def tune(self, tensors_ring, rotated_bytes=None, validate=None):
+    def capture_dispatch(self):
+        with (
+            self._torch.cuda.device(self.device),
+            self._torch.cuda.stream(self._stream),
+        ):
+            return capture_plan_kernels(
+                lambda: self._enqueue(self._pack, self._workspace),
+                self._torch.cuda.synchronize,
+            )
+
+    def tune(self, load_ring, rotated_bytes=None, validate=None):
         """Time runnable candidates and select the lowest valid median.
 
         The same timing path measures every candidate. When staging falls
         back for one candidate, rerun the graph, including the search, in
         events mode rather than rank unlike spans.
         """
-        packs = [self._bind(tensors) for tensors in tensors_ring]
-        self._stream.wait_stream(self._torch.cuda.current_stream(self.device))
         graph = self.graph
         with Timer() as planning:
             self._plan()
         build_ms = planning.elapsed_ms
         modes = set()
         candidates = []
+        packs = None
+        input_ms = 0.0
         timed = declined = 0
         search_policy = replace(
-            self._policy, warmup_iters=3, iters=5, min_time_ms=0, max_iters=5
+            self._policy,
+            warmup_iters=3,
+            warmup_ms=0.0,
+            iters=5,
+            min_time_ms=0,
+            max_iters=5,
         )
         with Timer() as search:
             for index in range(graph.get_execution_plan_count()):
@@ -193,6 +209,13 @@ class CudnnExecutor:
                     continue
                 finally:
                     build_ms += build.elapsed_ms
+                if packs is None:
+                    with Timer() as inputs:
+                        packs = [self._bind(tensors) for tensors in load_ring()]
+                        self._stream.wait_stream(
+                            self._torch.cuda.current_stream(self.device)
+                        )
+                    input_ms = inputs.elapsed_ms
                 try:
                     workspace = self._allocate_workspace(size)
                 except self._torch.cuda.OutOfMemoryError:
@@ -255,6 +278,6 @@ class CudnnExecutor:
             candidates_timed=timed,
             candidates_declined=declined,
             candidates_invalid=rejected,
-            search_ms=search.elapsed_ms + validation_timer.elapsed_ms,
+            search_ms=search.elapsed_ms + validation_timer.elapsed_ms - input_ms,
             search_timing_mode=m.mode,
         )

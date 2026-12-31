@@ -7,7 +7,7 @@ import argparse
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Generic, List, Optional, Tuple, TypeVar
 
 
 class ReferenceProviderName(str, Enum):
@@ -37,6 +37,7 @@ class RuntimeName(str, Enum):
     CUDNN = "cudnn"
     ROCKE = "rocke"
     AITER = "aiter"
+    SYNTHETIC = "synthetic"
 
 
 #: Options that only some runtimes honour. An option is accepted when at least
@@ -46,6 +47,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     RuntimeName.HIPDNN: frozenset(
         {
             "--engine",
+            "--exclude-engine",
             "--knob",
             "--sweep-knobs",
             "--knob-candidates",
@@ -64,6 +66,7 @@ RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     # --plugin-path locates the shipped rocKE descriptors.
     RuntimeName.ROCKE: frozenset({"--plugin-path", "--validate pytorch"}),
     RuntimeName.AITER: frozenset({"--validate pytorch"}),
+    RuntimeName.SYNTHETIC: frozenset({"--synthetic-op", "--synthetic-size"}),
 }
 
 
@@ -148,11 +151,18 @@ def _normalize_pytorch_sdpa_settings(
             _one_of("--pytorch-sdpa-backend", PyTorchSdpaBackendName)
         ) from e
 
-    if rocm_fa_library is not None and not isinstance(rocm_fa_library, str):
-        raise ValueError("--pytorch-rocm-fa-library must be a string when set")
-    if rocm_fa_library is not None and selection is not PyTorchSdpaBackendName.FLASH:
+    if rocm_fa_library is not None and (
+        not isinstance(rocm_fa_library, str) or not rocm_fa_library.strip()
+    ):
+        raise ValueError("--pytorch-rocm-fa-library must be a nonblank string when set")
+    if rocm_fa_library is not None and selection not in (
+        PyTorchSdpaBackendName.DEFAULT,
+        PyTorchSdpaBackendName.FLASH,
+        PyTorchSdpaBackendName.EFFICIENT,
+    ):
         raise ValueError(
-            "--pytorch-rocm-fa-library requires --pytorch-sdpa-backend flash"
+            "--pytorch-rocm-fa-library requires --pytorch-sdpa-backend "
+            "default, flash, or efficient"
         )
     return selection, rocm_fa_library
 
@@ -160,7 +170,7 @@ def _normalize_pytorch_sdpa_settings(
 CACHE_MODE_CHOICES = ("warm", "cold", "rotate")
 
 INPUT_RECIPE_CHOICES = ("centered", "llm", "heavy_tail", "legacy", "zeros")
-INPUT_RECIPE_VERSION = 1
+INPUT_RECIPE_VERSION = 2
 
 PMC_SET_CHOICES = ("basic", "memory", "flops", "all")
 
@@ -172,6 +182,9 @@ class TimingPolicy:
     Attributes:
         warmup_iters: Untimed enqueues before the loop. The loop always runs
             at least one untimed enqueue (priming) even when this is 0.
+        warmup_ms: Keep warming up until the summed device time of the
+            warmups reaches this budget (0 gives a fixed count).
+        max_warmup_iters: Hard cap on untimed enqueues before the loop.
         iters: Minimum number of timed iterations.
         min_time_ms: Keep sampling until the summed device time reaches this
             budget (0 disables the time budget; the loop is then fixed-count).
@@ -395,8 +408,11 @@ class MetricsConfig:
         )
 
 
+_EngineKey = TypeVar("_EngineKey", bound=int | str)
+
+
 @dataclass(frozen=True)
-class EngineSelection:
+class EngineSelection(Generic[_EngineKey]):
     """One ordered engine execution selection.
 
     The plugin path is attached to the selection row rather than looked up by
@@ -404,8 +420,9 @@ class EngineSelection:
     plugin builds.
     """
 
-    engine_id: int
+    engine_id: _EngineKey
     plugin_path: Optional[Path] = None
+    knobs: Optional[Dict[str, Any]] = None
 
 
 @dataclass
@@ -416,10 +433,12 @@ class SuiteConfig:
     correctness for each graph.
 
     Attributes:
-        warmup_iters: Number of warmup iterations per provider/engine.
+        warmup_iters: Minimum number of warmup iterations per provider/engine.
+        warmup_ms: Minimum device warmup time per provider/engine.
         benchmark_iters: Number of benchmark iterations for timing.
         seed: Random seed for reproducible inputs.
         engine_filter: If set, ordered engine selections to run.
+        excluded_engines: Engine IDs or globs excluded from hipDNN execution.
         validation: Reference validation configuration (provider + tolerances).
         verbose: If True, print rich per-engine block per graph instead of summary.
         oracle: Build and time a second plan per engine with
@@ -439,20 +458,16 @@ class SuiteConfig:
             the first runtime and ``runtimes`` holds all of them.
         pytorch_sdpa_backend: Strict PyTorch SDPA category selection for
             PyTorch timing or reference execution.
-        pytorch_rocm_fa_library: Optional ROCm Flash Attention implementation
-            preference forwarded to PyTorch with the Flash category.
-        pytorch_dispatch: Record each PyTorch plan's ``dispatch`` object
-            (SDPA backend and GPU kernels) with one untimed torch.profiler
-            launch. Off by default: torch.profiler runs one session per
-            process, and PyTorch has no public check that sees a session
-            that another thread started.
+        pytorch_rocm_fa_library: Optional ROCm Flash Attention library
+            preference for default, Flash, or efficient SDPA.
     """
 
     warmup_iters: int = 10
     warmup_ms: float = 25.0
     benchmark_iters: int = 100
     seed: int = 0
-    engine_filter: Optional[List[int]] = None
+    engine_filter: Optional[List[int | str]] = None
+    excluded_engines: Optional[List[int | str]] = None
     verbose: bool = False
     oracle: bool = False
     metrics: MetricsConfig = field(default_factory=MetricsConfig)
@@ -463,7 +478,6 @@ class SuiteConfig:
     runtime: RuntimeName = RuntimeName.HIPDNN
     pytorch_sdpa_backend: PyTorchSdpaBackendName = PyTorchSdpaBackendName.DEFAULT
     pytorch_rocm_fa_library: Optional[str] = None
-    pytorch_dispatch: bool = False
     #: Sample every knob-filtered candidate on first execute and cache the
     #: winner (HIPDNN_FORCE_BENCHMARKING=1). Off, an engine serves its cold
     #: heuristic's rank-0 pick, so the table measures the heuristic rather than
@@ -475,14 +489,10 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
-    #: Wall-clock limit in seconds of each tuned child (one per hipDNN or
-    #: PyTorch row); 0: none. Finite by default, so a hung search costs one
-    #: row, not the run.
+    #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
-    #: Run every graph through one engine in this process: one hipDNN handle
-    #: with only the plugin under test loaded, primed once, on the kept OOTB
-    #: selection state of the work dir (``common.work_dir``). Needs one
-    #: ``--engine`` and a ``--plugin-path`` that names its plugin library.
+    #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
+    #: ``--plugin-path`` that names its plugin library.
     fast: bool = False
     #: Summed device-time budget per timed loop (0 = fixed iteration count).
     min_time_ms: float = 0.0
@@ -496,6 +506,10 @@ class SuiteConfig:
     input_recipe: str = "centered"
     #: Explicit hipDNN knob pins (``knob_id -> int|float|str``).
     knobs: Optional[Dict[str, Any]] = None
+    engine_knobs: Optional[List[Optional[Dict[str, Any]]]] = None
+    resolved_engine_selections: Optional[List[EngineSelection[int]]] = field(
+        default=None, init=False, repr=False
+    )
     #: Sweep exact candidate knob tuples for explicit hipDNN engines.
     sweep_knobs: bool = False
     #: Optional JSON file supplying exact candidate knob tuples for ``--sweep-knobs``.
@@ -512,6 +526,7 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
+    tuned_child_input_spec: Optional[Path] = field(default=None, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
     #: Every selected runtime, in run order (see :func:`parse_runtimes`).
@@ -519,6 +534,8 @@ class SuiteConfig:
     #: The AITER rows of each graph; ``aiter:auto`` in ``--runtime`` selects
     #: :attr:`AiterRows.AUTO`.
     aiter_rows: AiterRows = field(init=False)
+    synthetic_op: Tuple[str, ...] = ()
+    synthetic_size: Tuple[str, ...] = ()
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "SuiteConfig":
@@ -547,7 +564,9 @@ class SuiteConfig:
             seed=args.seed,
             input_recipe=getattr(args, "input_recipe", "centered"),
             engine_filter=args.engine,
+            excluded_engines=getattr(args, "exclude_engine", None),
             knobs=getattr(args, "knob", None),
+            engine_knobs=getattr(args, "engine_knobs", None),
             sweep_knobs=bool(getattr(args, "sweep_knobs", False)),
             knob_candidates=getattr(args, "knob_candidates", None),
             verbose=args.verbose,
@@ -574,7 +593,6 @@ class SuiteConfig:
             runtime=args.runtime,
             pytorch_sdpa_backend=args.pytorch_sdpa_backend,
             pytorch_rocm_fa_library=args.pytorch_rocm_fa_library,
-            pytorch_dispatch=args.pytorch_dispatch,
             autotune=args.autotune,
             benchmark_work_dir=(
                 str(args.benchmark_work_dir) if args.benchmark_work_dir else None
@@ -583,6 +601,8 @@ class SuiteConfig:
             oracle_timeout_s=args.oracle_timeout,
             fast=args.fast,
             stall_gate=args.stall_gate,
+            synthetic_op=tuple(getattr(args, "synthetic_op", None) or ()),
+            synthetic_size=tuple(getattr(args, "synthetic_size", None) or ()),
         )
 
     def __post_init__(self) -> None:
@@ -607,6 +627,17 @@ class SuiteConfig:
         )
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
+        if self.excluded_engines is not None:
+            self.excluded_engines = list(dict.fromkeys(self.excluded_engines))
+        if any(
+            isinstance(engine_id, int)
+            for engine_id in set(self.engine_filter or ()).intersection(
+                self.excluded_engines or ()
+            )
+        ):
+            raise ValueError(
+                "--engine and --exclude-engine cannot select the same engine"
+            )
         if self.plugin_paths is not None:
             if len(self.plugin_paths) == 0:
                 raise ValueError("--plugin-path must list at least one path")
@@ -626,6 +657,25 @@ class SuiteConfig:
         except ValueError as e:
             raise ValueError(f"--runtime {e}") from e
         self.runtime = self.runtimes[0]
+        if RuntimeName.SYNTHETIC in self.runtimes:
+            if len(self.runtimes) != 1:
+                raise ValueError(
+                    "--runtime synthetic cannot be combined with other runtimes"
+                )
+            unsupported = [
+                ("--fresh-state", self.fresh_state),
+                (
+                    "--pytorch-sdpa-backend",
+                    self.pytorch_sdpa_backend != PyTorchSdpaBackendName.DEFAULT,
+                ),
+                ("--pytorch-rocm-fa-library", self.pytorch_rocm_fa_library is not None),
+                ("--input-recipe", self.input_recipe != "centered"),
+            ]
+            flags = [flag for flag, present in unsupported if present]
+            if flags:
+                raise ValueError(
+                    f"{', '.join(flags)} not supported with --runtime synthetic"
+                )
         if self.oracle and self.autotune:
             # --autotune sets HIPDNN_FORCE_BENCHMARKING=1, which providers apply
             # over the knob, so the OOTB plan would be tuned too.
@@ -649,6 +699,15 @@ class SuiteConfig:
             raise ValueError("--knob requires --engine")
         if self.knobs and self.sweep_knobs:
             raise ValueError("--knob cannot be combined with --sweep-knobs")
+        if self.engine_knobs is not None and (
+            self.engine_filter is None
+            or len(self.engine_knobs) != len(self.engine_filter)
+        ):
+            raise ValueError("Config engine knob entry count must match --engine count")
+        if self.engine_knobs and self.sweep_knobs:
+            raise ValueError(
+                "Config engine knobs cannot be combined with --sweep-knobs"
+            )
         if self.sweep_knobs:
             if self.engine_filter is None:
                 raise ValueError("--sweep-knobs requires --engine")
@@ -660,6 +719,7 @@ class SuiteConfig:
             raise ValueError("--knob-candidates requires --sweep-knobs")
         runtime_options = [
             ("--engine", self.engine_filter is not None),
+            ("--exclude-engine", bool(self.excluded_engines)),
             ("--knob", bool(self.knobs)),
             ("--sweep-knobs", self.sweep_knobs),
             ("--knob-candidates", self.knob_candidates is not None),
@@ -670,6 +730,8 @@ class SuiteConfig:
             ("--autotune", self.autotune),
             ("--oracle", self.oracle),
             ("--plugin-path", self.plugin_paths is not None),
+            ("--synthetic-op", bool(self.synthetic_op)),
+            ("--synthetic-size", bool(self.synthetic_size)),
             (
                 "--validate pytorch",
                 self.validation.provider is ReferenceProviderName.PYTORCH,
@@ -693,12 +755,10 @@ class SuiteConfig:
             self._check_fast()
 
     def _check_fast(self) -> None:
-        """Reject what ``--fast`` cannot do in one process with one engine.
-
-        Validation, the oracle and profiling need torch or other processes.
-        """
+        """Keep fast mode limited to timing one hipDNN engine."""
         rejected = [
             ("--validate", self.validation.enabled),
+            ("--exclude-engine", bool(self.excluded_engines)),
             ("--oracle", self.oracle),
             ("--sweep-knobs", self.sweep_knobs),
             ("--pmc", self.metrics.pmc_set is not None),
@@ -724,7 +784,9 @@ class SuiteConfig:
             return None
         return self.plugin_paths[0]
 
-    def engine_selections_for(self, engine_ids: List[int]) -> List[EngineSelection]:
+    def engine_selections_for(
+        self, engine_ids: List[_EngineKey]
+    ) -> List[EngineSelection[_EngineKey]]:
         """Return ordered engine selections for the provided engine IDs.
 
         ``engine_ids`` is either the explicit ``--engine`` list, where duplicate
@@ -732,22 +794,17 @@ class SuiteConfig:
         Multiple plugin paths are only valid with an explicit engine list and
         are associated positionally with that list.
         """
-        if self.plugin_paths is None:
-            return [EngineSelection(engine_id) for engine_id in engine_ids]
-
-        if len(self.plugin_paths) == 1:
-            plugin_path = self.plugin_paths[0]
-            return [
-                EngineSelection(engine_id, plugin_path=plugin_path)
-                for engine_id in engine_ids
-            ]
-
-        if self.engine_filter is None or len(engine_ids) != len(self.plugin_paths):
+        paths = self.plugin_paths or ()
+        if len(paths) > 1 and len(engine_ids) != len(paths):
             raise ValueError(
                 "--plugin-path entry count must be 1 or match --engine count"
             )
-
+        shared_path = self.plugin_path
         return [
-            EngineSelection(engine_id, plugin_path=plugin_path)
-            for engine_id, plugin_path in zip(engine_ids, self.plugin_paths)
+            EngineSelection(
+                engine_id,
+                paths[i] if len(paths) > 1 else shared_path,
+                self.engine_knobs[i] if self.engine_knobs else None,
+            )
+            for i, engine_id in enumerate(engine_ids)
         ]

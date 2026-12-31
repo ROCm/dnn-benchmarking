@@ -13,6 +13,7 @@ cache lookup otherwise.
 """
 
 import atexit
+import contextlib
 import importlib.util
 import os
 import shutil
@@ -116,6 +117,33 @@ def prepare_aiter_environment() -> None:
     _isolate_hipconfig_from_profiler()
 
 
+@contextlib.contextmanager
+def _aiter_asm_dir() -> Iterator[None]:
+    """Set ``AITER_ASM_DIR`` only while AITER code runs.
+
+    ``import aiter`` points the variable at the kernels of its own checkout
+    and leaves it set. AITER reads it at each first kernel load. ROCm PyTorch
+    embeds another AITER build, which reads the same variable, so its flash
+    attention then loads the checkout's kernels with its own host code. Their
+    arguments can differ, which faults the GPU. Without the variable, that
+    build loads its embedded kernels.
+
+    A value of the caller is restored. AITER's own directory is removed,
+    because an earlier ``import aiter`` can have left it.
+    """
+    previous = os.environ.get("AITER_ASM_DIR")
+    from aiter.jit.core import AITER_ASM_DIR
+
+    os.environ["AITER_ASM_DIR"] = AITER_ASM_DIR
+    try:
+        yield
+    finally:
+        if previous in (None, AITER_ASM_DIR):
+            os.environ.pop("AITER_ASM_DIR", None)
+        else:
+            os.environ["AITER_ASM_DIR"] = previous
+
+
 def _launch_for(
     backend: AiterBackend,
     problem: DenseSdpa,
@@ -139,7 +167,8 @@ def _launch_for(
             q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal
         )
     if name == "ck":
-        return lambda: mha.mha_fwd(
+        # The public mha.mha_fwd runs FlyDSL instead of CK on gfx950.
+        return lambda: mha._mha_fwd_ck(
             q,
             k,
             v,
@@ -152,6 +181,12 @@ def _launch_for(
             return_softmax_lse=False,
             return_dropout_randval=False,
             out=o,
+        )
+    if name == "flydsl":
+        from aiter.ops.flydsl.fmha_kernels import flydsl_mha_fwd
+
+        return lambda: flydsl_mha_fwd(
+            q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal, out=o
         )
     if name == "asm_v3":
         return lambda: mha.fmha_v3_fwd(
@@ -246,9 +281,10 @@ class AiterExecutor:
                 shape that the backend rejects, a HIP error).
         """
         try:
-            launch, o = self._bind_tensors(tensors)
-            with Timer() as t:
-                self._run_once(launch, o)
+            with _aiter_asm_dir():
+                launch, o = self._bind_tensors(tensors)
+                with Timer() as t:
+                    self._run_once(launch, o)
         except ExecutionError:
             raise
         except Exception as e:
@@ -262,7 +298,8 @@ class AiterExecutor:
         """Launch the backend once, write the graph's O tensor and wait."""
         launch = self._require_prepared()
         assert self._o is not None
-        self._run_once(launch, self._o)
+        with _aiter_asm_dir():
+            self._run_once(launch, self._o)
 
     def _run_once(self, launch: Launch, o: torch.Tensor) -> None:
         with (
@@ -282,7 +319,7 @@ class AiterExecutor:
         p = self._problem
         if name in _ALLOCATES_OUTPUT:
             notes.append("output_allocated")
-        if name in ("auto", "triton", "gluon") and (
+        if name in ("auto", "flydsl", "triton", "gluon") and (
             p.head_size_qk % 8 != 0 or p.head_size_v % 8 != 0
         ):
             notes.append("head_padding")
@@ -324,6 +361,7 @@ class AiterExecutor:
             n_rot = 1
         try:
             with (
+                _aiter_asm_dir(),
                 torch.no_grad(),
                 torch.cuda.device(self._device),
                 torch.cuda.stream(self._stream),
@@ -359,13 +397,14 @@ def aiter_device(device: torch.device) -> AiterDevice:
     (:func:`prepare_aiter_environment`).
     """
     prepare_aiter_environment()
-    from aiter.ops.triton.attention.mha import is_gluon_available
+    with _aiter_asm_dir():
+        from aiter.ops.triton.attention.mha import is_gluon_available
 
-    return AiterDevice(
-        arch=torch_support.device_arch(device),
-        num_cus=torch_support.device_num_cus(device),
-        gluon=bool(is_gluon_available()),
-    )
+        return AiterDevice(
+            arch=torch_support.device_arch(device),
+            num_cus=torch_support.device_num_cus(device),
+            gluon=bool(is_gluon_available()),
+        )
 
 
 #: ``(head_size_qk, head_size_v)`` of the prebuild problems: together they

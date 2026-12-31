@@ -19,6 +19,7 @@ import sys
 from typing import Optional, Tuple
 
 from ..common import torch_support
+from ..common.rocm_runtime import profiler_child_env
 from ._diagnostic import warn_once
 from ._tool_resolver import resolve_rocm_tool
 from .gpu_smi import GpuSmiProbe
@@ -59,7 +60,12 @@ def _detect_via_rocminfo() -> GpuIdentity:
         return None, None
     try:
         proc = subprocess.run(
-            [binary], capture_output=True, text=True, timeout=10, check=False
+            [binary],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            env=profiler_child_env(),
         )
     except (OSError, subprocess.SubprocessError) as e:
         warn_once("arch", f"rocminfo invocation failed: {e}")

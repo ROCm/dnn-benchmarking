@@ -172,20 +172,27 @@ def _rocm_build() -> Dict[str, Any]:
     return build
 
 
-def collect_environment_info() -> Dict[str, Any]:
+def collect_environment_info(
+    *, native_device: Optional[Dict[str, Any]] = None
+) -> Dict[str, Any]:
     """Host, GPU and software versions for the result ``environment`` block.
 
     Never raises. ``selection_env`` is filled by the
     suite runner, not here.
     """
-    amdsmi_available = is_amdsmi_available()
-    if not amdsmi_available:
+    use_amdsmi = native_device is None or "rocm_version" in native_device
+    amdsmi_available = use_amdsmi and is_amdsmi_available()
+    if use_amdsmi and not amdsmi_available:
         warn_once(
             "amdsmi",
             "amdsmi not available; GPU clocks, power and throttle status "
             "will not be recorded",
         )
-    gpu_arch, gpu_model = detect_gpu()
+    gpu_arch, gpu_model = (
+        detect_gpu()
+        if native_device is None
+        else (native_device["gpu_arch"], native_device["gpu_model"])
+    )
     info: Dict[str, Any] = {
         "hostname": platform.node() or None,
         "cpu_model": _read_cpu_model(),
@@ -195,13 +202,14 @@ def collect_environment_info() -> Dict[str, Any]:
         "kernel_version": platform.release() or None,
         "gpu_model": gpu_model,
         "gpu_arch": gpu_arch,
-        "hipdnn_version": _hipdnn_version(),
+        "hipdnn_version": _hipdnn_version() if native_device is None else None,
         **_rocm_build(),
         "python_version": platform.python_version(),
         "amdsmi_available": amdsmi_available,
     }
     info.update(cudnn_frontend_version=None, cudnn_frontend_backend_version=None)
-    info.update(_torch_info())
+    if native_device is None:
+        info.update(_torch_info())
     cudnn = sys.modules.get("cudnn")
     if cudnn is not None and info.get("cuda_version"):
         info["cudnn_frontend_version"] = getattr(cudnn, "__version__", None)
@@ -211,9 +219,11 @@ def collect_environment_info() -> Dict[str, Any]:
             )
         except Exception as e:
             warn_once("machine_info", f"cuDNN Frontend version probe failed: {e}")
-    for key, value in GpuSmiProbe().static_info().items():
+    for key, value in (GpuSmiProbe().static_info() if use_amdsmi else {}).items():
         # amdsmi wins where it reports; torch fills e.g. CU count, which
         # some amdsmi builds omit from asic_info.
         if value is not None or key not in info:
             info[key] = value
+    if native_device is not None:
+        info.update(native_device)
     return info

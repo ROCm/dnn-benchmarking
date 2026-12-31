@@ -102,7 +102,7 @@ def fake_aiter(monkeypatch):
     mha = types.ModuleType("aiter.ops.mha")
     for name in (
         "flash_attn_func",
-        "mha_fwd",
+        "_mha_fwd_ck",
         "fmha_v3_fwd",
         "fmha_fwd_bf16_opus_fwd",
         "mha_fwd_native_splitkv",
@@ -110,18 +110,46 @@ def fake_aiter(monkeypatch):
         setattr(mha, name, entry(name))
     triton_mha = types.ModuleType("aiter.ops.triton.attention.mha")
     triton_mha.flash_attn_func = entry("triton.flash_attn_func")
+    flydsl = types.ModuleType("aiter.ops.flydsl.fmha_kernels")
+    flydsl.flydsl_mha_fwd = entry("flydsl_mha_fwd")
     ops = types.ModuleType("aiter.ops")
     ops.mha = mha
     for name, module in (
         ("aiter", types.ModuleType("aiter")),
         ("aiter.ops", ops),
         ("aiter.ops.mha", mha),
+        ("aiter.ops.flydsl", types.ModuleType("aiter.ops.flydsl")),
+        ("aiter.ops.flydsl.fmha_kernels", flydsl),
         ("aiter.ops.triton", types.ModuleType("aiter.ops.triton")),
         ("aiter.ops.triton.attention", types.ModuleType("aiter.ops.triton.attention")),
         ("aiter.ops.triton.attention.mha", triton_mha),
     ):
         monkeypatch.setitem(sys.modules, name, module)
     return calls
+
+
+@pytest.mark.parametrize(
+    "before, after",
+    [(None, None), ("/aiter/hsa/", None), ("/mine", "/mine")],
+    ids=["unset", "left-by-import", "caller"],
+)
+def test_aiter_asm_dir_is_set_only_while_aiter_runs(monkeypatch, before, after):
+    # ROCm PyTorch's own AITER build reads AITER_ASM_DIR. Left set, its flash
+    # attention loads the checkout's kernels and can fault the GPU.
+    core = types.ModuleType("aiter.jit.core")
+    core.AITER_ASM_DIR = "/aiter/hsa/"
+    for name in ("aiter", "aiter.jit"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "aiter.jit.core", core)
+    # setenv first so that teardown removes what the function sets.
+    monkeypatch.setenv("AITER_ASM_DIR", before or "")
+    if before is None:
+        monkeypatch.delenv("AITER_ASM_DIR")
+
+    with pytest.raises(RuntimeError), aiter_executor._aiter_asm_dir():
+        assert os.environ["AITER_ASM_DIR"] == "/aiter/hsa/"
+        raise RuntimeError("an AITER launch failed")
+    assert os.environ.get("AITER_ASM_DIR") == after
 
 
 def _problem(causal, bottom_right):
@@ -148,7 +176,8 @@ def _problem(causal, bottom_right):
 #: and whether it writes the graph's output tensor.
 _ENTRY_POINTS = {
     "auto": ("flash_attn_func", "causal", False),
-    "ck": ("mha_fwd", "is_causal", True),
+    "ck": ("_mha_fwd_ck", "is_causal", True),
+    "flydsl": ("flydsl_mha_fwd", "causal", True),
     "asm_v3": ("fmha_v3_fwd", "is_causal", True),
     "opus": ("fmha_fwd_bf16_opus_fwd", "causal", True),
     "native_splitkv": ("mha_fwd_native_splitkv", "causal", True),

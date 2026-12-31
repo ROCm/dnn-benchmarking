@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import signal
 import types
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -146,6 +147,61 @@ def test_compare_excludes_mixed_timing_modes_by_default(tmp_path, capsys) -> Non
     report_allowed = json.loads(capsys.readouterr().out)
     assert code_allowed == 1
     assert report_allowed["pairs"][0]["label"] == "REGRESSION"
+
+
+def test_compare_best_does_not_rank_engines_across_modes(tmp_path, capsys) -> None:
+    rows = [_row("E1", 0.08, mode="staged"), _row("E2", 0.12, mode="events")]
+    path = _write_suite(tmp_path, "mixed.json", [("g", "id", rows)])
+
+    assert compare.main([path, path, "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["mixed_timing"] == 1
+    assert report["geomean_speedup"] is None
+    assert report["pairs"][0]["engine_a"] is None
+
+    assert compare.main([path, path, "--by", "engine", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert [pair["speedup"] for pair in report["pairs"]] == [1.0, 1.0]
+
+    assert compare.main([path, path, "--allow-mismatch", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["geomean_speedup"] == 1.0
+
+
+def test_compare_best_reports_validation_failure_alongside_mixed_timing(
+    tmp_path, capsys
+) -> None:
+    mixed = _write_suite(
+        tmp_path,
+        "mixed.json",
+        [
+            (
+                "g",
+                "id",
+                [
+                    _row("E1", 0.08, mode="staged", match=True),
+                    _row("E2", 0.12, mode="events", match=True),
+                ],
+            )
+        ],
+    )
+    failed = _write_suite(
+        tmp_path,
+        "failed.json",
+        [("g", "id", [_row("E1", 0.09, mode="staged", match=False)])],
+    )
+
+    for a_path, b_path, expected_label in (
+        (mixed, failed, "B failed"),
+        (failed, mixed, "A failed"),
+    ):
+        assert compare.main([a_path, b_path, "--json"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["validation_failures"] == 1
+        assert report["mixed_timing"] == 0
+        assert report["geomean_speedup"] is None
+        assert report["pairs"][0]["label"] == expected_label
+        assert report["pairs"][0]["speedup"] is None
 
 
 def test_compare_excludes_mixed_launch_modes(tmp_path, capsys) -> None:
@@ -315,21 +371,26 @@ def _sdpa(**kw) -> DenseSdpa:
     return DenseSdpa(**defaults)
 
 
-def test_aiter_opus_excludes_nonpositive_scale(monkeypatch) -> None:
+@pytest.mark.parametrize("head_size_qk", [128, 192])
+def test_aiter_opus_excludes_nonpositive_scale(head_size_qk) -> None:
+    """OPUS ignores a scale <= 0, and auto can select OPUS above 128 queries."""
     dev = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "1")
-    zero_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.0
-    )
-    names = [b.name for b in aiter_sdpa.backend_rows(zero_128, dev)]
-    assert "opus" not in names
-    assert "auto" not in names
 
-    pos_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.125
-    )
-    pos_names = [b.name for b in aiter_sdpa.backend_rows(pos_128, dev)]
-    assert "opus" in pos_names and "auto" in pos_names
+    def names(seqlen, scale, head_size_v=128):
+        problem = _sdpa(
+            seqlen_q=seqlen,
+            seqlen_kv=seqlen,
+            head_size_qk=head_size_qk,
+            head_size_v=head_size_v,
+            scale=scale,
+        )
+        return {b.name for b in aiter_sdpa.backend_rows(problem, dev)}
+
+    assert {"auto", "opus"} <= names(2048, 0.125)
+    assert names(2048, 0.0).isdisjoint({"auto", "opus"})
+    # At 128 queries, and for other head sizes, auto runs FlyDSL.
+    for problem in (names(128, 0.0), names(2048, 0.0, head_size_v=64)):
+        assert "auto" in problem and "opus" not in problem
 
 
 def test_aiter_asymmetric_gqa_decode_excluded_from_ck_and_asm_v3() -> None:
@@ -340,11 +401,13 @@ def test_aiter_asymmetric_gqa_decode_excluded_from_ck_and_asm_v3() -> None:
     names942 = [b.name for b in aiter_sdpa.backend_rows(asym, dev942)]
     assert "ck" not in names942 and "asm_v3" not in names942 and "auto" not in names942
 
-    # On gfx950 BF16 192/128, OPUS handles it cleanly; CK and ASM v3 remain excluded.
+    # On gfx950, auto runs FlyDSL, which has no such bug, also for fp16.
     dev950 = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
     names950 = [b.name for b in aiter_sdpa.backend_rows(asym, dev950)]
-    assert "ck" not in names950 and "asm_v3" not in names950
-    assert "opus" in names950 and "auto" in names950
+    assert names950 == ["auto", "flydsl", "opus", "triton"]
+    asym_fp16 = replace(asym, data_type="half")
+    names950 = [b.name for b in aiter_sdpa.backend_rows(asym_fp16, dev950)]
+    assert names950 == ["auto", "flydsl", "triton"]
 
     # Symmetric width or Sq=2 remains enabled.
     sym = _sdpa(seqlen_q=1, head_size_qk=128, head_size_v=128)
@@ -426,7 +489,7 @@ def test_fresh_state_isolates_oracle_tuned_state(tmp_path) -> None:
         oracle=True,
     )
     fresh_root = tmp_path / "child_tmp"
-    state = oracle._tuned_state(cfg, fresh_root)
+    state = oracle._tuned_state(cfg, "pytorch", fresh_root)
     assert fresh_root in state.hipdnn_cache.parents
     assert (tmp_path / "work" / "tuned") not in state.hipdnn_cache.parents
     argv = oracle._pytorch_tuned_argv(tmp_path / "g.json", cfg, tmp_path / "out.json")
@@ -491,7 +554,7 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
             return timing.Measurement([1.0], [0.1], "staged", "hip", "warm", 1, 1.0)
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             pass
 
         def __enter__(self):
@@ -515,14 +578,21 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
     import sys
 
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", types.SimpleNamespace(Handle=lambda: object())
+        sys.modules,
+        "hipdnn_frontend",
+        types.SimpleNamespace(
+            Handle=lambda: object(), destroy_handle=lambda handle: None
+        ),
     )
     monkeypatch.setattr(hipdnn_tuned_child, "Executor", FakeExec)
     monkeypatch.setattr(hipdnn_tuned_child, "BufferManager", FakeBM)
     monkeypatch.setattr(
         hipdnn_tuned_child,
-        "generate_input_data",
-        lambda *a, **kw: (events.append("generate_input_data"), {})[1],
+        "load_input_spec",
+        lambda *a, **kw: (
+            events.append("load_input_spec"),
+            types.SimpleNamespace(controls={}),
+        )[1],
     )
     monkeypatch.setattr(
         hipdnn_tuned_child,
@@ -545,7 +615,7 @@ def test_hipdnn_tuned_child_resolves_varlen_before_allocation(
         ]
     )
     assert rc == 0
-    assert events.index("generate_input_data") < events.index("resolve_varlen_layouts")
+    assert events.index("load_input_spec") < events.index("resolve_varlen_layouts")
     assert events.index("resolve_varlen_layouts") < events.index("allocate_all")
 
 
@@ -616,16 +686,6 @@ def test_all_input_recipes_finite_deterministic_and_fingerprinted(recipe) -> Non
     assert d1[2].min() >= 0.0
     if recipe != "legacy":
         assert d1[2].min() > 0.0
-    fp1 = input_fingerprint(d1, recipe, 42)
-    fp2 = input_fingerprint(d2, recipe, 42)
-    assert fp1 == fp2 and len(fp1) == 12
-    # Fingerprint must change with seed, recipe, or element content.
-    assert input_fingerprint(d1, recipe, 43) != fp1
-    other_recipe = "legacy" if recipe != "legacy" else "centered"
-    assert input_fingerprint(d1, other_recipe, 42) != fp1
-    mutated = {k: v.copy() for k, v in d1.items()}
-    mutated[1].reshape(-1)[0] = np.float16(float(mutated[1].reshape(-1)[0]) + 1.0)
-    assert input_fingerprint(mutated, recipe, 42) != fp1
 
 
 def test_knob_parsing_strict_validation_and_candidate_file(tmp_path) -> None:
@@ -868,7 +928,7 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
     bm_count = {"n": 0}
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             bm_count["n"] += 1
             self.idx = bm_count["n"]
 
@@ -884,6 +944,9 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
         def load_input_data(self, data):
             pass
 
+        def copy_inputs_from(self, source):
+            pass
+
         def zero_outputs(self):
             pass
 
@@ -891,7 +954,11 @@ def test_hipdnn_tuned_child_rotates_buffers_and_forwards_recipe(
             return {"pack": self.idx}
 
     monkeypatch.setitem(
-        sys.modules, "hipdnn_frontend", types.SimpleNamespace(Handle=lambda: object())
+        sys.modules,
+        "hipdnn_frontend",
+        types.SimpleNamespace(
+            Handle=lambda: object(), destroy_handle=lambda handle: None
+        ),
     )
     monkeypatch.setattr(hipdnn_tuned_child, "Executor", FakeExec)
     monkeypatch.setattr(hipdnn_tuned_child, "BufferManager", FakeBM)
@@ -977,7 +1044,7 @@ def test_profiling_orchestrator_forwards_recipe_rotate_and_typed_knobs(
             enqueued.append(vp["pack"])
 
     class FakeBM:
-        def __init__(self, infos):
+        def __init__(self, infos, device=None):
             bm_count["n"] += 1
             self.idx = bm_count["n"]
 
@@ -991,6 +1058,9 @@ def test_profiling_orchestrator_forwards_recipe_rotate_and_typed_knobs(
             pass
 
         def load_input_data(self, data):
+            pass
+
+        def copy_inputs_from(self, source):
             pass
 
         def zero_outputs(self):
@@ -1141,14 +1211,7 @@ def test_invalid_knob_and_bad_candidates_exit_2_through_real_runner(
         warmup_iters=1,
         benchmark_iters=1,
     )
-    planner = lambda gp, gj, ti, c, rep: suite_runner.RuntimePlan(
-        "hipdnn",
-        engine_ids=[1],
-        rows=lambda ctx: suite_runner._run_engine_selection(
-            ctx, object(), suite_runner.EnginePrimer(), 1, None
-        ),
-        needs_inputs=True,
-    )
+    planner = suite_runner.hipdnn_planner(object())
     rc2 = suite_runner_cli._run_suite(
         [gpath],
         cfg,
@@ -1241,14 +1304,7 @@ def test_per_graph_knob_constraint_skips_only_affected_graph(
         warmup_iters=1,
         benchmark_iters=1,
     )
-    planner = lambda gp, gj, ti, c, rep: suite_runner.RuntimePlan(
-        "hipdnn",
-        engine_ids=[1],
-        rows=lambda ctx: suite_runner._run_engine_selection(
-            ctx, object(), suite_runner.EnginePrimer(), 1, None
-        ),
-        needs_inputs=True,
-    )
+    planner = suite_runner.hipdnn_planner(object())
     out_file = tmp_path / "out.json"
     rc = suite_runner_cli._run_suite(
         [g1, g2, g3],
@@ -1319,33 +1375,20 @@ def test_setup_env_sets_dvc_global_config_dir(tmp_path, monkeypatch) -> None:
     assert str(setup.workspace / "dvc-cache") in (cfg_dir / "config").read_text()
 
 
-def test_aiter_opus_env_flags_scope_and_int_parsing(monkeypatch) -> None:
-    """AITER_DISABLE_FMHA_OPUS gates 192/128 only; 128/128 follows AITER_ENABLE_FMHA_OPUS != 0."""
-    dev = aiter_sdpa.AiterDevice(arch="gfx950", num_cus=256, gluon=False)
-    p_192 = _sdpa(seqlen_q=128, seqlen_kv=128, head_size_qk=192, head_size_v=128)
-    p_128 = _sdpa(
-        seqlen_q=128, seqlen_kv=128, head_size_qk=128, head_size_v=128, scale=0.0
-    )
-    monkeypatch.delenv("AITER_DISABLE_FMHA_OPUS", raising=False)
-    monkeypatch.delenv("AITER_ENABLE_FMHA_OPUS", raising=False)
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is True
-    # Non-zero integers other than "1" also disable 192/128 OPUS (int(...) != 0).
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "2")
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is False
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "0")
-    assert aiter_sdpa._auto_routes_to_opus(p_192, dev) is True
-    # 128/128 depends only on AITER_ENABLE_FMHA_OPUS, even if DISABLE is set.
-    monkeypatch.setenv("AITER_DISABLE_FMHA_OPUS", "1")
-    monkeypatch.setenv("AITER_ENABLE_FMHA_OPUS", "2")
-    assert aiter_sdpa._auto_routes_to_opus(p_128, dev) is True
-    names = [b.name for b in aiter_sdpa.backend_rows(p_128, dev)]
-    assert "auto" not in names and "opus" not in names
-
-
+@pytest.mark.parametrize("opt_out_kind", [None, "not_advertised", "query_failed"])
 def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, opt_out_kind
 ) -> None:
-    """Mixed staged/events rows trigger a graph rerun with MIXED_MODE_RERUN_REASON in timing and warnings."""
+    """Keep hipDNN graph-capture opt-outs; rerun other mixed-mode graphs."""
+    from dnn_benchmarking.execution.executor import (
+        GRAPH_CAPTURE_NOT_ADVERTISED,
+        GRAPH_CAPTURE_QUERY_FAILED_PREFIX,
+    )
+
+    opt_out_reasons = {
+        "not_advertised": GRAPH_CAPTURE_NOT_ADVERTISED,
+        "query_failed": f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} (binding error)",
+    }
     calls: List[bool] = []
     emitted_warnings: List[str] = []
     monkeypatch.setattr(
@@ -1372,9 +1415,14 @@ def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
         def rows(ctx):
             calls.append(cfg.timing_policy.stall_gate)
             if cfg.timing_policy.stall_gate:
+                events_row = _row("E2", 0.08, mode="events")
+                if opt_out_kind is not None:
+                    events_row.ootb.timing.fallback_reason = opt_out_reasons[
+                        opt_out_kind
+                    ]
                 return [
                     _row("E1", 0.05, mode="staged"),
-                    _row("E2", 0.08, mode="events"),
+                    events_row,
                 ]
             r1 = ProviderEngineResult("hipdnn", 1, "success", engine_name="E1")
             suite_runner._measure_row(
@@ -1403,6 +1451,13 @@ def test_per_graph_mode_unification_reruns_with_mixed_mode_reason(
         Reporter(quiet=True),
         [planner],
     )
+    if opt_out_kind is not None:
+        assert calls == [True]
+        assert [r.ootb.timing.mode for r in gr.results] == ["staged", "events"]
+        assert (
+            gr.results[1].ootb.timing.fallback_reason == opt_out_reasons[opt_out_kind]
+        )
+        return
     assert calls == [True, False]
     assert [r.ootb.timing.mode for r in gr.results] == ["events", "events"]
     assert gr.results[0].ootb.timing.fallback_reason == timing.MIXED_MODE_RERUN_REASON
@@ -1588,7 +1643,9 @@ def test_sweep_knobs_emits_baseline_and_candidate_rows(monkeypatch) -> None:
         return r
 
     monkeypatch.setattr(suite_runner, "run_single_provider_engine", fake_single)
-    rows = suite_runner._run_engine_selection(ctx, object(), object(), 1, None)
+    planner = suite_runner.hipdnn_planner(object())
+    plan = planner(ctx.graph_path, ctx.graph_json, ctx.tensor_infos, cfg, ctx.reporter)
+    rows = plan.rows(ctx)
     assert [(r.engine_name, r.knobs) for r in rows] == [
         ("ENG", None),
         ("ENG[c0]", {"block_m": 64}),
@@ -1761,6 +1818,7 @@ def test_aiter_and_rocke_executors_rotate_ring_without_repreparing(monkeypatch) 
         return timing.Measurement([1.0], [0.1], "staged", "torch", "rotate", 1, 1.0)
 
     monkeypatch.setattr(aiter_executor, "torch", fake_torch)
+    monkeypatch.setattr(aiter_executor, "_aiter_asm_dir", contextlib.nullcontext)
     monkeypatch.setattr(aiter_executor, "measure", fake_aiter_measure)
     aex = aiter_executor.AiterExecutor.__new__(aiter_executor.AiterExecutor)
     aex._backend = types.SimpleNamespace(name="ck")

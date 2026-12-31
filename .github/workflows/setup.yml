@@ -42,6 +42,7 @@ jobs:
       matrix:
         include:
           - os: aws-linux-scale-rocm-small
+            runner: az-linux-scale-rocm-small-prod
             platform: linux
           - os: aws-windows-scale-rocm-prod
             runner: az-windows-scale-rocm-default-prod
@@ -131,6 +132,7 @@ jobs:
       - name: Install test extras and run full suite on hardware
         env:
           DNN_BENCH_WORKSPACE: ${{ github.workspace }}/.ci-gpu-workspace
+          DNN_BENCH_REQUIRE_SYNTHETIC_GPU: "1"
         run: |
           source .ci-gpu-workspace/.venv/bin/activate
           pip install -e ".[test]"

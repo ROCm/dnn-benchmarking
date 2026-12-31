@@ -275,19 +275,20 @@ class StalledRegionTimer:
         return (t1 - t0) * 1000.0, float(self._start.elapsed_time(self._stop))
 
 
-class _CudaRegionTimer:
-    def __init__(self, events: EventTimer, stream: Any) -> None:
-        from .cuda_stall_gate import CudaStallGate
-
+class _GatedRegionTimer:
+    def __init__(self, events, gate, label: str) -> None:
         self._events = events
-        self._gate = CudaStallGate(stream)
+        self._gate = gate
+        self._label = label
 
     def measure(self, enqueue: Callable[[], None]) -> Tuple[float, float]:
         try:
             try:
                 self._gate.arm()
-            except RuntimeError as e:
-                raise StallFallbackError(f"CUDA stall gate could not arm: {e}") from e
+            except (RuntimeError, ExecutionError) as e:
+                raise StallFallbackError(
+                    f"{self._label} stall gate could not arm: {e}"
+                ) from e
             self._events.start()
             t0 = time.perf_counter()
             enqueue()
@@ -297,7 +298,9 @@ class _CudaRegionTimer:
             self._gate.release()
         kernel = self._events.elapsed_ms()
         if self._gate.complete():
-            raise StallFallbackError("CUDA stall watchdog invalidated the measurement")
+            raise StallFallbackError(
+                f"{self._label} stall watchdog invalidated the measurement"
+            )
         return (t1 - t0) * 1000.0, kernel
 
     def close(self) -> None:
@@ -680,6 +683,8 @@ def measure(
     rotated_buffers: int = 1,
     rotated_bytes: Optional[int] = None,
     timed_work_notes: Optional[Sequence[str]] = None,
+    native: Any = None,
+    hip_staging_unavailable_reason: Optional[Callable[[], Optional[str]]] = None,
 ) -> Measurement:
     """Prime, warm up, then time ``enqueue`` per ``policy`` (a ``TimingPolicy``).
 
@@ -687,7 +692,8 @@ def measure(
     ``first_call_ms``. For torch-driven enqueues (``torch_stream`` given) one
     more priming enqueue runs under ``torch.cuda.set_sync_debug_mode("error")``;
     if it synchronizes, the loop uses events mode. The rest of
-    ``policy.warmup_iters`` run through the timed-iteration path (same mode,
+    ``policy.warmup_iters``, extended until ``policy.warmup_ms`` of device
+    time, run through the timed-iteration path (same mode,
     same cold flush) and are discarded, so clocks and caches reach the timed
     loop's steady state. The loop stops once ``policy.iters`` samples exist
     and their kernel time sums to ``policy.min_time_ms``, or at
@@ -711,6 +717,9 @@ def measure(
         rotated_buffers: Number of rotated I/O buffer sets (1 = none).
         rotated_bytes: Total bytes across rotated I/O sets when rotating.
         timed_work_notes: Extra non-core work inside the timed closure.
+        native: Native events, synchronization, gate, and cache sweep adapter.
+        hip_staging_unavailable_reason: Optional engine check after HIP staging
+            capability checks. Return a reason to use events, or None to stage.
 
     Raises:
         ExecutionError: If the cold-cache flush buffer cannot be allocated.
@@ -718,12 +727,15 @@ def measure(
             ``StalledRegionTimer``); the caller remeasures without stalling.
         RuntimeError: If the timer is unavailable.
     """
-    events = EventTimer(timer, stream, torch_stream)
+    events = (
+        native.events if native is not None else EventTimer(timer, stream, torch_stream)
+    )
+    sync = native.synchronize if native is not None else lambda: device_sync(timer)
     notes = list(timed_work_notes) if timed_work_notes else None
 
     t0 = time.perf_counter()
     enqueue()
-    device_sync(timer)
+    sync()
     first_call_ms = (time.perf_counter() - t0) * 1000.0
     if after_iteration is not None:
         after_iteration()
@@ -735,7 +747,7 @@ def measure(
         reason = _probe_host_sync(enqueue)
         # A detected sync costs a second (unchecked) enqueue.
         primed += 1 if reason is None else 2
-        device_sync(timer)
+        sync()
         if after_iteration is not None:
             after_iteration()
 
@@ -748,6 +760,7 @@ def measure(
             first_call_ms,
             primed,
             reason,
+            sync=sync,
             after_iteration=after_iteration,
             launch_mode=launch_mode,
             rotated_buffers=rotated_buffers,
@@ -755,10 +768,16 @@ def measure(
             timed_work_notes=notes,
         )
 
-    staged: Optional[StalledRegionTimer | _CudaRegionTimer] = None
+    staged: Optional[StalledRegionTimer | _GatedRegionTimer] = None
     cuda = timer == "torch" and torch_stream is not None and is_cuda_torch()
     if reason is None:
-        if cuda and not policy.stall_gate:
+        if native is not None:
+            reason = native.fallback_reason
+            if not policy.stall_gate:
+                reason = policy.stall_fallback_reason or STALL_RERUN_REASON
+            elif reason is None:
+                staged = _GatedRegionTimer(events, native.gate, timer.upper())
+        elif cuda and not policy.stall_gate:
             reason = policy.stall_fallback_reason or STALL_RERUN_REASON
         elif cuda:
             # torch.cuda.Event allocates its CUDA event on first record.
@@ -767,7 +786,9 @@ def measure(
             events.stop()
             events.elapsed_ms()
             try:
-                staged = _CudaRegionTimer(events, torch_stream)
+                from .cuda_stall_gate import CudaStallGate
+
+                staged = _GatedRegionTimer(events, CudaStallGate(torch_stream), "CUDA")
             except (ImportError, RuntimeError, OSError) as e:
                 reason = f"CUDA stall gate unavailable: {e}"
         elif timer != "hip":
@@ -776,6 +797,8 @@ def measure(
             reason = policy.stall_fallback_reason or STALL_RERUN_REASON
         else:
             reason = _staged_unavailable_reason()
+            if reason is None and hip_staging_unavailable_reason is not None:
+                reason = hip_staging_unavailable_reason()
             if reason is None:
                 try:
                     staged = StalledRegionTimer(stream)
@@ -790,7 +813,9 @@ def measure(
         """One ``(host_ms, kernel_ms)`` sample on the timed path."""
         nonlocal flush_method, flush_bytes
         if cold:
-            flush_method, flush_bytes = _flush_cache(timer, stream)
+            flush_method, flush_bytes = (
+                native.flush() if native is not None else _flush_cache(timer, stream)
+            )
         if staged is not None:
             sample = staged.measure(enqueue)
         else:
@@ -838,7 +863,7 @@ def measure(
             kernel_ms.append(kernel)
             total_ms += kernel
     finally:
-        if isinstance(staged, _CudaRegionTimer):
+        if isinstance(staged, _GatedRegionTimer):
             staged.close()
 
     return Measurement(
@@ -871,6 +896,7 @@ def _measure_blocks(
     untimed: int,
     host_sync: Optional[str],
     *,
+    sync: Callable[[], None],
     after_iteration: Optional[Callable[[], None]] = None,
     launch_mode: str = "raw",
     rotated_buffers: int = 1,
@@ -917,7 +943,7 @@ def _measure_blocks(
         for _ in range(policy.warmup_iters):
             enqueue()
         untimed += policy.warmup_iters
-        device_sync(timer)
+        sync()
         if after_iteration is not None:
             after_iteration()
         events.start()

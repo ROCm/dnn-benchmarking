@@ -16,6 +16,7 @@ from ...common import torch_support
 from ...common.dtypes import get_dtype
 from ...common.exceptions import UnsupportedGraphError
 from ...config.benchmark_config import ReferencePrecision, ReferenceProviderName
+from ...execution.buffer_manager import InputSpec
 from ...execution.sdpa_dropout import read_dropout
 from ...graph.loader import output_uids, tensor_data_type
 
@@ -260,7 +261,7 @@ class PyTorchReferenceProvider(ReferenceProvider):
     def compute_reference(
         self,
         graph_json: Dict[str, Any],
-        input_data: Dict[int, np.ndarray],
+        input_data: Dict[int, np.ndarray] | InputSpec,
         *,
         precision: ReferencePrecision = ReferencePrecision.NATIVE,
         device: Optional[str] = None,
@@ -320,16 +321,39 @@ class PyTorchReferenceProvider(ReferenceProvider):
         # in place (each stores a new tensor), so no defensive copy is made.
         tensor_json_by_uid = _tensor_metadata(graph_json)
         tensors: Dict[int, torch.Tensor] = {}
-        for uid, data in input_data.items():
-            tensor = torch.from_numpy(data)
-            if device is not None:
-                tensor = tensor.to(device)
-            data_type = tensor_data_type(tensor_json_by_uid.get(uid, {}), graph_json)
-            if data_type is not None:
-                tensor = tensor.to(get_dtype(data_type).torch_dtype())
-            if float64 and tensor.is_floating_point():
-                tensor = tensor.to(torch.float64)
-            tensors[uid] = tensor
+        if isinstance(input_data, InputSpec):
+            from ...execution.pytorch_buffer_manager import PyTorchCudaBufferManager
+            from ...graph.loader import GraphLoader
+            from ...graph.varlen import resolve_varlen_layouts
+
+            infos = resolve_varlen_layouts(
+                GraphLoader().extract_tensor_info(graph_json),
+                graph_json,
+                input_data.controls,
+            )
+            inputs = [
+                info for info in infos if not info.is_output and not info.is_virtual
+            ]
+            buffers = PyTorchCudaBufferManager(inputs, device=device or "cpu")
+            buffers.allocate_all()
+            buffers.load_input_data(input_data)
+            tensors = buffers.get_tensors()
+        else:
+            tensors = {}
+            for uid, data in input_data.items():
+                tensor = torch.from_numpy(data)
+                if device is not None:
+                    tensor = tensor.to(device)
+                data_type = tensor_data_type(
+                    tensor_json_by_uid.get(uid, {}), graph_json
+                )
+                if data_type is not None:
+                    tensor = tensor.to(get_dtype(data_type).torch_dtype())
+                tensors[uid] = tensor
+        if float64:
+            for uid, tensor in tensors.items():
+                if tensor.is_floating_point():
+                    tensors[uid] = tensor.to(torch.float64)
 
         pytorch_ops = _get_pytorch_ops()
         dumps = {

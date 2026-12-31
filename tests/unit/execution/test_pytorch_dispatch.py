@@ -6,8 +6,14 @@ library and GPU kernels, read from a Chrome trace of one launch."""
 
 import enum
 import threading
+import warnings
+from contextlib import contextmanager
+from functools import cache
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
+from hypothesis import given, strategies as st
 
 from dnn_benchmarking.config import PyTorchSdpaBackendName
 from dnn_benchmarking.execution import pytorch_dispatch
@@ -53,6 +59,43 @@ def test_kernels_are_the_distinct_gpu_kernels_in_order_of_first_launch():
 
 def test_copies_fills_and_host_events_are_not_kernels():
     assert pytorch_dispatch.kernel_names(FLASH_FORWARD_TRACE) == ["attn_fwd"]
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.sampled_from(["kernel", "Kernel", "gpu_memset", "cpu_op", "gpu_memcpy"]),
+            st.sampled_from(["gemm", "reduce", "transpose"]),
+            st.integers(0, 10),
+        )
+    )
+)
+def test_native_dispatch_keeps_only_first_gpu_occurrences_in_launch_order(records):
+    events = [{"cat": cat, "name": name, "ts": ts} for cat, name, ts in records]
+    names = {name for cat, name, _ in records if cat in {"kernel", "Kernel"}}
+
+    def first_launch(name):
+        return min(
+            (ts, i)
+            for i, (cat, candidate, ts) in enumerate(records)
+            if candidate == name and cat in {"kernel", "Kernel"}
+        )
+
+    def profile(launch):
+        launch()
+        return events
+
+    with (
+        patch.object(pytorch_dispatch, "preload_torch", return_value=None),
+        patch.object(pytorch_dispatch, "profile_launch", profile),
+    ):
+        dispatch = pytorch_dispatch.capture_plan_kernels(lambda: None, lambda: None)
+
+    assert dispatch == {
+        "sdpa_backend": None,
+        "fa_library": None,
+        "kernels": sorted(names, key=first_launch),
+    }
 
 
 @pytest.mark.parametrize(
@@ -193,6 +236,57 @@ def test_a_session_of_another_thread_is_left_running():
     assert "aten::neg" in {event.name for event in outer.events()}
 
 
+def test_native_capture_recovers_when_the_caller_stops_profiling(monkeypatch):
+    active = True
+    launches = []
+
+    @contextmanager
+    def prime(**kwargs):
+        warnings.warn("Kineto priming diagnostic")
+        yield
+
+    def profile_launch(launch):
+        launch()
+        return [_kernel("native_kernel", 1.0)]
+
+    torch = SimpleNamespace(
+        _C=SimpleNamespace(_autograd=SimpleNamespace(_profiler_enabled=lambda: active)),
+        autograd=SimpleNamespace(profiler=SimpleNamespace()),
+        cuda=SimpleNamespace(is_available=lambda: True, init=lambda: None),
+        version=SimpleNamespace(hip="7.0"),
+        profiler=SimpleNamespace(
+            profile=prime, ProfilerActivity=SimpleNamespace(CUDA="CUDA")
+        ),
+    )
+    monkeypatch.setattr(pytorch_dispatch, "import_module", lambda name: torch)
+    monkeypatch.setattr(
+        pytorch_dispatch,
+        "_preload_torch",
+        cache(pytorch_dispatch._preload_torch.__wrapped__),
+    )
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile_launch)
+
+    def capture():
+        return pytorch_dispatch.capture_plan_kernels(
+            lambda: launches.append("native_kernel"), lambda: None
+        )
+
+    dispatch, warning = pytorch_dispatch.try_capture_dispatch(capture)
+    assert dispatch is None
+    assert "already active" in warning
+    assert launches == []
+
+    active = False
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        dispatch, warning = pytorch_dispatch.try_capture_dispatch(capture)
+
+    assert dispatch["kernels"] == ["native_kernel"]
+    assert warning is None
+    assert launches == ["native_kernel"]
+    assert not emitted
+
+
 class _FaBackend(enum.Enum):
     """Stand-in for ``torch._C._ROCmFABackend``."""
 
@@ -247,10 +341,11 @@ def test_default_dispatch_records_the_process_preference(rocm, process, expected
     assert _sdpa_backend.rocm_fa_library(_state()) == expected
 
 
-def test_strict_flash_with_a_library_records_it_and_restores_the_process(rocm):
-    flash = _state(PyTorchSdpaBackendName.FLASH, "ck")
-
-    assert _sdpa_backend.rocm_fa_library(flash) == "ck"
+@pytest.mark.parametrize("selection", ["default", "flash", "efficient"])
+def test_explicit_library_is_attributed_and_process_preference_restored(
+    rocm, selection
+):
+    assert _sdpa_backend.rocm_fa_library(_state(selection, "ck")) == "ck"
     assert rocm.value is _FaBackend.Default
 
 

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import tomllib
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -15,7 +16,7 @@ from .parser import (
     OPTION_DEFAULTS,
     CliOption,
     ConfigKind,
-    parse_engine_id,
+    parse_engine_selector,
 )
 from ..graph.store import is_store_url
 
@@ -23,7 +24,7 @@ _ALLOWED_TOP_LEVEL_KEYS: Set[str] = {
     str(option.config_key) for option in CONFIG_OPTIONS
 } | {"version", "engines"}
 
-_ALLOWED_ENGINE_KEYS: Set[str] = {"id", "plugin_path"}
+_ALLOWED_ENGINE_KEYS: Set[str] = {"id", "plugin_path", "knobs"}
 
 
 def apply_config_file(args: argparse.Namespace) -> None:
@@ -34,12 +35,15 @@ def apply_config_file(args: argparse.Namespace) -> None:
     ``defaults < config < explicit CLI``. The config ``[[engines]]`` matrix
     (engine IDs plus any per-engine plugin paths) is dropped as a unit when
     ``--engine`` or ``--plugin-path`` is given; a top-level ``plugin_path``
-    is kept unless ``--plugin-path`` overrides it.
+    is kept unless ``--plugin-path`` overrides it. ``--engine`` also replaces
+    configured exclusions, unless ``--exclude-engine`` is supplied on the CLI.
     """
     overrides: Dict[str, Any] = {}
     if getattr(args, "config", None) is not None:
         path = Path(args.config)
         overrides, matrix = _normalise_config(_load_toml(path), path)
+        if "engine" in args:
+            overrides.pop("exclude_engine", None)
         if "engine" not in args and "plugin_path" not in args:
             overrides.update(matrix)
 
@@ -132,11 +136,22 @@ def _convert(value: Any, option: CliOption, base_dir: Path) -> Any:
                 )
             return [_path_from_config(base_dir, item) for item in value]
         case ConfigKind.STRING_LIST:
-            if not _is_path_list(value):
+            if key in {"exclude_engine", "synthetic_op", "synthetic_size"}:
+                if not isinstance(value, list) or not all(
+                    isinstance(item, str) and item for item in value
+                ):
+                    raise ValueError(
+                        f"Config field '{key}' must be a list of non-empty strings"
+                    )
+            elif not _is_path_list(value):
                 raise ValueError(
                     f"Config field '{key}' must be a non-empty list of strings"
                 )
             try:
+                if option.action == "extend":
+                    return [
+                        result for item in value for result in option.parser_type(item)
+                    ]
                 return [option.parser_type(item) for item in value]
             except argparse.ArgumentTypeError as e:
                 raise ValueError(f"Config field '{key}' {e}") from e
@@ -165,14 +180,15 @@ def _path_from_config(base_dir: Path, value: str) -> Path:
 
 
 def _normalise_engines(engines: Any, base_dir: Path) -> Dict[str, Any]:
-    """Convert the ``[[engines]]`` table to ``engine`` (+ ``plugin_path``) dests."""
+    """Convert the ordered ``[[engines]]`` table to suite arguments."""
     if engines is None:
         return {}
     if not isinstance(engines, list) or not engines:
         raise ValueError("Config field 'engines' must be a non-empty array of tables")
 
-    ids: List[int] = []
+    ids: List[int | str] = []
     plugin_paths: List[Optional[Path]] = []
+    engine_knobs: List[Optional[Dict[str, Any]]] = []
     for index, engine in enumerate(engines):
         if not isinstance(engine, dict):
             raise ValueError("Each config engine entry must be a table")
@@ -182,10 +198,10 @@ def _normalise_engines(engines: Any, base_dir: Path) -> Dict[str, Any]:
         engine_id = engine.get("id")
         if type(engine_id) not in {int, str}:
             raise ValueError(
-                f"Config engine {index} must include id (engine name or integer)"
+                f"Config engine {index} must include id (engine name, ID or glob)"
             )
         try:
-            ids.append(parse_engine_id(str(engine_id)))
+            ids.append(parse_engine_selector(str(engine_id)))
         except argparse.ArgumentTypeError as e:
             raise ValueError(f"Config engine {index}: {e}") from e
 
@@ -198,7 +214,25 @@ def _normalise_engines(engines: Any, base_dir: Path) -> Dict[str, Any]:
             None if plugin_path is None else _path_from_config(base_dir, plugin_path)
         )
 
+        knobs = engine.get("knobs")
+        if knobs is not None and (
+            not isinstance(knobs, dict)
+            or any(
+                not key.strip()
+                or type(value) not in {int, float, str}
+                or (isinstance(value, float) and not math.isfinite(value))
+                for key, value in knobs.items()
+            )
+        ):
+            raise ValueError(
+                f"Config engine {index} knobs must map knob names to "
+                "integers, finite floats or strings"
+            )
+        engine_knobs.append(knobs or None)
+
     matrix: Dict[str, Any] = {"engine": ids}
+    if any(engine_knobs):
+        matrix["engine_knobs"] = engine_knobs
     if any(p is not None for p in plugin_paths):
         if any(p is None for p in plugin_paths):
             raise ValueError(

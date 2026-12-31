@@ -1538,6 +1538,100 @@ class TestPyTorchOpsNewHandlers:
         torch.testing.assert_close(dk, dk_ref, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dv, dv_ref, rtol=1e-4, atol=1e-4)
 
+    @pytest.mark.parametrize(
+        "d_qk, d_v, flash_qk, flash_v, kv_heads, fallback",
+        [
+            (60, 60, 64, 64, 2, False),
+            (100, 100, 104, 104, 1, False),
+            (61, 61, 64, 64, 1, True),
+            (61, 61, 72, 72, 2, False),
+            (60, 64, 64, 64, 2, False),
+            (64, 60, 64, 64, 2, False),
+            (64, 64, 64, 64, 2, False),
+        ],
+    )
+    def test_flash_backward_uses_padded_operands_and_returns_original_dims(
+        self, monkeypatch, d_qk, d_v, flash_qk, flash_v, kv_heads, fallback
+    ) -> None:
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        q = torch.full((1, 2, 3, d_qk), 1.0)
+        k = torch.full((1, kv_heads, 5, d_qk), 2.0)
+        v = torch.full((1, kv_heads, 5, d_v), 3.0)
+        o = torch.full((1, 2, 3, d_v), 4.0)
+        do = torch.full_like(o, 5.0)
+        stats = torch.full((1, 2, 3, 1), 6.0)
+        probe_output = torch.full((1, 3, 2, flash_v), -1.0).transpose(1, 2)
+        probe_stats = torch.full((1, 2, 3), -2.0)
+        rep = q.shape[1] // kv_heads
+        k_kernel = k.repeat_interleave(rep, dim=1) if fallback else k
+        v_kernel = v.repeat_interleave(rep, dim=1) if fallback else v
+
+        def pad(tensor, width):
+            return torch.nn.functional.pad(tensor, (0, width - tensor.shape[-1]))
+
+        class FlashAttention(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, query, key, value):
+                ctx._saved_query = pad(query, flash_qk)
+                ctx._saved_key = pad(key, flash_qk)
+                ctx._saved_value = pad(value, flash_v)
+                ctx._saved_output = probe_output.detach()
+                ctx._saved_logsumexp = probe_stats
+                ctx._saved_cum_seq_q = ctx._saved_cum_seq_k = None
+                ctx._saved_max_q, ctx._saved_max_k = 3, 5
+                ctx._saved_is_causal = False
+                ctx._saved_rng_state = ctx._saved_unused = None
+                return probe_output
+
+        def backward_probe(q_arg, k_arg, v_arg, mask, causal, scale, enable_gqa):
+            if fallback and enable_gqa:
+                return probe_output
+            out = FlashAttention.apply(q_arg.detach().requires_grad_(), k_arg, v_arg)
+            return out if d_v == flash_v else out[..., :d_v]
+
+        def aten(do_arg, q_arg, k_arg, v_arg, o_arg, lse, *args, scale):
+            assert scale == 0.125
+            assert o_arg.stride() == probe_output.stride()
+            for original, operand, width in (
+                (q, q_arg, flash_qk),
+                (k_kernel, k_arg, flash_qk),
+                (v_kernel, v_arg, flash_v),
+                (o, o_arg, flash_v),
+                (do, do_arg, flash_v),
+            ):
+                assert operand.shape == (*original.shape[:-1], width)
+                torch.testing.assert_close(operand[..., : original.shape[-1]], original)
+                assert torch.count_nonzero(operand[..., original.shape[-1] :]) == 0
+            if d_qk == flash_qk and d_v == flash_v:
+                assert q_arg is q and k_arg is k and v_arg is v and do_arg is do
+            torch.testing.assert_close(lse, stats[..., 0])
+            return q_arg + 10, k_arg + 20, v_arg + 30
+
+        monkeypatch.setattr(sdpa, "_backward_probe", backward_probe)
+        monkeypatch.setattr(
+            torch.ops.aten,
+            "_scaled_dot_product_flash_attention_backward",
+            MagicMock(
+                side_effect=aten,
+                default=torch.ops.aten._scaled_dot_product_flash_attention_backward.default,
+            ),
+        )
+
+        backward = sdpa._prepare_fused_backward(
+            q, k, v, o, stats, None, False, 0.125, rep, rep, False
+        )
+        expected_rep = rep if fallback else 1
+        assert (backward.rep_k, backward.rep_v) == (expected_rep, expected_rep)
+        dq, dk, dv = backward.call(do)
+        torch.testing.assert_close(dq, q + 10)
+        torch.testing.assert_close(
+            sdpa._sum_head_groups(dk, backward.rep_k), (k + 20) * expected_rep
+        )
+        torch.testing.assert_close(
+            sdpa._sum_head_groups(dv, backward.rep_v), (v + 30) * expected_rep
+        )
+
     def test_sdpa_backward_gqa_matches_autograd(self) -> None:
         torch.manual_seed(1)
         scale = 1.0 / (8**0.5)
@@ -2182,19 +2276,26 @@ class TestPyTorchSdpaBackendSelection:
             **kwargs,
         )
 
-    @pytest.mark.parametrize("library", ["aotriton", "third-party-library"])
-    def test_flash_scopes_and_restores_rocm_preference(self, library: str) -> None:
+    @pytest.mark.parametrize(
+        "backend, member, library",
+        [
+            ("default", None, "ck"),
+            ("flash", "FLASH_ATTENTION", "ck"),
+            ("efficient", "EFFICIENT_ATTENTION", "ck"),
+            ("flash", "FLASH_ATTENTION", "third-party-library"),
+        ],
+    )
+    def test_sdpa_scopes_and_restores_rocm_preference(
+        self, backend, member, library
+    ) -> None:
         from torch.nn import attention
 
-        from dnn_benchmarking.config import PyTorchSdpaBackendName
         from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
 
         selected = []
-        preference = ["ck"]
-        preference_calls = []
+        preference = ["aotriton"]
 
         def fake_preferred_rocm_fa_library(value=None):
-            preference_calls.append(value)
             if value is None:
                 return preference[0]
             preference[0] = value
@@ -2209,10 +2310,7 @@ class TestPyTorchSdpaBackendSelection:
             return torch.empty(0)
 
         sdpa = MagicMock(side_effect=successful_sdpa)
-        state = pytorch_ops.PyTorchSdpaBackendState(
-            PyTorchSdpaBackendName.FLASH,
-            library,
-        )
+        state = pytorch_ops.PyTorchSdpaBackendState(backend, library)
         with (
             patch.object(
                 _sdpa_backend.torch_support,
@@ -2228,9 +2326,10 @@ class TestPyTorchSdpaBackendSelection:
         ):
             self._execute()
 
-        assert selected == [attention.SDPBackend.FLASH_ATTENTION]
-        assert preference_calls == [None, library, "ck"]
-        assert preference == ["ck"]
+        assert selected == (
+            [] if member is None else [getattr(attention.SDPBackend, member)]
+        )
+        assert preference == ["aotriton"]
 
     def test_rocm_preference_is_restored_when_sdpa_raises(self) -> None:
         from torch.nn import attention
@@ -3665,6 +3764,20 @@ class TestPyTorchSdpaVarlen:
             8: lengths("kv", self.KV_LENS),
         }
 
+    def test_varlen_default_math_warns_without_dispatch_capture(self) -> None:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        from dnn_benchmarking.execution.pytorch_dispatch import MATH_FORWARD_NOTE
+
+        tensors = self._tensors()
+        expected, _ = self._loop(tensors)
+        replay = pytorch_ops.ReplayTensors(tensors)
+        with sdpa_kernel(SDPBackend.MATH):
+            pytorch_ops.compile_graph(self._graph()).execute(replay)
+
+        torch.testing.assert_close(replay[4], expected, rtol=1e-5, atol=1e-5)
+        assert MATH_FORWARD_NOTE in replay.notes
+
     def _loop(self, tensors, mode=None, sink=None, mask=None, width=None):
         """Rows with nothing live get O = 0 and LSE = -inf (the sink logit if any).
 
@@ -4165,7 +4278,10 @@ class TestSdpaTimedRegion:
 
         assert calls == [expected_call, expected_call]
         assert set(timed) <= _SDPA_TIMED_OPS, f"setup in timed run: {timed}"
-        assert bool(set(primed) - _SDPA_TIMED_OPS) == priming_builds_setup
+        priming_tensor_ops = (
+            set(primed) - _SDPA_TIMED_OPS - {"aten._fused_sdp_choice.default"}
+        )
+        assert bool(priming_tensor_ops) == priming_builds_setup
 
     def test_alibi_timed_run_has_no_setup(self) -> None:
         """The kernel reads the ALiBi bias in the graph dtype. The bias is
@@ -4352,6 +4468,18 @@ class TestSdpaTimedRegion:
         assert gqa == timed_ops(8)
         assert gqa["aten._to_copy.default"] == 1, gqa
 
+    def test_sink_forward_warns_when_no_native_sdpa_ran(self) -> None:
+        from dnn_benchmarking.execution.pytorch_dispatch import MANUAL_FORWARD_NOTE
+
+        graph = self._graph()
+        graph["nodes"][0]["inputs"]["sink_token_tensor_uid"] = 6
+        tensors = self._tensors(8, 8)
+        tensors[6] = torch.zeros(8)
+        replay = pytorch_ops.ReplayTensors(tensors)
+        pytorch_ops.compile_graph(graph).execute(replay)
+
+        assert MANUAL_FORWARD_NOTE in replay.notes
+
     @staticmethod
     def _expected_stats(tensors, causal: bool):
         """Log-sum-exp of the scaled scores, computed without any hoisting."""
@@ -4388,6 +4516,75 @@ class TestSdpaTimedRegion:
         recomputed = {"aten.logsumexp.default", "aten.bmm.default", "aten.mm.default"}
         assert not recomputed & set(timed), f"stats recomputed in timed run: {timed}"
         torch.testing.assert_close(replay[5], self._expected_stats(tensors, causal))
+
+    def test_padded_flash_forward_uses_saved_stats(self, monkeypatch) -> None:
+        from dnn_benchmarking.execution.pytorch_ops.handlers import sdpa
+
+        saved_stats = torch.full((1, 1, 4), 3.5)
+
+        class FlashAttention(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, query):
+                ctx._saved_logsumexp = saved_stats
+                return query.new_full((1, 1, 4, 64), 2)
+
+        def flash_forward(query, key, value, **kwargs):
+            return FlashAttention.apply(query)[..., :60]
+
+        monkeypatch.setattr(
+            torch.nn.functional, "scaled_dot_product_attention", flash_forward
+        )
+        replay = pytorch_ops.ReplayTensors(
+            {uid: torch.zeros(1, 1, 4, 60) for uid in (1, 2, 3)}
+        )
+        graph = pytorch_ops.compile_graph(self._graph(stats=True))
+        graph.execute(replay)
+
+        torch.testing.assert_close(replay[4], torch.full((1, 1, 4, 60), 2.0))
+        torch.testing.assert_close(replay[5], saved_stats.unsqueeze(-1))
+        assert sdpa._STATS_FALLBACK_WARNING not in replay.notes
+
+    @pytest.mark.parametrize("library", [None, "ck"])
+    @pytest.mark.parametrize("mode", ["replay", "reference", "plain"])
+    def test_default_math_fallback_warns_only_for_timed_rows(
+        self, monkeypatch, library, mode
+    ) -> None:
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        from dnn_benchmarking.execution.pytorch_dispatch import MATH_FORWARD_NOTE
+        from dnn_benchmarking.execution.pytorch_ops import _sdpa_backend
+
+        monkeypatch.setattr(_sdpa_backend.torch_support, "is_rocm_build", lambda: True)
+        monkeypatch.setattr(
+            torch.backends.cuda,
+            "preferred_rocm_fa_library",
+            lambda library=None: "aotriton",
+            raising=False,
+        )
+        inputs = {
+            1: torch.zeros(1, 1, 2, 4),
+            2: torch.zeros(1, 1, 2, 4),
+            3: torch.full((1, 1, 2, 6), 2.0),
+        }
+        tensors = inputs if mode == "plain" else pytorch_ops.ReplayTensors(inputs)
+        graph = pytorch_ops.compile_graph(self._graph())
+        state = pytorch_ops.PyTorchSdpaBackendState("default", library)
+        reference = (
+            _sdpa_backend.reference_sdpa_pass()
+            if mode == "reference"
+            else nullcontext()
+        )
+        with (
+            sdpa_kernel(SDPBackend.MATH),
+            pytorch_ops.use_pytorch_sdpa_backend(state),
+            reference,
+        ):
+            graph.execute(tensors)
+
+        torch.testing.assert_close(tensors[4], torch.full((1, 1, 2, 6), 2.0))
+        assert (MATH_FORWARD_NOTE in getattr(tensors, "notes", ())) is (
+            mode == "replay"
+        )
 
     def test_math_backend_stats_are_computed(self) -> None:
         """The math backend saves no log-sum-exp, so the handler computes it."""
@@ -4455,56 +4652,42 @@ class TestDefaultSdpaAvoidsMath:
     """The probe that keeps math-fallback GQA calls out of the timed baseline."""
 
     @staticmethod
-    def _probe(sdpa):
+    def _probe():
         from dnn_benchmarking.execution.pytorch_ops._sdpa_backend import (
             default_sdpa_avoids_math,
         )
 
-        x = torch.rand(1, 2, 2, 4)
-        with patch.object(torch.nn.functional, "scaled_dot_product_attention", sdpa):
-            return default_sdpa_avoids_math(
-                x,
-                x[:, :1],
-                x[:, :1],
-                attn_mask=None,
-                dropout_p=0.0,
-                is_causal=False,
-                scale=None,
-                enable_gqa=True,
-            )
+        q = torch.rand(1, 2, 2, 8)
+        return default_sdpa_avoids_math(
+            q,
+            q,
+            q,
+            attn_mask=None,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=None,
+            enable_gqa=False,
+        )
 
     def test_fused_kernel_accepts(self) -> None:
-        from torch.nn import attention
+        from torch.nn.attention import SDPBackend, sdpa_kernel
 
-        selected = []
-
-        def fake_sdpa_kernel(backends):
-            selected.append(set(backends))
-            return nullcontext()
-
-        sdpa = MagicMock(side_effect=lambda q, *args, **kwargs: q)
-        with patch.object(attention, "sdpa_kernel", side_effect=fake_sdpa_kernel):
-            assert self._probe(sdpa) is True
-
-        # Math is never among the backends the probe allows.
-        assert selected == [
-            {
-                attention.SDPBackend.FLASH_ATTENTION,
-                attention.SDPBackend.EFFICIENT_ATTENTION,
-            }
-        ]
-        assert sdpa.call_args.kwargs["enable_gqa"] is True
+        with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.MATH]):
+            assert self._probe() is True
 
     def test_no_fused_kernel_means_math(self) -> None:
-        def sdpa(*args, **kwargs):
-            raise RuntimeError("No available kernel. Aborting execution.")
+        from torch.nn.attention import SDPBackend, sdpa_kernel
 
-        assert self._probe(sdpa) is False
+        with sdpa_kernel(SDPBackend.MATH):
+            assert self._probe() is False
 
     def test_other_failures_propagate(self) -> None:
         failure = RuntimeError("HIP error: out of memory")
-        with pytest.raises(RuntimeError) as caught:
-            self._probe(MagicMock(side_effect=failure))
+        with (
+            patch.object(torch, "_fused_sdp_choice", side_effect=failure),
+            pytest.raises(RuntimeError) as caught,
+        ):
+            self._probe()
         assert caught.value is failure
 
 

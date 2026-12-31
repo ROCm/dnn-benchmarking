@@ -34,25 +34,30 @@ from typing import (
 from ..common import torch_support
 from ..common.exceptions import (
     ExecutionError,
+    InputGenerationError,
     InvalidKnobError,
     KnobConstraintError,
     UnsupportedGraphError,
 )
 from ..config.benchmark_config import (
     AiterRows,
+    EngineSelection,
     PyTorchSdpaBackendName,
     ReferencePrecision,
-    ReferenceProviderName,
+    RuntimeName,
     SuiteConfig,
     TimingPolicy,
 )
 from ..execution.buffer_manager import (
     BufferManager,
+    InputSpec,
     buffer_set_bytes,
-    generate_input_data,
+    hipdnn_input_device,
+    initialize_buffer_ring,
     input_fingerprint,
+    make_input_spec,
 )
-from ..execution.executor import Executor
+from ..execution.executor import Executor, is_graph_capture_opt_out
 from ..execution.knob_sweep import enumerate_candidates
 from ..execution.timing import (
     MIXED_MODE_RERUN_REASON,
@@ -63,7 +68,6 @@ from ..execution.timing import (
     Timer,
     is_cuda_torch,
     _detect_flush_bytes,
-    measure,
     query_free_vram_bytes,
 )
 from ..graph.tensor_info import TensorInfo
@@ -89,7 +93,9 @@ from ..validation import ReferenceOutput, ReferenceProvider, ReferenceProviderRe
 from .aiter_sdpa import AiterBackend, AiterDevice, aiter_problem, backend_rows
 from .correctness import check_correctness, check_rng_dump, mismatch, unchecked
 from .oracle import run_cudnn_tuned, run_hipdnn_tuned, run_pytorch_tuned
-from .pytorch_dispatch import DISPATCH_NOT_RECORDED
+from .pytorch_dispatch import DISPATCH_NOTICE, preload_torch, try_capture_dispatch
+from .pytorch_worker import PyTorchWorker
+from .worker_process import WorkerError
 from .rocke_sdpa import (
     Catalog,
     RockeKernel,
@@ -112,7 +118,7 @@ class _GraphContext:
     tensor_infos: List[TensorInfo]
     config: SuiteConfig
     reporter: Reporter
-    input_data: Dict[int, Any]
+    input_data: Dict[int, Any] | InputSpec
     input_fingerprint: Optional[str] = None
     flops: Optional[int] = None
     io_bytes: Optional[int] = None
@@ -124,8 +130,105 @@ class _GraphContext:
     # against a reference built from its own dump.
     philox: Optional[RngDump] = None
     graph_json_str: str = ""  # hipDNN runs only
-    pytorch_worker: Optional[Any] = None
-    worker_ref_dir: Optional[Path] = None
+    resources: ExitStack = field(default_factory=ExitStack)
+    pytorch_worker: Optional[PyTorchWorker] = None
+    input_spec_path: Optional[Path] = None
+    reference_row: Optional[ProviderEngineResult] = None
+    reference_pending: bool = False
+    _input_buffer: Any = field(default=None, init=False)
+    _input_buffer_key: Optional[tuple] = field(default=None, init=False)
+
+    def release_inputs(self) -> None:
+        buffer, self._input_buffer = self._input_buffer, None
+        self._input_buffer_key = None
+        if buffer is not None:
+            buffer.cleanup()
+
+    def prepare_with_input_cache(self, prepare):
+        try:
+            return prepare()
+        except Exception as error:
+            if self._input_buffer is None or not _OUT_OF_MEMORY.search(str(error)):
+                raise
+            self.release_inputs()
+        return prepare()
+
+    def buffer_ring(
+        self, stack, manager, device, count=None, *, timer="hip", warnings=None
+    ):
+        keep_inputs = (
+            not self.config.fast
+            and isinstance(self.input_data, InputSpec)
+            and self.input_data.backward
+        )
+        device_key = str(device)
+        if keep_inputs and device_key == "cuda":
+            device_key = f"cuda:{sys.modules['torch'].cuda.current_device()}"
+        key = (manager, device_key)
+        if self._input_buffer_key != key:
+            self.release_inputs()
+        if count is None:
+            retained = (
+                sum(
+                    info.size_bytes
+                    for info in self.tensor_infos
+                    if not (info.is_output or info.is_virtual or info.is_pass_by_value)
+                )
+                if self._input_buffer is not None
+                else 0
+            )
+            count = _rotate_count(
+                self, timer=timer, retained_bytes=retained, warnings=warnings
+            )
+        first = self._input_buffer
+        reuse_first = first is not None
+        if not reuse_first:
+            first = manager(self.tensor_infos, device=device)
+        ring = [first]
+        if keep_inputs:
+
+            def release_first():
+                first.cleanup(keep_inputs=self._input_buffer is first)
+
+            stack.callback(release_first)
+        else:
+            stack.enter_context(first)
+        ring.extend(
+            stack.enter_context(manager(self.tensor_infos, device=device))
+            for _ in range(count - 1)
+        )
+        try:
+            initialize_buffer_ring(ring, self.input_data, reuse_first=reuse_first)
+        except BaseException:
+            self.release_inputs()
+            raise
+        if keep_inputs and not reuse_first:
+            self.resources.callback(self.release_inputs)
+            self._input_buffer = first
+            self._input_buffer_key = key
+        return ring
+
+    def prepare_references(self) -> None:
+        if self.reference_pending:
+            self.reference_pending = False
+            self.reference_row = (
+                _prepare_worker_references(self)
+                if self.pytorch_worker is not None
+                else _prepare_references(self)
+            )
+
+    def child_input_spec(self) -> Optional[Path]:
+        if self.input_spec_path is None and isinstance(self.input_data, InputSpec):
+            root = Path(
+                self.resources.enter_context(
+                    tempfile.TemporaryDirectory(prefix="dnn-bench-inputs-")
+                )
+            )
+            self.input_spec_path = root / "inputs.json"
+            self.input_spec_path.write_text(
+                json.dumps(self.input_data.payload()), encoding="utf-8"
+            )
+        return self.input_spec_path
 
 
 #: Fraction of currently free GPU VRAM the rotating buffer ring may occupy.
@@ -139,6 +242,7 @@ def _rotate_count(
     timer: str = "hip",
     *,
     reserve_bytes: int = 0,
+    retained_bytes: int = 0,
     warnings: Optional[List[str]] = None,
 ) -> int:
     """Number of independent I/O buffer sets for ``--cache-mode rotate``.
@@ -152,6 +256,8 @@ def _rotate_count(
         return 1
     per_set = buffer_set_bytes(ctx.tensor_infos)
     free_vram = query_free_vram_bytes(timer)
+    if free_vram is not None:
+        free_vram += retained_bytes
     budget: Optional[int] = None
     if free_vram is not None:
         budget = max(
@@ -320,7 +426,7 @@ def _measure_row(
         # sync inside the timed span.
         text = f"{m.mode} timing: {m.fallback_reason}"
         warn_once("timing", text)
-        warnings.append(text)
+        warnings.insert(0, text)
     if _throttled(row.clocks_after):
         warnings.append("throttled")
     row.warnings = warnings
@@ -422,18 +528,19 @@ def _graph_context(
     tensor_infos: List[TensorInfo],
     config: SuiteConfig,
     reporter: Reporter,
+    *,
+    input_payload: Optional[Dict[str, Any]] = None,
 ) -> _GraphContext:
-    """Generate inputs and per-graph analytical FLOPs/IO (shape-only, once)."""
     graph_name = graph_json.get("name", graph_path.stem)
-    if config.input_recipe == "centered":
-        input_data = generate_input_data(tensor_infos, config.seed, graph_json)
-    else:
-        input_data = generate_input_data(
-            tensor_infos, config.seed, graph_json, recipe=config.input_recipe
-        )
-    fp = input_fingerprint(input_data, config.input_recipe, config.seed)
-    # Rebind: every consumer, and the analytical IO, sees the resolved layouts.
-    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data)
+    input_data = make_input_spec(
+        tensor_infos,
+        config.seed,
+        graph_json,
+        recipe=config.input_recipe,
+        payload=input_payload,
+    )
+    tensor_infos = resolve_varlen_layouts(tensor_infos, graph_json, input_data.controls)
+    fp = input_fingerprint(input_data, tensor_infos)
     ctx = _GraphContext(
         graph_path=graph_path,
         graph_json=graph_json,
@@ -447,7 +554,7 @@ def _graph_context(
     )
     if config.metrics.basic:
         try:
-            ctx.flops = compute_flops(graph_json, ctx.input_data)
+            ctx.flops = compute_flops(graph_json, input_data.controls)
         except Exception as e:
             warn_once("analytical", f"compute_flops failed for {graph_name}: {e}")
         try:
@@ -478,6 +585,21 @@ def _run_pytorch_row(
     release, hipDNN's own allocations (``hipMalloc``) for the same graph can
     fail although the device has room.
     """
+    if ctx.pytorch_worker is not None:
+        ctx.release_inputs()
+        try:
+            row = _pytorch_request(ctx, "engine")["row"]
+            if row.status == "success":
+                ctx.prepare_references()
+        except (InputGenerationError, WorkerError) as e:
+            return (
+                ProviderEngineResult.error_row(
+                    "pytorch", None, str(e), engine_name="pytorch"
+                ),
+                None,
+            )
+        _add_pytorch_oracle(ctx, row)
+        return row, None
     try:
         return _time_pytorch_row(ctx, role)
     finally:
@@ -616,22 +738,21 @@ def _time_pytorch_row(
             pytorch_rocm_fa_library=config.pytorch_rocm_fa_library,
         )
         executor.prepare()
+        if role == "engine":
+            ctx.prepare_references()
         # The executor's device, not the buffer manager's cuda:0 default.
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(
-                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
-                )
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(
+                stack,
+                PyTorchCudaBufferManager,
+                executor.device,
+                timer="torch",
+                warnings=rot_warnings,
+            )
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             tensors = bm.get_tensors()
             if n_rot > 1:
@@ -647,8 +768,7 @@ def _time_pytorch_row(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
-            if config.pytorch_dispatch:
-                _record_dispatch(row, ctx, executor)
+            _record_dispatch(row, executor.capture_dispatch)
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -665,22 +785,11 @@ def _time_pytorch_row(
             row.warnings = (row.warnings or []) + pytorch_ops.get_reference_warnings(
                 ctx.graph_json
             )
-        # After the OOTB buffers are released, so the child's allocations do
-        # not stack on top of them.
-        if config.oracle:
-            pt_oracle_kwargs: Dict[str, Any] = {}
-            if n_rot > 1:
-                pt_oracle_kwargs["rotate_count"] = n_rot
-            run_pytorch_tuned(
-                row=row,
-                graph_path=ctx.graph_path,
-                graph_json=ctx.graph_json,
-                graph_name=ctx.graph_name,
-                config=config,
-                **pt_oracle_kwargs,
-            )
+        _add_pytorch_oracle(ctx, row)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
+    except InputGenerationError as e:
+        return _failed_pytorch_row(row, True, str(e), role, stage), None
     except UnsupportedGraphError as e:
         return _failed_pytorch_row(row, strict, str(e), role, stage), None
     except Exception as e:
@@ -690,27 +799,73 @@ def _time_pytorch_row(
     return row, outputs
 
 
-def _record_dispatch(
-    row: ProviderEngineResult, ctx: _GraphContext, executor: Any
-) -> None:
-    """Set ``row.ootb.dispatch`` from one profiled launch; never fails the row.
+def _add_pytorch_oracle(ctx: _GraphContext, row: ProviderEngineResult) -> None:
+    if not ctx.config.oracle or row.status != "success" or row.ootb.timing is None:
+        return
+    ctx.release_inputs()
+    extra: Dict[str, Any] = {}
+    if row.ootb.timing.rotated_buffers > 1:
+        extra["rotate_count"] = row.ootb.timing.rotated_buffers
+    if (path := ctx.child_input_spec()) is not None:
+        extra["input_spec_path"] = path
+    run_pytorch_tuned(
+        row=row,
+        graph_path=ctx.graph_path,
+        graph_json=ctx.graph_json,
+        graph_name=ctx.graph_name,
+        config=ctx.config,
+        **extra,
+    )
 
-    A failed capture leaves ``dispatch`` null; a trace without GPU kernels
-    leaves ``dispatch.kernels`` null. Each adds a row warning.
-    """
+
+def _pytorch_request(ctx: _GraphContext, op: str, **kwargs: Any) -> Dict[str, Any]:
+    return ctx.pytorch_worker.run(
+        op,
+        ctx.graph_path,
+        ctx.config,
+        expected_fingerprint=ctx.input_fingerprint,
+        input_spec_path=ctx.child_input_spec(),
+        **kwargs,
+    )
+
+
+def _prepare_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineResult]:
+    started_at = datetime.now(timezone.utc).isoformat()
+    with Timer() as timer:
+        row = _receive_worker_references(ctx)
+    if row is not None:
+        row.started_at = started_at
+        row.elapsed_time_ms = timer.elapsed_ms
+        ctx.reporter.engine_done(row)
+    return row
+
+
+def _receive_worker_references(ctx: _GraphContext) -> Optional[ProviderEngineResult]:
     try:
-        dispatch = executor.capture_dispatch()
-    except Exception as e:
-        reason = f"{type(e).__name__}: {e}"
-    else:
-        row.ootb.dispatch = dispatch
-        if dispatch["kernels"]:
-            return
-        dispatch["kernels"] = None
-        reason = "the profiler saw no GPU kernel"
-    warning = f"{DISPATCH_NOT_RECORDED}: {reason}"
-    warn_once("dispatch", f"{ctx.graph_name}: {warning}")
-    row.warnings = (row.warnings or []) + [warning]
+        reply = _pytorch_request(ctx, "reference")
+    except (InputGenerationError, WorkerError) as e:
+        ctx.reference_error = str(e)
+        ctx.reporter.engine_start("pytorch reference")
+        return ProviderEngineResult.error_row(
+            "pytorch", None, str(e), engine_name="pytorch", role="reference"
+        )
+    ctx.reference_outputs = reply.get("outputs")
+    ctx.reference_error = reply.get("reference_error")
+    ctx.validation_skip_reason = reply.get("validation_skip_reason")
+    row = reply.get("row")
+    if row is not None:
+        ctx.reporter.engine_start("pytorch reference")
+        _add_pytorch_oracle(ctx, row)
+    return row
+
+
+def _record_dispatch(
+    row: ProviderEngineResult, capture: Callable[[], Dict[str, Any]]
+) -> None:
+    row.ootb.dispatch, warning = try_capture_dispatch(capture)
+    if warning is not None:
+        warn_once("dispatch", DISPATCH_NOTICE)
+        row.warnings = (row.warnings or []) + [warning]
 
 
 class EnginePrimer:
@@ -749,7 +904,7 @@ def run_single_provider_engine(
     strict_knobs: bool = False,
     knob_errors_fatal: bool = False,
 ) -> ProviderEngineResult:
-    """Build, time and validate one hipDNN engine; then its tuned run in a child."""
+    """Build and time one engine plan, then validate its outputs."""
     config = ctx.config
     plugin = str(plugin_path) if plugin_path is not None else None
     row = ProviderEngineResult(
@@ -770,41 +925,40 @@ def run_single_provider_engine(
                 handle, engine_id, effective_knobs
             )
             row.knobs = dict(effective_knobs)
-        # Absorb the engine's one-time build costs (provider setup, cold
-        # plugin and kernel file reads) before the timed build.
-        primer.prime(handle, ctx.graph_json_str, config.timing_policy, engine_id)
-        executor = Executor(ctx.graph_json_str, config.timing_policy)
-        if effective_knobs:
-            executor.prepare(
-                handle,
-                engine_id=engine_id,
-                knobs=effective_knobs,
-                strict_knobs=strict_knobs,
-            )
-            validated = getattr(executor, "validated_knobs", None)
-            if validated:
-                row.knobs = dict(validated)
-        else:
-            executor.prepare(handle, engine_id=engine_id)
+
+        def prepare():
+            primer.prime(handle, ctx.graph_json_str, config.timing_policy, engine_id)
+            executor = Executor(ctx.graph_json_str, config.timing_policy)
+            if effective_knobs:
+                executor.prepare(
+                    handle,
+                    engine_id=engine_id,
+                    knobs=effective_knobs,
+                    strict_knobs=strict_knobs,
+                )
+                validated = getattr(executor, "validated_knobs", None)
+                if validated:
+                    row.knobs = dict(validated)
+            else:
+                executor.prepare(handle, engine_id=engine_id)
+            return executor
+
+        executor = ctx.prepare_with_input_cache(prepare)
         row.plan_name = getattr(executor, "plan_name", None)
         row.ootb.cpu_build_time_ms = executor.build_time_ms
         if config.metrics.basic:
             row.ootb.workspace_bytes = executor.workspace_size
 
-        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs)
+        ctx.prepare_references()
+        buf_dev = _hipdnn_buffer_device(ctx.reference_outputs) or hipdnn_input_device(
+            ctx.input_data
+        )
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="hip", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(BufferManager(ctx.tensor_infos, device=buf_dev))
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(stack, BufferManager, buf_dev, warnings=rot_warnings)
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             variant_pack = bm.create_variant_pack()
             if n_rot > 1:
@@ -823,12 +977,15 @@ def run_single_provider_engine(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
-            _validate_row(
-                row, ctx, bm, lambda: executor.execute_once(handle, variant_pack)
-            )
-        # Release the workspace before a child (tuned run, profiling) allocates
-        # its own VRAM.
-        del executor
+            if not config.fast:
+                _record_dispatch(
+                    row, lambda: executor.capture_dispatch(handle, variant_pack)
+                )
+
+            def execute() -> None:
+                executor.execute_once(handle, variant_pack)
+
+            _validate_row(row, ctx, bm, execute)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.
     except KnobConstraintError as e:
@@ -846,22 +1003,32 @@ def run_single_provider_engine(
             _failure_message(e, memory_at_start),
         )
 
-    # The tuned run and profiling run after the OOTB pass, each in its own
-    # process: the tuned run uses the kept tuned selection state while this
-    # process uses the OOTB one, and profiler overhead cannot pollute
-    # the headline numbers.
-    if config.oracle:
+    return row
+
+
+def _add_hipdnn_oracle(
+    row: ProviderEngineResult,
+    ctx: _GraphContext,
+    engine_id: int,
+    plugin_path: Optional[Path],
+) -> ProviderEngineResult:
+    if ctx.config.oracle and row.status == "success":
+        ctx.release_inputs()
         oracle_kwargs: Dict[str, Any] = {}
-        if n_rot > 1:
-            oracle_kwargs["rotate_count"] = n_rot
+        if row.ootb.timing is not None and row.ootb.timing.rotated_buffers > 1:
+            oracle_kwargs["rotate_count"] = row.ootb.timing.rotated_buffers
+        if (path := ctx.child_input_spec()) is not None:
+            oracle_kwargs["input_spec_path"] = path
         run_hipdnn_tuned(
             row=row,
             graph_path=ctx.graph_path,
             graph_name=ctx.graph_name,
             engine_id=engine_id,
             plugin_path=plugin_path,
-            config=config,
-            validate=_tuned_validator(ctx),
+            config=ctx.config,
+            validate_philox=_tuned_philox_validator(ctx),
+            reference_outputs=ctx.reference_outputs,
+            host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
             **oracle_kwargs,
         )
     return row
@@ -871,7 +1038,7 @@ def _validate_row(
     row: ProviderEngineResult,
     ctx: _GraphContext,
     bm: Any,
-    execute_once: Callable[[], None],
+    execute_once: Optional[Callable[[], None]] = None,
 ) -> None:
     """Set ``row.ootb.correctness`` for one engine row.
 
@@ -897,12 +1064,14 @@ def _validate_row(
         if skip_reason is not None:
             row.ootb.correctness = unchecked(config, skip_reason)
             return
-        bm.zero_outputs(nan_uids={ctx.philox.uid})
-        execute_once()
+        if execute_once is not None:
+            bm.zero_outputs(nan_uids={ctx.philox.uid})
+            execute_once()
         row.ootb.correctness = _check_philox_outputs(ctx, bm)
     elif ctx.reference_outputs is not None:
-        bm.zero_outputs()
-        execute_once()
+        if execute_once is not None:
+            bm.zero_outputs()
+            execute_once()
         row.ootb.correctness = check_correctness(
             bm,
             ctx.tensor_infos,
@@ -918,17 +1087,9 @@ def _validate_row(
         )
 
 
-def _tuned_validator(
+def _tuned_philox_validator(
     ctx: _GraphContext,
 ) -> Optional[Callable[[Any], CorrectnessResult]]:
-    """How to grade the tuned plan's saved outputs, or None for no grading.
-
-    A Philox graph grades the tuned plan's own dump and output, as for the
-    OOTB row. Its tuned plan is not graded when validation is off, when the
-    graph has no usable reference provider, or when the dump does not fit
-    in host memory. Other graphs compare against the reference outputs when
-    they exist. Without a validator the tuned child saves no outputs.
-    """
     config = ctx.config
     if (
         ctx.philox is not None
@@ -937,15 +1098,6 @@ def _tuned_validator(
         and _rng_dump_skip_reason(ctx) is None
     ):
         return lambda outputs: _check_philox_outputs(ctx, outputs)
-    reference_outputs = ctx.reference_outputs
-    if reference_outputs is not None:
-        return lambda outputs: check_correctness(
-            outputs,
-            ctx.tensor_infos,
-            reference_outputs,
-            config.validation.provider.value,
-            config,
-        )
     return None
 
 
@@ -982,32 +1134,19 @@ def _check_philox_outputs(ctx: _GraphContext, outputs: Any) -> CorrectnessResult
     bad_dump = check_rng_dump(dump, philox.probability, config)
     if bad_dump is not None:
         return bad_dump
-    if (
-        ctx.pytorch_worker is not None
-        and config.validation.provider is ReferenceProviderName.PYTORCH
-    ):
-        with tempfile.TemporaryDirectory(prefix="dnn-bench-philox-") as td:
-            reference, failure = ctx.pytorch_worker.run_philox_reference(
-                ctx, philox.uid, dump, Path(td)
-            )
-            if failure is not None:
-                return failure
-            if reference is None:
-                return mismatch(config, "Reference outputs unavailable")
-            return check_correctness(
-                outputs,
-                ctx.tensor_infos,
-                reference,
-                config.validation.provider.value,
-                config,
-                ignore_uids={philox.uid},
-            )
-    provider, error = _reference_provider(config, ctx.graph_json)
-    if provider is None:
-        return mismatch(config, error or "Reference outputs unavailable")
     reference = None
     try:
-        reference, failure = _philox_reference(ctx, provider, dump)
+        if ctx.pytorch_worker is not None:
+            try:
+                reply = _pytorch_request(ctx, "philox", dump=dump)
+            except WorkerError as e:
+                return mismatch(config, str(e))
+            reference, failure = reply.get("outputs"), reply.get("failure")
+        else:
+            provider, error = _reference_provider(config, ctx.graph_json)
+            if provider is None:
+                return mismatch(config, error or "Reference outputs unavailable")
+            reference, failure = _philox_reference(ctx, provider, dump)
         if failure is not None:
             return failure
         return check_correctness(
@@ -1111,6 +1250,8 @@ def _run_profiling(
                 and row.ootb.timing.rotated_buffers > 1
             ):
                 prof_extra["rotate_buffers"] = row.ootb.timing.rotated_buffers
+            if (path := ctx.child_input_spec()) is not None:
+                prof_extra["input_spec_path"] = path
             if row.knobs:
                 prof_extra["knobs"] = row.knobs
             extra = run_profiling_passes(
@@ -1152,38 +1293,6 @@ def _prepare_references(
     fit, the native reference serves and the reference row gets a note.
     """
     config = ctx.config
-    if (
-        ctx.pytorch_worker is not None
-        and config.validation.provider is ReferenceProviderName.PYTORCH
-    ):
-        philox_error = philox_without_dump(ctx.graph_json)
-        if philox_error is not None:
-            ctx.reference_error = philox_error
-            warn_once("validation", f"{ctx.graph_name}: {philox_error}")
-            return None
-        if ctx.philox is not None:
-            ctx.reference_error = _rng_dump_type_error(ctx)
-            if ctx.reference_error is not None:
-                warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
-            return None
-        assert ctx.worker_ref_dir is not None
-        ctx.reporter.engine_start("pytorch reference")
-        started_at = datetime.now(timezone.utc).isoformat()
-        with Timer() as t:
-            row_res, ref_outs, ref_err, skip_reason = ctx.pytorch_worker.run_reference(
-                ctx, ctx.worker_ref_dir
-            )
-        ctx.reference_outputs = ref_outs
-        ctx.reference_error = ref_err
-        ctx.validation_skip_reason = skip_reason
-        if row_res is not None:
-            row_res.started_at = row_res.started_at or started_at
-            if not row_res.elapsed_time_ms:
-                row_res.elapsed_time_ms = t.elapsed_ms
-            ctx.reporter.engine_done(row_res)
-        elif ref_err is not None:
-            warn_once("validation", f"{ctx.graph_name}: {ref_err}")
-        return row_res
     provider, ctx.reference_error = _reference_provider(config, ctx.graph_json)
     if provider is None:
         warn_once("validation", f"{ctx.graph_name}: {ctx.reference_error}")
@@ -1374,10 +1483,9 @@ def _with_stall_fallback(
 ) -> GraphResult:
     """Run one graph; if stall-gated timing fails, rerun every row unstalled.
 
-    Rows of one graph are compared with each other, so they must share a
-    timing mode: a declined arm or a watchdog release discards the partial
-    graph instead of mixing staged and events rows. Each rerun row records
-    the reason in ``timing.fallback_reason`` and ``warnings``.
+    Unexpected fallback discards the partial graph. Engines that do not
+    advertise graph capture opt out of staging before it starts; their
+    events rows can coexist with staged rows without forcing a rerun.
     """
     mixed_mode = False
     try:
@@ -1457,7 +1565,8 @@ def run_graph(
     reporter: Reporter,
     planners: Sequence[GraphPlanner],
     *,
-    pytorch_worker: Optional[Any] = None,
+    pytorch_worker: Optional[PyTorchWorker] = None,
+    cuda_worker: bool = False,
 ) -> GraphResult:
     """Run one graph through every planner's runtime, in order.
 
@@ -1468,16 +1577,27 @@ def run_graph(
     stall-gate failure reruns the whole graph without stalling
     (``_with_stall_fallback``), so all rows share one timing mode.
     """
+    if not config.fast and (
+        RuntimeName.HIPDNN in config.runtimes or RuntimeName.CUDNN in config.runtimes
+    ):
+        preload_torch()
+
+    def attempt(cfg: SuiteConfig) -> GraphResult:
+        with ExitStack() as resources:
+            return _run_graph(
+                graph_path,
+                graph_json,
+                tensor_infos,
+                cfg,
+                reporter,
+                planners,
+                resources,
+                pytorch_worker,
+                cuda_worker,
+            )
+
     return _with_stall_fallback(
-        lambda cfg: _run_graph(
-            graph_path,
-            graph_json,
-            tensor_infos,
-            cfg,
-            reporter,
-            planners,
-            pytorch_worker=pytorch_worker,
-        ),
+        attempt,
         config,
         reporter,
     )
@@ -1490,8 +1610,9 @@ def _run_graph(
     config: SuiteConfig,
     reporter: Reporter,
     planners: Sequence[GraphPlanner],
-    *,
-    pytorch_worker: Optional[Any] = None,
+    resources: ExitStack,
+    pytorch_worker: Optional[PyTorchWorker],
+    cuda_worker: bool,
 ) -> GraphResult:
     """One attempt of :func:`run_graph` with ``config``'s policy."""
     graph = GraphResult(
@@ -1516,76 +1637,89 @@ def _run_graph(
         graph.message = "; ".join(messages) or None
 
     ctx: Optional[_GraphContext] = None
-    ref_tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
-    try:
-        if any(p.needs_inputs for p in plans):
-            try:
-                ctx = _graph_context(
-                    graph_path, graph_json, tensor_infos, config, reporter
-                )
-            except UnsupportedGraphError as e:
-                graph.engine_ids = []
-                graph.message = str(e)
-                return graph
-            except Exception as e:
-                errors.append(f"Input data generation failed: {type(e).__name__}: {e}")
-                graph.error = "; ".join(errors)
-                return graph
-            ctx.graph_json_str = json.dumps(graph_json)
-            ctx.pytorch_worker = pytorch_worker
-            if pytorch_worker is not None and config.validation.enabled:
-                ref_tmpdir = tempfile.TemporaryDirectory(prefix="dnn-bench-ref-")
-                ctx.worker_ref_dir = Path(ref_tmpdir.name)
-            graph.input_fingerprint = ctx.input_fingerprint
-            if config.validation.enabled:
-                reference_row = _prepare_references(ctx)
-                if reference_row is not None:
-                    graph.results.append(reference_row)
-        for plan in plans:
-            graph.results.extend(plan.rows(ctx))
-        if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
-            modes = {
-                plan.timing.mode
-                for r in graph.results
-                for plan in (r.ootb, r.oracle if is_cuda_torch() else None)
-                if r.status == "success"
-                and plan is not None
-                and plan.timing is not None
-            }
-            if "staged" in modes and "events" in modes:
-                raise MixedModeFallbackError(
-                    "mixed staged and events timing within this graph"
-                )
-        if ctx is not None and config.metrics.opt_in_pass_requested:
-            # Free GPU reference tensors before launching external profiler
-            # children so profiling never shifts parent buffer allocation during
-            # OOTB timing and children still get full VRAM.
+    if config.validation.enabled or any(p.needs_inputs for p in plans):
+        try:
+            path = config.tuned_child_input_spec
+            payload = (
+                json.loads(path.read_text(encoding="utf-8"))
+                if path is not None
+                else None
+            )
+            ctx = _graph_context(
+                graph_path,
+                graph_json,
+                tensor_infos,
+                config,
+                reporter,
+                input_payload=payload,
+            )
+        except UnsupportedGraphError as e:
+            graph.engine_ids = []
+            graph.message = str(e)
+            return graph
+        except Exception as e:
+            errors.append(f"Input data generation failed: {type(e).__name__}: {e}")
+            graph.error = "; ".join(errors)
+            return graph
+        ctx.graph_json_str = json.dumps(graph_json)
+        ctx.resources = resources
+        ctx.pytorch_worker = pytorch_worker
+        ctx.input_spec_path = path
+        graph.input_fingerprint = ctx.input_fingerprint
+        ctx.reference_pending = config.validation.enabled
+        if ctx.reference_pending and pytorch_worker is not None:
+            resources.callback(pytorch_worker.release_references)
+    for plan in plans:
+        graph.results.extend(plan.rows(ctx))
+    if ctx is not None:
+        ctx.release_inputs()
+        ctx.prepare_references()
+        if ctx.reference_row is not None:
+            graph.results.insert(0, ctx.reference_row)
+        if pytorch_worker is not None:
             ctx.reference_outputs = None
-            _release_torch_cache()
-            for row in graph.results:
-                if (
-                    row.runtime == "hipdnn"
-                    and row.role == "engine"
-                    and row.status == "success"
-                    and isinstance(row.engine_id, int)
-                ):
-                    plugin = Path(row.plugin_path) if row.plugin_path else None
-                    _run_profiling(
-                        row, ctx, row.engine_id, row.engine_name or "", plugin
-                    )
-        return graph
-    finally:
-        if ref_tmpdir is not None:
-            ref_tmpdir.cleanup()
+            pytorch_worker.release_references()
+    if config.timing_policy.stall_gate and config.timing_policy.timing_block == 1:
+        modes = {
+            plan.timing.mode
+            for r in graph.results
+            for plan in (r.ootb, r.oracle if cuda_worker or is_cuda_torch() else None)
+            if r.status == "success"
+            and plan is not None
+            and plan.timing is not None
+            and not (
+                r.runtime == "hipdnn"
+                and plan.timing.mode == "events"
+                and is_graph_capture_opt_out(plan.timing.fallback_reason)
+            )
+        }
+        if "staged" in modes and "events" in modes:
+            raise MixedModeFallbackError(
+                "mixed staged and events timing within this graph"
+            )
+    if ctx is not None and config.metrics.opt_in_pass_requested:
+        # Free GPU reference tensors before launching external profiler
+        # children so profiling never shifts parent buffer allocation during
+        # OOTB timing and children still get full VRAM.
+        ctx.reference_outputs = None
+        _release_torch_cache()
+        for row in graph.results:
+            if (
+                row.runtime == "hipdnn"
+                and row.role == "engine"
+                and row.status == "success"
+                and isinstance(row.engine_id, int)
+            ):
+                plugin = Path(row.plugin_path) if row.plugin_path else None
+                _run_profiling(row, ctx, row.engine_id, row.engine_name or "", plugin)
+    return graph
 
 
 def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
     """Plan every selected or discovered hipDNN engine.
 
     Explicit ``--engine`` IDs run in the caller's order; otherwise the graph's
-    ranked engines are discovered. A graph without engines still needs inputs:
-    with ``--validate pytorch`` the timed PyTorch reference row is emitted
-    when PyTorch can run the graph.
+    ranked engines are discovered.
 
     Args:
         handle: hipdnn.Handle, or None to create one per engine (per-engine
@@ -1603,11 +1737,10 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
         reporter: Reporter,
     ) -> RuntimePlan:
         message = None
-        if config.engine_filter is not None:
-            # Explicit --engine is a selection, not a post-discovery filter.
-            # Keep the caller's order so per-engine plugin paths are
-            # deterministic.
-            engine_ids = list(config.engine_filter)
+        if config.resolved_engine_selections is not None:
+            selections = config.resolved_engine_selections
+        elif config.engine_filter is not None:
+            selections = config.engine_selections_for(config.engine_filter)
         else:
             try:
                 # SuiteConfig requires --engine with several plugin paths, so
@@ -1623,19 +1756,22 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
                 return RuntimePlan(
                     "hipdnn", error=f"Engine discovery failed: {type(e).__name__}: {e}"
                 )
-        selections = config.engine_selections_for(engine_ids)
+            selections = config.engine_selections_for(engine_ids)
+        excluded = set(config.excluded_engines or ())
+        included = [s for s in selections if s.engine_id not in excluded]
+        if selections and not included:
+            message = "all applicable engines excluded by --exclude-engine"
+        engine_ids = [s.engine_id for s in included]
         return RuntimePlan(
             "hipdnn",
             engine_ids=engine_ids,
             rows=lambda ctx: [
                 row
-                for s in selections
-                for row in _run_engine_selection(
-                    ctx, handle, primer, s.engine_id, s.plugin_path
-                )
+                for selection in included
+                for row in _run_engine_selection(ctx, handle, primer, selection)
             ],
             message=message,
-            needs_inputs=True,
+            needs_inputs=bool(engine_ids),
         )
 
     return plan
@@ -1645,20 +1781,21 @@ def _run_engine_selection(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
-    plugin_path: Optional[Path],
+    selection: EngineSelection[int],
 ) -> List[ProviderEngineResult]:
-    """Run one engine selection (plus candidate-tuple sweep rows when requested)."""
-    owned_hipdnn = None
-    if handle is None:
+    """Run an engine selection and release any plugin-scoped handle."""
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
+    owned_handle = handle is None
+    hipdnn = None
+    if owned_handle:
         try:
             import hipdnn_frontend as hipdnn
 
             set_plugin_path(hipdnn, plugin_path)
             handle = hipdnn.Handle()
-            owned_hipdnn = hipdnn
         except Exception as e:
             label = engine_id_hex(engine_id) or ""
+            error = f"{type(e).__name__}: {e}"
             return [
                 _report_row(
                     ctx.reporter,
@@ -1666,97 +1803,93 @@ def _run_engine_selection(
                     lambda: ProviderEngineResult.error_row(
                         "hipdnn",
                         engine_id,
-                        f"{type(e).__name__}: {e}",
+                        error,
                         engine_name=label,
                         plugin_path=str(plugin_path) if plugin_path else None,
                     ),
                 )
             ]
     try:
-        name, version = _engine_identity(handle, engine_id)
-        if not ctx.config.sweep_knobs:
-            knobs = ctx.config.knobs
-            return [
-                _report_row(
-                    ctx.reporter,
-                    name,
-                    lambda: run_single_provider_engine(
-                        ctx,
-                        handle,
-                        primer,
-                        engine_id,
-                        name,
-                        version,
-                        plugin_path,
-                        knobs=knobs,
-                        strict_knobs=bool(knobs),
-                        knob_errors_fatal=bool(knobs),
-                    ),
-                )
-            ]
+        return _measure_engine_selection(ctx, handle, primer, selection)
+    finally:
+        if owned_handle:
+            hipdnn.destroy_handle(handle)
 
-        # --sweep-knobs: measure the unpinned baseline first, then each exact
-        # candidate tuple discovered for this engine on this graph.
-        rows: List[ProviderEngineResult] = [
+
+def _measure_engine_selection(
+    ctx: _GraphContext,
+    handle: Any,
+    primer: EnginePrimer,
+    selection: EngineSelection[int],
+) -> List[ProviderEngineResult]:
+    engine_id, plugin_path = selection.engine_id, selection.plugin_path
+    name, version = _engine_identity(handle, engine_id)
+
+    def run(label: str = name, **kwargs: Any) -> ProviderEngineResult:
+        row = run_single_provider_engine(
+            ctx, handle, primer, engine_id, label, version, plugin_path, **kwargs
+        )
+        return _add_hipdnn_oracle(row, ctx, engine_id, plugin_path)
+
+    if not ctx.config.sweep_knobs:
+        knobs = ctx.config.knobs
+        if selection.knobs:
+            knobs = selection.knobs | (knobs or {})
+        return [
             _report_row(
                 ctx.reporter,
                 name,
-                lambda: run_single_provider_engine(
-                    ctx, handle, primer, engine_id, name, version, plugin_path
+                lambda: run(
+                    knobs=knobs, strict_knobs=bool(knobs), knob_errors_fatal=bool(knobs)
                 ),
             )
         ]
-        try:
-            candidates = enumerate_candidates(
-                graph_path=ctx.graph_path,
-                engine_name=name,
-                plugin_path=plugin_path,
-                engine_id=engine_id,
-                candidates_file=ctx.config.knob_candidates,
-                preloaded_candidates=ctx.config.parsed_knob_candidates,
-            )
-        except Exception as e:
-            rows.append(
-                _report_row(
-                    ctx.reporter,
-                    f"{name}[sweep]",
-                    lambda: ProviderEngineResult.error_row(
-                        "hipdnn",
-                        engine_id,
-                        f"{type(e).__name__}: {e}",
-                        engine_name=f"{name}[sweep]",
-                        plugin_path=str(plugin_path) if plugin_path else None,
-                    ),
-                )
-            )
-            return rows
 
-        for cand in candidates:
-            label = f"{name}[{cand.candidate_id}]"
-            rows.append(
-                _report_row(
-                    ctx.reporter,
-                    label,
-                    lambda c=cand, lbl=label: run_single_provider_engine(
-                        ctx,
-                        handle,
-                        primer,
-                        engine_id,
-                        lbl,
-                        version,
-                        plugin_path,
-                        knobs=c.knobs,
-                        strict_knobs=True,
-                    ),
-                )
+    # --sweep-knobs: measure the unpinned baseline first, then each exact
+    # candidate tuple discovered for this engine on this graph.
+    rows: List[ProviderEngineResult] = [
+        _report_row(
+            ctx.reporter,
+            name,
+            run,
+        )
+    ]
+    try:
+        candidates = enumerate_candidates(
+            graph_path=ctx.graph_path,
+            engine_name=name,
+            plugin_path=plugin_path,
+            engine_id=engine_id,
+            candidates_file=ctx.config.knob_candidates,
+            preloaded_candidates=ctx.config.parsed_knob_candidates,
+        )
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        rows.append(
+            _report_row(
+                ctx.reporter,
+                f"{name}[sweep]",
+                lambda: ProviderEngineResult.error_row(
+                    "hipdnn",
+                    engine_id,
+                    error,
+                    engine_name=f"{name}[sweep]",
+                    plugin_path=str(plugin_path) if plugin_path else None,
+                ),
             )
+        )
         return rows
-    finally:
-        if owned_hipdnn is not None:
-            try:
-                owned_hipdnn.destroy_handle(handle)
-            except Exception:
-                pass
+
+    for cand in candidates:
+        label = f"{name}[{cand.candidate_id}]"
+        rows.append(
+            _report_row(
+                ctx.reporter,
+                label,
+                lambda c=cand, lbl=label: run(lbl, knobs=c.knobs, strict_knobs=True),
+            )
+        )
+    return rows
 
 
 def pytorch_plan(
@@ -1800,26 +1933,18 @@ def pytorch_plan(
     )
 
 
-def pytorch_worker_planner(worker: Any) -> GraphPlanner:
-    """Plan the graph through an isolated persistent PyTorch worker process."""
-
-    def plan(
-        graph_path: Path,
-        graph_json: Dict[str, Any],
-        tensor_infos: list,
-        config: SuiteConfig,
-        reporter: Reporter,
-    ) -> RuntimePlan:
-        return RuntimePlan(
-            "pytorch",
-            engine_ids=[0],
-            rows=lambda ctx: [
-                _report_row(reporter, "pytorch", lambda: worker.run_engine_row(ctx))
-            ],
-            needs_inputs=True,
-        )
-
-    return plan
+def isolated_pytorch_plan(
+    graph_path, graph_json, tensor_infos, config, reporter
+) -> RuntimePlan:
+    """Check PyTorch operation support in the worker, not by importing torch here."""
+    return RuntimePlan(
+        "pytorch",
+        engine_ids=[0],
+        needs_inputs=True,
+        rows=lambda ctx: [
+            _report_row(reporter, "pytorch", lambda: _run_pytorch_row(ctx, "engine")[0])
+        ],
+    )
 
 
 def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
@@ -1840,14 +1965,17 @@ def cudnn_planner(frontend: Any, handle: Any) -> GraphPlanner:
                 ctx, "cudnn", "cudnn", frontend.__version__, make_executor
             )
             if row.status == "success" and config.oracle:
+                ctx.release_inputs()
                 _release_torch_cache()
                 run_cudnn_tuned(
                     row=row,
                     graph_path=ctx.graph_path,
                     config=config,
-                    validate=_tuned_validator(ctx),
+                    validate_philox=_tuned_philox_validator(ctx),
                     rotate_count=row.ootb.timing.rotated_buffers,
                     reference_outputs=ctx.reference_outputs,
+                    input_spec_path=ctx.child_input_spec(),
+                    host_uids={info.uid for info in ctx.tensor_infos if info.is_ragged},
                 )
             return row
 
@@ -2003,25 +2131,23 @@ def _run_executor_row(
         from .pytorch_buffer_manager import PyTorchCudaBufferManager
 
         rot_warnings: List[str] = []
-        n_rot = _rotate_count(ctx, timer="torch", warnings=rot_warnings)
-        if rot_warnings:
-            row.warnings = (row.warnings or []) + rot_warnings
-        executor = make_executor()
+        executor = ctx.prepare_with_input_cache(make_executor)
         if runtime == "cudnn":
             row.ootb.selection = executor.selection
             if ctx.config.metrics.basic:
                 row.ootb.workspace_bytes = executor.workspace_size
+        ctx.prepare_references()
         with ExitStack() as stack:
-            bms = [
-                stack.enter_context(
-                    PyTorchCudaBufferManager(ctx.tensor_infos, device=executor.device)
-                )
-                for _ in range(n_rot)
-            ]
-            for bm in bms:
-                bm.allocate_all()
-                bm.load_input_data(ctx.input_data)
-                bm.zero_outputs()
+            bms = ctx.buffer_ring(
+                stack,
+                PyTorchCudaBufferManager,
+                executor.device,
+                timer="torch",
+                warnings=rot_warnings,
+            )
+            if rot_warnings:
+                row.warnings = (row.warnings or []) + rot_warnings
+            n_rot = len(bms)
             bm = bms[0]
             executor.prepare(bm.get_tensors())
             row.ootb.cpu_build_time_ms = executor.build_time_ms
@@ -2037,6 +2163,8 @@ def _run_executor_row(
                 )
             else:
                 _measure_row(row, ctx, executor.benchmark)
+            if runtime == "cudnn":
+                _record_dispatch(row, executor.capture_dispatch)
             _validate_row(row, ctx, bm, executor.execute_once)
     except StallFallbackError:
         raise  # run_graph remeasures the whole graph unstalled.

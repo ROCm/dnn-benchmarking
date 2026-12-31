@@ -169,6 +169,10 @@ class TestSuiteConfigValidation:
             ({"timing_block": 0}, "--timing-block"),
             ({"cache_mode": "cold", "timing_block": 2}, "--timing-block"),
             ({"engine_filter": []}, "--engine"),
+            ({"runtime": "pytorch", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "cudnn", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "rocke", "excluded_engines": [1]}, "--exclude-engine"),
+            ({"runtime": "aiter", "excluded_engines": [1]}, "--exclude-engine"),
             ({"runtime": "tensorflow"}, "--runtime"),
             # --autotune would tune the OOTB plan too: nothing to compare.
             ({"oracle": True, "autotune": True}, "--autotune"),
@@ -182,6 +186,19 @@ class TestSuiteConfigValidation:
     def test_invalid_values_name_the_flag(self, kwargs: dict, flag: str) -> None:
         with pytest.raises(ValueError, match=flag):
             SuiteConfig(**kwargs)
+
+    @pytest.mark.parametrize(
+        ("engines", "knobs"),
+        [
+            (None, [{"tile": 1}]),
+            ([1, 2], [{"tile": 1}]),
+            ([1], [{"tile": 1}, None]),
+            ([1], []),
+        ],
+    )
+    def test_engine_knob_entries_must_match_engine_count(self, engines, knobs):
+        with pytest.raises(ValueError):
+            SuiteConfig(engine_filter=engines, engine_knobs=knobs)
 
     def test_max_iters_below_iters_is_rejected(self) -> None:
         with pytest.raises(ValueError, match="max_iters must be >= iters"):
@@ -197,11 +214,37 @@ class TestSuiteConfigValidation:
             backend
         )
 
-    def test_rocm_fa_library_accepted_with_flash(self) -> None:
-        config = SuiteConfig(
-            pytorch_sdpa_backend="flash", pytorch_rocm_fa_library="third-party"
+    @pytest.mark.parametrize("backend", ["default", "flash", "efficient"])
+    def test_rocm_fa_library_is_accepted_for_fused_sdpa(self, backend: str) -> None:
+        args = _namespace(
+            [
+                "-r",
+                "pytorch",
+                "--pytorch-sdpa-backend",
+                backend,
+                "--pytorch-rocm-fa-library",
+                "ck",
+            ]
         )
-        assert config.pytorch_sdpa_backend is PyTorchSdpaBackendName.FLASH
+        config = SuiteConfig.from_namespace(args)
+        assert config.pytorch_sdpa_backend.value == backend
+        assert config.pytorch_rocm_fa_library == "ck"
+
+    @pytest.mark.parametrize("library", ["", " \t"])
+    def test_rocm_fa_library_rejects_blank_values(self, library: str) -> None:
+        with pytest.raises(ValueError, match="--pytorch-rocm-fa-library"):
+            SuiteConfig.from_namespace(
+                _namespace(["-r", "pytorch", "--pytorch-rocm-fa-library", library])
+            )
+
+    @pytest.mark.parametrize("backend", ["cudnn", "overrideable"])
+    def test_rocm_fa_library_rejects_other_fused_backends(self, backend: str) -> None:
+        with pytest.raises(ValueError, match="--pytorch-rocm-fa-library"):
+            SuiteConfig(
+                runtime="pytorch",
+                pytorch_sdpa_backend=backend,
+                pytorch_rocm_fa_library="ck",
+            )
 
     def test_runtime_string_is_normalised(self) -> None:
         assert SuiteConfig(runtime="pytorch").runtime is RuntimeName.PYTORCH
@@ -309,6 +352,7 @@ class TestFast:
         "argv, flag",
         [
             (["--validate", "pytorch"], "--validate"),
+            (["--exclude-engine", "7"], "--exclude-engine"),
             (["--oracle"], "--oracle"),
             (["--pmc", "basic"], "--pmc"),
             (["--trace"], "--trace"),

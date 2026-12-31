@@ -2,16 +2,22 @@
 # SPDX-License-Identifier: MIT
 
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from dnn_benchmarking.common.exceptions import UnsupportedGraphError
-from dnn_benchmarking.config import TimingPolicy
+from dnn_benchmarking.config import MetricsConfig, SuiteConfig, TimingPolicy
+from dnn_benchmarking.execution import (
+    pytorch_buffer_manager,
+    pytorch_dispatch,
+    suite_runner,
+)
 from dnn_benchmarking.execution.cudnn_executor import CudnnExecutor
 from dnn_benchmarking.execution.cudnn_graph import translate
-from dnn_benchmarking.execution.timing import MixedModeFallbackError
+from dnn_benchmarking.execution.timing import Measurement, MixedModeFallbackError
 
 GRAPHS = Path(__file__).resolve().parents[3] / "graphs"
 _UNSUPPORTED = {
@@ -267,7 +273,7 @@ def test_tuning_selects_median_not_rank_or_fastest_outlier(executor, monkeypatch
 
     monkeypatch.setattr(executor, "_enqueue", run)
     monkeypatch.setattr(executor, "_run_measure", measure)
-    executor.tune([{1: "a"}, {1: "b"}], rotated_bytes=8)
+    executor.tune(lambda: [{1: "a"}, {1: "b"}], rotated_bytes=8)
     assert executor.selection["plan_index"] == 2
     assert executor.selection["candidates_timed"] == 2
     assert executor.selection["candidates_declined"] == 2
@@ -288,7 +294,7 @@ def test_tuning_rejects_faster_candidate_that_fails_reference(executor, monkeypa
         return executor.graph._plan_index != 2
 
     monkeypatch.setattr(executor, "_run_measure", measure)
-    executor.tune([{1: object()}], validate=validate)
+    executor.tune(lambda: [{1: object()}], validate=validate)
     assert checked == [2, 1]
     assert executor.selection["plan_index"] == 1
     assert executor.selection["candidates_invalid"] == 1
@@ -303,5 +309,79 @@ def test_tuning_rejects_mixed_spans(executor, monkeypatch):
         lambda *a, **kw: SimpleNamespace(mode=next(modes), kernel_ms=[1]),
     )
     with pytest.raises(MixedModeFallbackError):
-        executor.tune([{1: object()}])
+        executor.tune(lambda: [{1: object()}])
     assert executor.selection is None
+
+
+def test_cudnn_records_one_launch_of_the_timed_plan(executor, monkeypatch):
+    calls = []
+    pack = {1: object()}
+    cuda = executor._torch.cuda
+    monkeypatch.setattr(cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(cuda, "synchronize", lambda: calls.append("sync"))
+    monkeypatch.setattr(pytorch_dispatch, "preload_torch", lambda: None)
+
+    class Buffers(nullcontext):
+        def __init__(self, infos, device):
+            super().__init__(self)
+
+        def allocate_all(self):
+            pass
+
+        def load_input_data(self, inputs):
+            pass
+
+        def zero_outputs(self):
+            calls.append("zero")
+
+        def get_tensors(self):
+            return pack
+
+    def measure(enqueue, policy, **kwargs):
+        enqueue()
+        return Measurement(
+            kernel_ms=[0.5],
+            host_ms=[0.01],
+            mode="staged",
+            timer="torch",
+            cache_mode="warm",
+            warmup_iters=0,
+            first_call_ms=1.0,
+        )
+
+    def profile(launch):
+        calls.append("start")
+        launch()
+        calls.append("stop")
+        return [{"cat": "kernel", "name": "cudnn-gemm"}]
+
+    monkeypatch.setattr(pytorch_buffer_manager, "PyTorchCudaBufferManager", Buffers)
+    monkeypatch.setattr(executor, "_run_measure", measure)
+    monkeypatch.setattr(
+        executor, "_enqueue", lambda tensors, ws: calls.append((tensors, ws))
+    )
+    monkeypatch.setattr(pytorch_dispatch, "profile_launch", profile)
+    executor.build()
+    ctx = suite_runner._GraphContext(
+        Path("g.json"),
+        {},
+        "g",
+        [],
+        SuiteConfig(metrics=MetricsConfig(basic=False)),
+        None,
+        {},
+    )
+
+    row = suite_runner._run_executor_row(
+        ctx, "cudnn", "cudnn", "test", lambda: executor
+    )
+
+    assert row.status == "success", row.error_message
+    assert row.ootb.gpu_kernel_stats.median_ms == 0.5
+    assert calls == ["zero", (pack, 16), "sync", "start", (pack, 16), "sync", "stop"]
+    assert row.ootb.dispatch == {
+        "sdpa_backend": None,
+        "fa_library": None,
+        "kernels": ["cudnn-gemm"],
+    }

@@ -227,6 +227,7 @@ def run_profiling_passes(
     *,
     input_recipe: str = "centered",
     rotate_buffers: int = 1,
+    input_spec_path: Optional[Path] = None,
     knobs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run every requested profiling source. Returns a merged dict.
@@ -245,6 +246,7 @@ def run_profiling_passes(
         plugin_path: Optional plugin path forwarded to the child.
         iters: Child timed iteration count.
         out_dir: Override the resolved profiling-output root (test hook).
+        input_spec_path: Parent input recipe and control tensor values.
 
     Never raises. Source-specific failures end up in their slice's
     ``skipped`` / ``error_tail`` / ``warnings`` keys.
@@ -265,6 +267,8 @@ def run_profiling_passes(
         rotate_buffers=rotate_buffers,
         knobs=knobs,
     )
+    if input_spec_path is not None:
+        inner_argv.extend(["--internal-input-spec", str(input_spec_path)])
     context = f"{graph_path.stem}/{engine_name}"
     sources = (
         # (requested, slice key, module, subdir, extra kwargs)

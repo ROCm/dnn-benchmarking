@@ -101,7 +101,13 @@ def test_missing_aiter_package_exits_1(monkeypatch, spec) -> None:
 
 
 @pytest.mark.parametrize(
-    "flag", [("--engine", "MIOPEN_ENGINE"), ("--oracle",), ("--autotune",)]
+    "flag",
+    [
+        ("--engine", "MIOPEN_ENGINE"),
+        ("--exclude-engine", "MIOPEN_ENGINE"),
+        ("--oracle",),
+        ("--autotune",),
+    ],
 )
 def test_hipdnn_only_option_is_usage_error(flag) -> None:
     code, text = _run("-r", "rocke", *flag)

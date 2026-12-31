@@ -10,7 +10,24 @@ from ..common.exceptions import ExecutionError, UnsupportedGraphError
 from ..config.benchmark_config import TimingPolicy
 from ..reporting.suite_results import engine_id_hex
 from .knob_sweep import validate_knobs_strict
+from .pytorch_dispatch import capture_plan_kernels
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
+
+
+GRAPH_CAPTURE_NOT_ADVERTISED = (
+    "engine does not advertise SUPPORTS_GRAPH_CAPTURE; GPU times may include "
+    "host launch gaps and are not directly comparable with stall-gated times"
+)
+GRAPH_CAPTURE_QUERY_FAILED_PREFIX = (
+    "could not query SUPPORTS_GRAPH_CAPTURE; GPU times may include host launch gaps"
+)
+
+
+def is_graph_capture_opt_out(reason: Optional[str]) -> bool:
+    """Return True when a hipDNN row opted out of staging before arming a gate."""
+    return reason == GRAPH_CAPTURE_NOT_ADVERTISED or (
+        reason is not None and reason.startswith(GRAPH_CAPTURE_QUERY_FAILED_PREFIX)
+    )
 
 
 def _get_handle_stream(handle: Any) -> int:
@@ -325,11 +342,32 @@ class Executor:
         except RuntimeError as e:
             raise ExecutionError(str(e)) from e
 
+    def capture_dispatch(
+        self, handle: Any, variant_pack: Dict[int, int]
+    ) -> Dict[str, Any]:
+        self._get_execution_stream(handle)
+        return capture_plan_kernels(
+            lambda: self.enqueue(handle, variant_pack), lambda: device_sync("hip")
+        )
+
     def enqueue(self, handle: Any, variant_pack: Dict[int, int]) -> None:
         """Submit one graph execution: no workspace reset, no device sync."""
         result = self._graph.execute(handle, variant_pack, self._workspace_ptr)
         if result.is_bad():
             raise ExecutionError(f"Graph execution failed: {result.get_message()}")
+
+    def _graph_capture_unavailable_reason(self) -> Optional[str]:
+        """Return why the engine backing the active plan cannot opt in."""
+        try:
+            from hipdnn_frontend import BehaviorNote
+
+            engine_id = self._graph.get_execution_plan_engine_id()
+            notes = self._graph.get_behavior_notes_for_engine(engine_id)
+            if BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
+                return GRAPH_CAPTURE_NOT_ADVERTISED
+            return None
+        except (ImportError, AttributeError, RuntimeError) as e:
+            return f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} ({e})"
 
     def benchmark(
         self,
@@ -371,6 +409,7 @@ class Executor:
                 timer="hip",
                 rotated_buffers=n_rot,
                 rotated_bytes=rotated_bytes if n_rot > 1 else None,
+                hip_staging_unavailable_reason=self._graph_capture_unavailable_reason,
             )
         except StallFallbackError:
             raise

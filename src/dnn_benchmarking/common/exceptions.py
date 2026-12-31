@@ -16,6 +16,10 @@ class ExecutionError(Exception):
     pass
 
 
+class InputGenerationError(ExecutionError):
+    pass
+
+
 class UnsupportedGraphError(ExecutionError):
     """Raised when a graph/engine combination is unsupported rather than broken.
 

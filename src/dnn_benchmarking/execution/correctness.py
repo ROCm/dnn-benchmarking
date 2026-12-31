@@ -191,11 +191,11 @@ def _compare_output(
     )
     matching_infinities = tensor_info.matching_infinities
     if ref.device_data is not None:
-        actual = buffer_manager.get_output_tensor(tensor_info.uid)
-        if actual is not None:
-            import torch
+        import torch
 
-            try:
+        try:
+            actual = buffer_manager.get_output_tensor(tensor_info.uid)
+            if actual is not None:
                 return compare(
                     _compared(actual, tensor_info),
                     _compared(ref.device_data, tensor_info),
@@ -204,8 +204,8 @@ def _compare_output(
                     lengths=lengths,
                     matching_infinities=matching_infinities,
                 )
-            except torch.cuda.OutOfMemoryError:
-                pass  # Fall back to the host comparison.
+        except torch.cuda.OutOfMemoryError:
+            actual = None
     actual = buffer_manager.get_output_data(tensor_info.uid)
     if actual is None:
         return None
