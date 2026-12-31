@@ -312,6 +312,7 @@ sample count `n` is the plan's `timing.samples`.
 | `p25_ms` | 25th percentile. |
 | `median_ms` | Upper median, `sorted(samples)[n // 2]` (the rocKE / Solera definition; always an observed sample). This is the headline value. |
 | `p75_ms` | 75th percentile. |
+| `samples_ms` | Every sample in measurement order, at full precision. Present only with `--raw-samples`. |
 
 Percentiles use linear interpolation (`numpy.percentile`). The tool does not
 remove outliers. The interquartile range (IQR) is `p75_ms - p25_ms`;
@@ -356,7 +357,7 @@ gives the reason.
 
 ### dispatch
 
-The tool records one untimed launch after the timed loop. hipDNN, cuDNN
+The tool records one untimed launch after the timed loop. hipDNN, cuDNN, AITER
 and PyTorch plans record GPU kernels by default. Only PyTorch plans record
 `sdpa_backend` and `fa_library`.
 With `--fast`, the tool skips capture and sets `ootb.dispatch` to `null`

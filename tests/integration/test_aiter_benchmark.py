@@ -12,7 +12,7 @@ from dnn_benchmarking.common.exceptions import UnsupportedGraphError
 from dnn_benchmarking.config.benchmark_config import SuiteConfig, ValidationConfig
 from dnn_benchmarking.graph.loader import GraphLoader
 from dnn_benchmarking.reporting.reporter import Reporter
-from tests.rocke_graphs import sdpa_graph
+from tests.rocke_graphs import sdpa_graph, sdpa_training_graph
 
 pytestmark = pytest.mark.gpu
 
@@ -82,17 +82,9 @@ def test_every_planned_aiter_row_runs_and_matches_pytorch(
     reference: a backend check that admits a shape the kernel cannot run
     fails here."""
     from dnn_benchmarking.execution.aiter_sdpa import aiter_problem, backend_rows
-    from dnn_benchmarking.execution.suite_runner import aiter_planner, run_graph
 
     graph = sdpa_graph(**{**_BF16_BOTTOM_RIGHT, **shape})
     infos = GraphLoader().extract_tensor_info(graph)
-    config = SuiteConfig(
-        runtime="aiter",
-        warmup_iters=1,
-        benchmark_iters=3,
-        validation=ValidationConfig(provider="pytorch"),
-    )
-    reporter = Reporter(output=io.StringIO())
     try:
         planned = [
             b.row_name
@@ -103,18 +95,42 @@ def test_every_planned_aiter_row_runs_and_matches_pytorch(
     if not planned and not expected:
         pytest.skip(f"no AITER row runs this shape on {aiter_session.device.arch}")
 
+    rows = _validated_rows(aiter_session, graph, infos)
+    assert [r.engine_name for r in rows] == planned
+    assert planned and expected <= set(planned)
+
+
+@pytest.mark.parametrize("dtype", ["half", "bfloat16"])
+@pytest.mark.parametrize("backward", [False, True], ids=["forward", "backward"])
+def test_training_rows_match_pytorch_and_record_kernels(aiter_session, backward, dtype):
+    graph = sdpa_training_graph(backward, b=2, hq=16, hkv=4, s=256, d=128, dtype=dtype)
+    infos = GraphLoader().extract_tensor_info(graph)
+    rows = _validated_rows(aiter_session, graph, infos)
+    assert [r.engine_name for r in rows] == ["aiter:auto", "aiter:ck"]
+    for row in rows:
+        assert row.ootb.dispatch and row.ootb.dispatch["kernels"], row.warnings
+
+
+def _validated_rows(session, graph, infos):
+    """Run every AITER row of ``graph``; each must match the PyTorch reference."""
+    from dnn_benchmarking.execution.suite_runner import aiter_planner, run_graph
+
+    config = SuiteConfig(
+        runtime="aiter",
+        warmup_iters=1,
+        benchmark_iters=3,
+        validation=ValidationConfig(provider="pytorch"),
+    )
     result = run_graph(
         Path("aiter.json"),
         graph,
         infos,
         config,
-        reporter,
-        [aiter_planner(aiter_session)],
+        Reporter(output=io.StringIO()),
+        [aiter_planner(session)],
     )
 
     rows = [r for r in result.results if r.role == "engine"]
-    assert [r.engine_name for r in rows] == planned
-    assert planned and expected <= set(planned)
     for row in rows:
         assert row.verdict == "passed", (
             row.engine_name,
@@ -122,3 +138,4 @@ def test_every_planned_aiter_row_runs_and_matches_pytorch(
             row.ootb.correctness,
         )
         assert row.ootb.gpu_kernel_stats.median_ms > 0
+    return rows

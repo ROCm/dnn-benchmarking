@@ -20,7 +20,7 @@ from dnn_benchmarking.execution.aiter_sdpa import (
     is_causal,
 )
 from dnn_benchmarking.graph.loader import GraphLoader
-from tests.rocke_graphs import sdpa_graph
+from tests.rocke_graphs import sdpa_graph, sdpa_training_graph
 
 GFX942 = AiterDevice(arch="gfx942", num_cus=304, gluon=False)
 GFX950 = AiterDevice(arch="gfx950", num_cus=256, gluon=True)
@@ -36,34 +36,7 @@ def _rows(device, **graph):
 
 
 def _training_graph(backward=False, d=64):
-    graph = sdpa_graph(b=2, hq=4, hkv=2, s=16, d=d, generate_stats=True)
-    node = graph["nodes"][0]
-    graph["tensors"].append(
-        dict(
-            uid=5,
-            name="stats",
-            data_type="float",
-            virtual=False,
-            dims=[2, 4, 16, 1],
-            strides=[64, 16, 1, 1],
-        )
-    )
-    node["outputs"]["stats_tensor_uid"] = 5
-    if backward:
-        node["type"] = "SdpaBackwardAttributes"
-        del node["attributes"]["generate_stats"]
-        node["inputs"].update(o_tensor_uid=4, stats_tensor_uid=5, do_tensor_uid=6)
-        node["outputs"] = dict(dq_tensor_uid=7, dk_tensor_uid=8, dv_tensor_uid=9)
-        for uid, role, source in (
-            (6, "do", 4),
-            (7, "dq", 1),
-            (8, "dk", 2),
-            (9, "dv", 3),
-        ):
-            graph["tensors"].append(
-                dict(graph["tensors"][source - 1], uid=uid, name=role)
-            )
-    return graph
+    return sdpa_training_graph(backward, b=2, hq=4, hkv=2, s=16, d=d)
 
 
 @pytest.mark.parametrize("backward", [False, True])

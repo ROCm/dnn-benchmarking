@@ -594,6 +594,8 @@ def _pytorch_tuned_argv(
         argv += ["--pytorch-rocm-fa-library", config.pytorch_rocm_fa_library]
     if config.fresh_state:
         argv.append("--fresh-state")
+    if config.raw_samples:
+        argv.append("--raw-samples")
     if not config.timing_policy.stall_gate:
         argv.append("--no-stall-gate")
     return argv
@@ -675,9 +677,9 @@ def _run_pytorch_tuned_child(
 def _stats(data: Optional[Dict[str, Any]], samples: int) -> Optional[BenchmarkStats]:
     """Rebuild stats from a v2 stats object and the plan's ``timing.samples``.
 
-    The file keeps only the quartiles; the console-only fields (mean, std,
-    min, p95, max) are None, and nothing reads them for a tuned row (the
-    speedup, throughput and table use the median).
+    The file keeps the quartiles and any raw samples; the console-only fields
+    (mean, std, min, p95, max) are None, and nothing reads them for a tuned
+    row (the speedup, throughput and table use the median).
     """
     if not data:
         return None

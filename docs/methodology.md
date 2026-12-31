@@ -213,7 +213,7 @@ Autograd cannot do this, because it keeps its own saved output and log-sum-exp.
    nightly on gfx90a gives wrong dK and dV (ALMIOPEN-3256). A training step also passes
    the forward output in this layout.
 
-Setup reads Q, K, V, O, `stats` and the mask once. If an earlier node of the graph
+Setup reads Q, K, V, O, dO, `stats` and the mask once. If an earlier node of the graph
 computes one of these inputs, the row does not run. Its setup could not stay outside
 the timed region.
 
@@ -521,7 +521,7 @@ warning `throttled` when either the post-loop `throttle_status` is nonzero or
 
 ## Dispatch record
 
-hipDNN, cuDNN and PyTorch plans record their GPU kernel names by default in the plan's
+hipDNN, cuDNN, AITER and PyTorch plans record their GPU kernel names by default in the plan's
 `dispatch` object (see [results-schema.md](results-schema.md#dispatch)). PyTorch plans also
 record the SDPA backend and the Flash Attention library. `--fast` records nothing and does
 not load PyTorch. If PyTorch cannot use the GPU, hipDNN still runs and the row gets a
