@@ -516,6 +516,7 @@ class SuiteConfig:
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
     tuned_child_input_spec: Optional[Path] = field(default=None, init=False, repr=False)
+    tuned_worker: bool = field(default=False, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
     timing_policy: TimingPolicy = field(init=False, repr=False)
     #: Every selected runtime, in run order (see :func:`parse_runtimes`).

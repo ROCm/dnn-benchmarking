@@ -41,21 +41,23 @@ class TunedValidation:
         )
 
 
-def _close_reference_views(views):
+def _close_reference_views(views, on_close_error):
     try:
         views.close()
     except Exception as exc:
         warn_once("oracle", f"tuned child could not close GPU reference views: {exc}")
+        if on_close_error is not None:
+            on_close_error(exc)
 
 
-def load_validation(stack, root):
+def load_validation(stack, root, on_close_error=None):
     manifest = root / _VALIDATION_FILE
     if not manifest.is_file():
         return None
     data = json.loads(manifest.read_text())
     config = SuiteConfig(validation=ValidationConfig(**data["validation"]))
     views = ExitStack()
-    stack.callback(_close_reference_views, views)
+    stack.callback(_close_reference_views, views, on_close_error)
     try:
         refs = open_references(views, root, data["outputs"], mmap_mode="r")
     except IpcUnavailable as exc:

@@ -491,7 +491,7 @@ def test_tuned_cudnn_child_returns_final_verdict_without_output_files(
         def __init__(self, graph, policy, frontend, handle):
             self.execution_value = 1
 
-        def tune(self, load_ring, *, rotated_bytes, validate):
+        def tune(self, load_ring, *, rotated_bytes, validate, decline_oom):
             load_ring()
             assert validate()
 

@@ -6,8 +6,9 @@
 ``python -m dnn_benchmarking.cli.hipdnn_tuned_child --graph G --engine ID
 --seed S --timing-policy JSON --out-dir D [--plugin-path P] [--save-outputs]``
 
-Each tuned row gets a fresh child process. MIOpen reads
-``MIOPEN_USER_DB_PATH`` once per process. The parent sets the tuned state
+Each tuned row gets a fresh child process. Consecutive MIOpen searches in
+one process can deadlock. MIOpen reads ``MIOPEN_USER_DB_PATH`` once per
+process. The parent sets the tuned state
 (``HIPDNN_CACHE_DIR`` and ``MIOPEN_USER_DB_PATH``) and the controls in
 ``execution.oracle.TUNED_CHILD_ENV``. This script checks them before hipDNN
 loads.

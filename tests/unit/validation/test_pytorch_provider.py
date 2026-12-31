@@ -1487,8 +1487,14 @@ class TestPyTorchProviderNewOps:
 
     @pytest.mark.parametrize(
         "attributes",
-        [{}, {"causal_mask": True}, {"causal_mask_bottom_right": True}],
-        ids=["full", "causal", "bottom-right"],
+        [
+            {},
+            {"causal_mask": True},
+            {"causal_mask_bottom_right": True},
+            {"left_bound": 2, "right_bound": 1, "diagonal_alignment": "TOP_LEFT"},
+            {"left_bound": 2, "right_bound": 1, "diagonal_alignment": "BOTTOM_RIGHT"},
+        ],
+        ids=["full", "causal", "bottom-right", "forward-top", "forward-bottom"],
     )
     def test_sdpa_forward_varlen_matches_a_per_batch_dense_loop(
         self, attributes: dict
@@ -1524,8 +1530,19 @@ class TestPyTorchProviderNewOps:
             scores = (q[b, :, :lq] @ k[b, :, :lkv].swapaxes(-1, -2)) * 0.5
             if causal:
                 keep = np.tril(np.ones((lq, lkv), dtype=bool))
-            elif attributes:
+            elif attributes.get("causal_mask_bottom_right"):
                 keep = np.tril(np.ones((lq, lkv), dtype=bool), lkv - lq)
+            elif "right_bound" in attributes:
+                shift = (
+                    lkv - lq
+                    if attributes["diagonal_alignment"] == "BOTTOM_RIGHT"
+                    else 0
+                )
+                query = np.arange(lq)[:, None] + shift
+                key = np.arange(lkv)[None, :]
+                keep = (key > query - attributes["left_bound"]) & (
+                    key <= query + attributes["right_bound"]
+                )
             else:
                 keep = np.ones((lq, lkv), dtype=bool)
             scores = np.where(keep, scores, -np.inf)
@@ -1591,7 +1608,6 @@ class TestPyTorchProviderNewOps:
                 "bottom-right causal alignment",
             ),
             ({"padding_mask": True}, "padding_mask"),
-            ({"right_bound": 1}, "forward-looking band"),
             ({"left_bound": -5}, "below -1"),
             (
                 {"causal_mask": True, "causal_mask_bottom_right": True},
