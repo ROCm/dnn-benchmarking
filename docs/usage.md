@@ -783,9 +783,10 @@ row's `engine.id`:
 | Row | AITER entry point | Runs on |
 |---|---|---|
 | `aiter:auto` | `aiter.flash_attn_func`: AITER selects the backend | gfx90a, gfx942, gfx950; head sizes up to 256 after AITER pads them to a multiple of 8 |
-| `aiter:ck` | `aiter.mha_fwd` (CK tile) | head sizes divisible by 8, up to 256 |
+| `aiter:ck` | `aiter.ops.mha._mha_fwd_ck` (CK tile) | gfx90a, gfx942, gfx950; head sizes divisible by 8, up to 256 |
+| `aiter:flydsl` | `aiter.ops.flydsl.fmha_kernels.flydsl_mha_fwd` | gfx950; head sizes up to 256 |
 | `aiter:asm_v3` | `aiter.fmha_v3_fwd` (assembly) | gfx942 and gfx950, bf16, head sizes 128/128 or 192/128 |
-| `aiter:opus` | `aiter.fmha_fwd_bf16_opus_fwd` | gfx950, bf16, head sizes 128/128 or 192/128 |
+| `aiter:opus` | `aiter.fmha_fwd_bf16_opus_fwd` | gfx950, bf16, head sizes 64/64, 128/128 or 192/128 |
 | `aiter:native_splitkv` | `aiter.mha_fwd_native_splitkv` | gfx942, bf16, head size 64, when AITER's split-KV heuristic splits the KV |
 | `aiter:triton` | `aiter.ops.triton.attention.mha.flash_attn_func` | gfx942 and gfx950 |
 | `aiter:gluon` | the same function with `backend="gluon"` | gfx950 with Triton 3.6 or later |
@@ -795,11 +796,18 @@ AITER selects between its compiled backends with checks inside
 checks for the graphs that this runtime accepts
 (`execution/aiter_sdpa.py`). They follow the pinned AITER commit; a
 submodule bump must check them again. `aiter:auto` is AITER's own choice.
-On this graph form it takes the first of: native split-KV, OPUS (192/128
-only), the assembly kernel when `seqlen_q > 128`, and CK. It pads head
-sizes that are not a multiple of 8 inside the timed call. The `aiter:opus`
-row also runs the 128/128 OPUS kernel, which `aiter:auto` uses only with
-`AITER_ENABLE_FMHA_OPUS=1`.
+On this graph form it selects:
+
+- On gfx950: FlyDSL, or for bf16 with head sizes 128/128 or 192/128 and
+  `seqlen_q > 128`, the backend that AITER measured as fastest for the shape
+  (FlyDSL, OPUS or the assembly kernel). It never selects CK. AITER's public
+  `aiter.mha_fwd` also runs FlyDSL there, so `aiter:ck` calls AITER's
+  internal CK function.
+- On gfx942 and gfx90a: the first that applies of native split-KV, the
+  assembly kernel when `seqlen_q > 128` (both gfx942 only), and CK.
+
+It pads head sizes that are not a multiple of 8 inside the timed call.
+`aiter:flydsl` pads them too.
 
 Read the rows as follows:
 
