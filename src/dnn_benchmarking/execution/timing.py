@@ -23,6 +23,7 @@ Timers
 
 import atexit
 import ctypes
+import os
 import sys
 import time
 import warnings
@@ -73,6 +74,7 @@ class Measurement:
     flush_bytes: Optional[int] = None
     rotated_buffers: int = 1
     timed_work_notes: Optional[List[str]] = None
+    sample_window_ns: Optional[List[int]] = None
 
 
 class StallFallbackError(RuntimeError):
@@ -833,6 +835,10 @@ def measure(
     try:
         for _ in range(primed, policy.warmup_iters):
             iteration()
+        # Bound the retained loop for external telemetry, outside event pairs.
+        window = (
+            [time.monotonic_ns()] if os.getenv("DNN_BENCH_RAW_SAMPLES") == "1" else None
+        )
         while len(kernel_ms) < policy.iters or total_ms < policy.min_time_ms:
             if len(kernel_ms) >= policy.max_iters:
                 capped = True
@@ -841,6 +847,8 @@ def measure(
             host_ms.append(host)
             kernel_ms.append(kernel)
             total_ms += kernel
+        if window is not None:
+            window.append(time.monotonic_ns())
     finally:
         if isinstance(staged, _GatedRegionTimer):
             staged.close()
@@ -861,6 +869,7 @@ def measure(
         flush_bytes=flush_bytes,
         rotated_buffers=rotated_buffers,
         timed_work_notes=notes,
+        sample_window_ns=window,
     )
 
 

@@ -124,6 +124,7 @@ from .sdpa_dropout import (
     find_rng_dumps,
     synthesize_rng_dumps,
 )
+from .sdpa_backward_diagnostic import diagnose_backward
 from .sdpa_graph import DenseSdpa
 from .worker_process import WorkerError
 
@@ -828,6 +829,9 @@ def _time_pytorch_row(
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
             _record_dispatch(row, executor.capture_dispatch)
+            # Timed PyTorch runs replace entries in a private ReplayTensors map.
+            # Collect the selected backend separately from the grading formula.
+            diagnose_backward(row, ctx, bm, lambda: executor.execute_once(tensors))
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -840,6 +844,7 @@ def _time_pytorch_row(
                 # Device references are freed before any profiling child runs.
                 outputs = _pytorch_reference_outputs_from_buffer(bm, keep_device=True)
                 stage = "post"
+                diagnose_backward(row, ctx, bm, label="reference")
         if role == "reference":
             row.warnings = (row.warnings or []) + pytorch_ops.get_reference_warnings(
                 ctx.graph_json
@@ -1197,6 +1202,11 @@ def _validate_row(
         row.ootb.correctness = mismatch(
             config, ctx.reference_error or "Reference outputs unavailable"
         )
+    if bm is not None:
+        validated = (
+            ctx.reference_outputs is not None and ctx.validation_skip_reason is None
+        )
+        diagnose_backward(row, ctx, bm, None if validated else execute_once)
 
 
 def _tuned_philox_validator(

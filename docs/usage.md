@@ -170,6 +170,12 @@ Use `--runtime hipdnn --hipdnn-default` to time one unforced plan and record the
 
 Use `--raw-samples` to retain device and host samples in launch order. Compare staged device spans with the same cache policy. Exclude first-call time, build time and validation. Check `timed_work_notes` and the kernel list before interpreting a span as attention alone. An empty note list does not prove that only one kernel ran.
 
+For isolated validation, invoke the CLI once per graph with `--fresh-state`, a fixed seed and a distinct output file. `--fresh-state` alone does not reset the process allocator between graphs. Keep failed runs when checking order dependence. Do not change the allocator for timing.
+
+For a separate numerical check, set `DNN_BENCH_SDPA_BWD_FP64=1` on a validation run. For supported dense packed BSHD attention, the tool reports maximum absolute error and relative L2 error for dQ, dK and dV in row warnings. It evaluates the backward formula in float64 using the supplied O and log-sum-exp. This tests backward arithmetic, not forward accuracy. The executor and the PyTorch validation reference can differ. Unsupported cases report a skip. The diagnostic does not change tolerances or verdicts. It can add substantial work and change allocator state, so leave it off for performance runs.
+
+To correlate power and clocks with samples, run a separate sampler on the same host and physical GPU. Use `time.monotonic_ns()` and `--raw-samples --timing-block 1`. Match readings to each plan's `timing.sample_window_ns`. This interval excludes setup and warmup but is not device latency. A counter change across a boundary cannot be attributed to the kernel. Treat missing readings as unknown.
+
 ### PyTorch kernel selection
 
 The CLI overwrites these environment variables so that the baseline is not handicapped. It warns when it replaces a different value:

@@ -157,6 +157,24 @@ def test_warmups_run_the_timed_path_and_are_discarded(monkeypatch) -> None:
     assert m.cache_mode == "cold"
 
 
+@pytest.mark.parametrize("raw", ["0", "1"])
+def test_telemetry_bounds_exclude_warmups(monkeypatch, raw):
+    from dnn_benchmarking.reporting.statistics import TimingInfo
+
+    log = []
+    _install_fake_hip(monkeypatch, log)
+    monkeypatch.setenv("DNN_BENCH_RAW_SAMPLES", raw)
+    monkeypatch.setattr(
+        timing_module.time, "monotonic_ns", lambda: log.count("enqueue")
+    )
+    m = measure(_enqueue(log), stream=7, policy=TimingPolicy(warmup_iters=3, iters=2))
+    timing = TimingInfo.from_measurement(m).to_dict()
+    if raw == "1":
+        assert timing["sample_window_ns"] == [3, 5]
+    else:
+        assert "sample_window_ns" not in timing
+
+
 def test_warm_mode_never_flushes(monkeypatch) -> None:
     log: List[str] = []
     _install_fake_hip(monkeypatch, log)

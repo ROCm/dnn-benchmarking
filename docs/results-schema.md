@@ -298,6 +298,7 @@ search wall time, including builds and checks), and `search_timing_mode`.
 | `flush_bytes` | int or null | Bytes swept per iteration (`cold`) or total bytes across the rotated buffer ring (`rotate`); `null` in `warm` mode. |
 | `rotated_buffers` | int | Number of independent I/O buffer sets rotated during timing (`1` when not rotating). |
 | `timed_work_notes` | array of string or null | Non-core work included in the timed callback when known (for example `output_allocated`, `head_padding`, `triton_buffer_fills`, `split_kv_scratch`, `varlen_per_batch_copy`). |
+| `sample_window_ns` | array of two integers | With `--raw-samples` in staged or events mode, host `time.monotonic_ns()` before the first retained iteration and after the last synchronized iteration. Includes inter-sample gaps and cache flushes. Absent in block mode because warmups repeat between blocks. |
 
 The cache mode and the launches per sample apply to the whole run, so they
 are in `run.config` (`cache_mode`, `rotate_buffers`, `timing_block`). See

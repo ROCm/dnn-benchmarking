@@ -179,6 +179,7 @@ class TimingInfo:
     flush_bytes: Optional[int] = None
     rotated_buffers: int = 1
     timed_work_notes: Optional[List[str]] = None
+    sample_window_ns: Optional[List[int]] = None
 
     @classmethod
     def from_measurement(cls, m: Any) -> "TimingInfo":
@@ -198,8 +199,12 @@ class TimingInfo:
             flush_bytes=getattr(m, "flush_bytes", None),
             rotated_buffers=getattr(m, "rotated_buffers", 1),
             timed_work_notes=list(notes) if notes else None,
+            sample_window_ns=getattr(m, "sample_window_ns", None),
         )
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to a JSON-ready dict."""
-        return asdict(self)
+        result = asdict(self)
+        if self.sample_window_ns is None:
+            del result["sample_window_ns"]
+        return result
