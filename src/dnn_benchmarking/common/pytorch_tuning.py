@@ -53,11 +53,17 @@ def apply_pytorch_environment(
     from the shell cannot change what PyTorch rows measure. When ``tuned`` is
     True (inside ``cli.pytorch_tuned_child``), TunableOp variables set by
     :func:`tuned_subprocess_env` are preserved rather than forced to ``0``.
+    When ``stock`` is True, only TunableOp is forced off, and the layout and
+    AOTriton switches stay unset.
     Must run before the first conv or SDPA call, because PyTorch caches these.
 
     Returns:
         The settings in effect, and the inherited value of each setting
         whose inherited value was different and is now replaced.
+
+    Raises:
+        ValueError: ``stock`` is True and the environment sets one of the
+            layout and AOTriton switches.
     """
     if stock:
         for name in _BASE_ENV:

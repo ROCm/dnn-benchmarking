@@ -423,8 +423,9 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         + ": hipdnn runs engine plugins; pytorch runs the graph through PyTorch; "
         "cudnn runs one cuDNN Frontend plan on NVIDIA CUDA; "
         "rocke launches rocKE kernels directly (SDPA forward today); "
-        "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
-        "(AITER's own backend selection) and one row per backend; aiter:auto "
+        "aiter launches AITER SDPA kernels directly: the aiter:auto row "
+        "(AITER's own backend selection) and one row per backend (training "
+        "graphs: aiter:ck only); aiter:auto "
         "runs only the aiter:auto row. Several runtimes add their rows to each "
         "graph, for example hipdnn,rocke. synthetic runs built-in FP32 kernels "
         "without graph files and cannot be combined with other runtimes",

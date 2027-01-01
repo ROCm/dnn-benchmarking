@@ -442,8 +442,8 @@ class SuiteConfig:
             (``hipdnn`` runs discovered engine plugins, ``pytorch`` runs the
             graph through the PyTorch executor as a single engine row,
             ``rocke`` launches rocKE kernels directly (SDPA forward today),
-            one row per kernel; ``aiter`` launches AITER SDPA forward
-            kernels directly, one row per backend, and ``aiter:auto`` only
+            one row per kernel; ``aiter`` launches AITER SDPA kernels
+            directly, one row per backend, and ``aiter:auto`` only
             AITER's own selection). Several runtimes add
             their rows to the same graph. After ``__post_init__`` it holds
             the first runtime and ``runtimes`` holds all of them.
