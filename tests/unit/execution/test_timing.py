@@ -185,6 +185,29 @@ def test_warm_mode_never_flushes(monkeypatch) -> None:
     assert not any(e.startswith("alloc") for e in log)
 
 
+@pytest.mark.parametrize(
+    "ms,minimum,warmups,samples",
+    [(1, 0, 200, 500), (40, 0, 51, 50), (250, 0, 10, 30), (100, 4000, 21, 40)],
+)
+def test_iteration_budget(monkeypatch, ms, minimum, warmups, samples):
+    log = []
+    _install_fake_hip(monkeypatch, log, kernel_ms=ms)
+    policy = TimingPolicy(
+        warmup_iters=200, iters=500, min_time_ms=minimum, iteration_budget_ms=2000
+    )
+    m = measure(_enqueue(log), stream=7, policy=policy)
+    assert m.requested_warmup_iters == 200
+    assert m.warmup_iters == warmups
+    assert log.count("enqueue") == warmups + samples
+    assert len(m.host_ms) == len(m.kernel_ms) == samples
+    assert not m.capped
+
+
+def test_iteration_budget_rejects_blocks():
+    with pytest.raises(ValueError, match="--timing-block 1"):
+        TimingPolicy(iteration_budget_ms=100, timing_block=4)
+
+
 def test_min_time_extends_sample_count(monkeypatch) -> None:
     log: List[str] = []
     _install_fake_hip(monkeypatch, log, kernel_ms=1.0)

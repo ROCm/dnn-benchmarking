@@ -694,7 +694,9 @@ def measure(
     if it synchronizes, the loop uses events mode. The rest of
     ``policy.warmup_iters`` run through the timed-iteration path (same mode,
     same cold flush) and are discarded, so clocks and caches reach the timed
-    loop's steady state. The loop stops once ``policy.iters`` samples exist
+    loop's steady state. An optional per-phase GPU budget can shorten warmup
+    and sampling, but never overrides the minimum time. By default the loop
+    stops once ``policy.iters`` samples exist
     and their kernel time sums to ``policy.min_time_ms``, or at
     ``policy.max_iters`` (``capped``). In cold cache mode every warmup and
     timed iteration is preceded by a cache flush and device sync.
@@ -833,8 +835,17 @@ def measure(
     total_ms = 0.0
     capped = False
     try:
-        for _ in range(primed, policy.warmup_iters):
-            iteration()
+        # Ignore priming: first-call work can include compilation or tuning.
+        budget = policy.iteration_budget_ms
+        warmup_ms = 0.0
+        warmups = primed
+        while warmups < policy.warmup_iters:
+            _, kernel = iteration()
+            warmups += 1
+            if budget:
+                warmup_ms += kernel
+                if warmups >= 10 and warmup_ms >= budget:
+                    break
         # Bound the retained loop for external telemetry, outside event pairs.
         window = (
             [time.monotonic_ns()] if os.getenv("DNN_BENCH_RAW_SAMPLES") == "1" else None
@@ -847,6 +858,13 @@ def measure(
             host_ms.append(host)
             kernel_ms.append(kernel)
             total_ms += kernel
+            if (
+                budget
+                and len(kernel_ms) >= 30
+                and total_ms >= budget
+                and total_ms >= policy.min_time_ms
+            ):
+                break
         if window is not None:
             window.append(time.monotonic_ns())
     finally:
@@ -859,7 +877,7 @@ def measure(
         mode="staged" if staged is not None else "events",
         timer=timer,
         cache_mode=policy.cache_mode,
-        warmup_iters=max(primed, policy.warmup_iters),
+        warmup_iters=warmups,
         first_call_ms=first_call_ms,
         capped=capped,
         fallback_reason=reason,

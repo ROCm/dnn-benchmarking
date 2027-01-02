@@ -309,6 +309,11 @@ def _run_config(config: SuiteConfig) -> Dict[str, Any]:
         "warmup_iters": config.warmup_iters,
         "iters": config.benchmark_iters,
         "min_time_ms": config.min_time_ms,
+        **(
+            {"iteration_budget_ms": config.iteration_budget_ms}
+            if config.iteration_budget_ms
+            else {}
+        ),
         "cache_mode": config.cache_mode,
         "rotate_buffers": config.rotate_buffers,
         "timing_block": config.timing_block,

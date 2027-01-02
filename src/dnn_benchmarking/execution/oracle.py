@@ -596,6 +596,8 @@ def _pytorch_tuned_argv(
         argv.append("--fresh-state")
     if config.raw_samples:
         argv.append("--raw-samples")
+    if config.iteration_budget_ms:
+        argv += ["--iteration-budget-ms", str(config.iteration_budget_ms)]
     if not config.timing_policy.stall_gate:
         argv.append("--no-stall-gate")
     return argv

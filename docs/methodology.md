@@ -403,7 +403,15 @@ The loop stops when both conditions hold:
 - Sample count is `--iters` or more (default 100).
 - Sum of kernel times is `--min-time-ms` or more (default 0).
 
-With `--min-time-ms 0`, the loop runs exactly `--iters` iterations. A hard cap of
+With `--iteration-budget-ms MS` above zero, the count requirement can end early
+after 30 samples and MS of summed device time. The minimum time still applies.
+Warmup gets a separate MS budget and can end early after 10 total launches.
+Priming counts as warmup but its duration does not consume the budget. Neither
+phase uses host setup time. Block timing does not support this option.
+The run records `iteration_budget_ms` when enabled. Compare actual sample counts
+and spread: slower engines can have fewer observations.
+
+With both time settings at zero, the loop runs exactly `--iters` iterations. A hard cap of
 `max(10000, --iters)` samples (`TimingPolicy.max_iters`) stops the loop in all cases.
 If the cap ends the loop before the time budget, `timing.capped` is `true` and the row
 gets the warning `capped at max_iters`.

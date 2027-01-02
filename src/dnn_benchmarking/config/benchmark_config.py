@@ -183,9 +183,10 @@ class TimingPolicy:
     Attributes:
         warmup_iters: Untimed enqueues before the loop. The loop always runs
             at least one untimed enqueue (priming) even when this is 0.
-        iters: Minimum number of timed iterations.
+        iters: Minimum timed count unless the iteration budget shortens it.
+        iteration_budget_ms: Soft device-time limit per phase (0 disables it).
         min_time_ms: Keep sampling until the summed device time reaches this
-            budget (0 disables the time budget; the loop is then fixed-count).
+            minimum (0 disables the minimum).
         max_iters: Hard cap on timed iterations.
         cache_mode: ``warm`` reuses caches between iterations; ``cold``
             flushes L2/MALL before every timed iteration.
@@ -209,6 +210,7 @@ class TimingPolicy:
     stall_gate: bool = True
     stall_fallback_reason: Optional[str] = None
     rotate_buffers: int = 0
+    iteration_budget_ms: int = 0
 
     def __post_init__(self) -> None:
         """Validate loop bounds and the cache mode; messages name CLI flags."""
@@ -218,6 +220,10 @@ class TimingPolicy:
             raise ValueError("--iters must be >= 1")
         if self.min_time_ms < 0:
             raise ValueError("--min-time-ms must be >= 0")
+        if self.iteration_budget_ms < 0:
+            raise ValueError("--iteration-budget-ms must be >= 0")
+        if self.iteration_budget_ms and self.timing_block != 1:
+            raise ValueError("--iteration-budget-ms requires --timing-block 1")
         if self.max_iters < self.iters:
             raise ValueError("max_iters must be >= iters")
         if self.cache_mode not in CACHE_MODE_CHOICES:
@@ -518,6 +524,7 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
+    iteration_budget_ms: int = 0
     tuned_child_input_spec: Optional[Path] = field(default=None, init=False, repr=False)
     tuned_worker: bool = field(default=False, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
@@ -551,6 +558,7 @@ class SuiteConfig:
             warmup_iters=args.warmup,
             benchmark_iters=args.iters,
             min_time_ms=args.min_time_ms,
+            iteration_budget_ms=getattr(args, "iteration_budget_ms", 0),
             cache_mode=args.cache_mode,
             rotate_buffers=getattr(args, "rotate_buffers", 0),
             timing_block=args.timing_block,
@@ -613,6 +621,7 @@ class SuiteConfig:
             warmup_iters=self.warmup_iters,
             iters=self.benchmark_iters,
             min_time_ms=self.min_time_ms,
+            iteration_budget_ms=self.iteration_budget_ms,
             max_iters=max(TimingPolicy.max_iters, self.benchmark_iters),
             cache_mode=self.cache_mode,
             timing_block=self.timing_block,

@@ -751,6 +751,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         _args(
             *("-o", str(cold), "--cache-mode", "cold", "--seed", "7"),
             *("--iters", "11", "--warmup", "3", "--min-time-ms", "5"),
+            *("--iteration-budget-ms", "2000"),
             *("--validate", "pytorch", "--pytorch-sdpa-backend", "flash"),
             *("--pytorch-rocm-fa-library", "aotriton", "--pytorch-dispatch"),
         ),
@@ -772,6 +773,7 @@ def test_run_config_records_effective_values_that_compare_checks(
         "warmup_iters": 3,
         "iters": 11,
         "min_time_ms": 5.0,
+        "iteration_budget_ms": 2000,
         "cache_mode": "cold",
         "rotate_buffers": 0,
         "timing_block": 1,

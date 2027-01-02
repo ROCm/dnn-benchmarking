@@ -57,7 +57,13 @@ Defaults and rules. Run `--help` for descriptions.
 
 - `--warmup` default 10. The first launch is timed as `first_call_ms`. Other warmup launches are discarded. At least one launch runs.
 - `--iters` default 100, minimum applies.
-- `--min-time-ms` 0 gives exactly `--iters` samples. The cap is `max(10000, --iters)`.
+- `--min-time-ms` sets a minimum summed GPU time (default 0). The cap is `max(10000, --iters)`.
+- `--iteration-budget-ms` optionally shortens long runs (`0` disables it; requires `--timing-block 1`).
+  For example, `--warmup 200 --iters 500 --min-time-ms 100 --iteration-budget-ms 2000`
+  budgets two seconds of GPU time each for warmup after priming and for sampling.
+  Early stopping requires at least 10 total warmups or 30 retained samples in the respective
+  phase. Smaller requested counts are not increased by this option. `--min-time-ms` still applies.
+  This is not a wall-clock timeout. Check actual counts in each row's `timing`.
 - `--cache-mode {warm,cold,rotate}`, default `warm`.
   - `cold`: a calibrated read-only capacity sweep runs before each warmup and each timed iteration.
   - `rotate`: cycles I/O buffer sets within a 60 % free-VRAM budget. Works with `--timing-block`.
