@@ -29,6 +29,37 @@ def _parse_with_config(argv: list[str]):
     return args
 
 
+def test_hipdnn_default_is_opt_in_and_overridable(tmp_path):
+    config = _write_config(
+        tmp_path / "bench.toml", "version = 1\nhipdnn_default = true\n"
+    )
+    args = ["--config", str(config)]
+    assert not SuiteConfig.from_namespace(_parse_with_config([])).hipdnn_default
+    assert SuiteConfig.from_namespace(_parse_with_config(args)).hipdnn_default
+    assert not SuiteConfig.from_namespace(
+        _parse_with_config([*args, "--no-hipdnn-default"])
+    ).hipdnn_default
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--engine", "7"],
+        ["--exclude-engine", "7"],
+        ["--knob", "x=1"],
+        ["--sweep-knobs"],
+        ["--knob-candidates", "choices.json"],
+        ["--autotune"],
+        ["--oracle"],
+        ["--fast"],
+        ["--runtime", "pytorch"],
+    ],
+)
+def test_hipdnn_default_rejects_conflicting_options(flags):
+    with pytest.raises(ValueError, match="--hipdnn-default"):
+        SuiteConfig.from_namespace(_parse_with_config(["--hipdnn-default", *flags]))
+
+
 def _config_error(tmp_path: Path, body: str) -> str:
     config = _write_config(tmp_path / "bench.toml", f"version = 1\n{body}\n")
     args = create_parser(suppress_defaults=True).parse_args(["--config", str(config)])

@@ -9,13 +9,13 @@ the ``--validate`` reference once, and appends each runtime's rows in run
 order. Every row is timed by ``timing.measure`` (through the executors).
 """
 
-from contextlib import ExitStack
 import copy
 import gc
 import json
 import re
 import sys
 import tempfile
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,16 +73,16 @@ from ..execution.timing import (
     MixedModeFallbackError,
     StallFallbackError,
     Timer,
-    is_cuda_torch,
     _detect_flush_bytes,
+    is_cuda_torch,
     query_free_vram_bytes,
 )
 from ..graph.loader import tensors_by_uid
 from ..graph.tensor_info import TensorInfo
 from ..graph.varlen import resolve_varlen_layouts, sdpa_varlen_alibi_skip_reason
 from ..metrics import GpuSmiProbe, compute_flops, compute_io_bytes, derive_throughputs
-from ..metrics.analytical import ANALYTICAL_FORMULA_VERSION
 from ..metrics._diagnostic import warn_once
+from ..metrics.analytical import ANALYTICAL_FORMULA_VERSION
 from ..reporting.reporter import Reporter
 from ..reporting.statistics import (
     BenchmarkStats,
@@ -109,7 +109,6 @@ from .oracle import (
 )
 from .pytorch_dispatch import DISPATCH_NOTICE, preload_torch, try_capture_dispatch
 from .pytorch_worker import PyTorchWorker
-from .worker_process import WorkerError
 from .rocke_sdpa import (
     Catalog,
     RockeKernel,
@@ -125,7 +124,9 @@ from .sdpa_dropout import (
     find_rng_dumps,
     synthesize_rng_dumps,
 )
+from .sdpa_backward_diagnostic import diagnose_backward
 from .sdpa_graph import DenseSdpa
+from .worker_process import WorkerError
 
 
 @dataclass
@@ -828,6 +829,9 @@ def _time_pytorch_row(
                 _measure_row(row, ctx, lambda: executor.benchmark(tensors))
             row.warnings = (row.warnings or []) + executor.notes
             _record_dispatch(row, executor.capture_dispatch)
+            # Timed PyTorch runs replace entries in a private ReplayTensors map.
+            # Collect the selected backend separately from the grading formula.
+            diagnose_backward(row, ctx, bm, lambda: executor.execute_once(tensors))
             if role == "reference":
                 stage = "reference"
                 bm.zero_outputs()
@@ -840,6 +844,7 @@ def _time_pytorch_row(
                 # Device references are freed before any profiling child runs.
                 outputs = _pytorch_reference_outputs_from_buffer(bm, keep_device=True)
                 stage = "post"
+                diagnose_backward(row, ctx, bm, label="reference")
         if role == "reference":
             row.warnings = (row.warnings or []) + pytorch_ops.get_reference_warnings(
                 ctx.graph_json
@@ -944,10 +949,14 @@ class EnginePrimer:
 
     def __init__(self, once: bool = False) -> None:
         self._once = once
-        self._primed: Set[int] = set()
+        self._primed: Set[Optional[int]] = set()
 
     def prime(
-        self, handle: Any, graph_json_str: str, policy: TimingPolicy, engine_id: int
+        self,
+        handle: Any,
+        graph_json_str: str,
+        policy: TimingPolicy,
+        engine_id: Optional[int],
     ) -> None:
         if self._once and engine_id in self._primed:
             return
@@ -959,7 +968,7 @@ def run_single_provider_engine(
     ctx: _GraphContext,
     handle: Any,
     primer: EnginePrimer,
-    engine_id: int,
+    engine_id: Optional[int],
     engine_name: str,
     engine_version: str,
     plugin_path: Optional[Path],
@@ -984,6 +993,7 @@ def run_single_provider_engine(
     try:
         effective_knobs = dict(knobs) if knobs else None
         if effective_knobs and strict_knobs and knob_errors_fatal:
+            assert engine_id is not None
             validator = Executor(ctx.graph_json_str, config.timing_policy)
             effective_knobs = validator.validate_knobs(
                 handle, engine_id, effective_knobs
@@ -1041,6 +1051,12 @@ def run_single_provider_engine(
             else:
                 _measure_row(row, ctx, lambda: executor.benchmark(handle, variant_pack))
 
+            if engine_id is None:
+                # Query after execution in case the backend fell back on first use.
+                row.engine_id = executor.active_engine_id
+                row.engine_name, row.engine_version = _engine_identity(
+                    handle, row.engine_id
+                )
             if not config.fast:
                 _record_dispatch(
                     row, lambda: executor.capture_dispatch(handle, variant_pack)
@@ -1067,7 +1083,8 @@ def run_single_provider_engine(
                     ctx.dump_uids,
                     config.timing_policy,
                     handle,
-                    engine_id,
+                    # The engine that was timed; the default mode forces none.
+                    row.engine_id,
                     row.knobs,
                     buf_dev,
                     expected_kernels=expected_kernels,
@@ -1185,6 +1202,11 @@ def _validate_row(
         row.ootb.correctness = mismatch(
             config, ctx.reference_error or "Reference outputs unavailable"
         )
+    if bm is not None:
+        validated = (
+            ctx.reference_outputs is not None and ctx.validation_skip_reason is None
+        )
+        diagnose_backward(row, ctx, bm, None if validated else execute_once)
 
 
 def _tuned_philox_validator(
@@ -1758,13 +1780,15 @@ def _run_graph(
     def labelled(plan: RuntimePlan, text: str) -> str:
         return f"{plan.runtime}: {text}" if len(plans) > 1 else text
 
+    def plan_messages() -> Optional[str]:
+        if graph.engine_ids:
+            return None
+        return "; ".join(labelled(p, p.message) for p in plans if p.message) or None
+
     errors = [labelled(p, p.error) for p in plans if p.error is not None]
     graph.error = "; ".join(errors) or None
     graph.engine_ids = [e for p in plans for e in p.engine_ids]
-    if not graph.engine_ids:
-        messages = [labelled(p, p.message) for p in plans if p.message]
-        graph.message = "; ".join(messages) or None
-
+    graph.message = plan_messages()
     ctx: Optional[_GraphContext] = None
     if config.validation.enabled or any(p.needs_inputs for p in plans):
         try:
@@ -1801,7 +1825,20 @@ def _run_graph(
             resources.callback(pytorch_worker.release_references)
     try:
         for plan in plans:
-            graph.results.extend(plan.rows(ctx))
+            rows = plan.rows(ctx)
+            graph.results.extend(rows)
+            if config.hipdnn_default and plan.runtime == "hipdnn":
+                # The backend can fall back during build. Only the executed plan
+                # identifies this row; no ranked candidate is a safe placeholder.
+                (row,) = rows
+                if isinstance(row.engine_id, int):
+                    graph.engine_ids.append(row.engine_id)
+                elif row.error_message:
+                    errors.append(labelled(plan, row.error_message))
+                    graph.error = "; ".join(errors)
+                else:
+                    plan.message = row.skip_reason
+                graph.message = plan_messages()
         if ctx is not None:
             ctx.release_inputs()
             ctx.prepare_references()
@@ -1855,8 +1892,8 @@ def _run_graph(
 def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
     """Plan every selected or discovered hipDNN engine.
 
-    Explicit ``--engine`` IDs run in the caller's order; otherwise the graph's
-    ranked engines are discovered.
+    ``--hipdnn-default`` leaves selection to the backend. Explicit ``--engine``
+    IDs run in the caller's order; otherwise discover the ranked engines.
 
     Args:
         handle: hipdnn.Handle, or None to create one per engine (per-engine
@@ -1873,6 +1910,22 @@ def hipdnn_planner(handle: Any, prime_once: bool = False) -> GraphPlanner:
         config: SuiteConfig,
         reporter: Reporter,
     ) -> RuntimePlan:
+        if config.hipdnn_default:
+            label = "hipDNN default"
+
+            def run_default(ctx):
+                return run_single_provider_engine(
+                    ctx, handle, primer, None, label, "unavailable", config.plugin_path
+                )
+
+            return RuntimePlan(
+                "hipdnn",
+                rows=lambda ctx: [
+                    _report_row(reporter, label, lambda: run_default(ctx))
+                ],
+                needs_inputs=True,
+            )
+
         message = None
         if config.resolved_engine_selections is not None:
             selections = config.resolved_engine_selections
@@ -2322,7 +2375,7 @@ def _run_executor_row(
                 )
             else:
                 _measure_row(row, ctx, executor.benchmark)
-            if runtime == "cudnn":
+            if runtime in ("cudnn", "aiter"):
                 _record_dispatch(row, executor.capture_dispatch)
             if ctx.rng_dump_graph is None:
                 _validate_row(row, ctx, bm, executor.execute_once)

@@ -79,6 +79,9 @@ the keys below.
 | `benchmark_work_dir` | string or null | The work directory. For `synthetic`, `null` when no explicit directory enables the cache. See [usage.md](usage.md#work-directory---benchmark-work-dir). |
 | `fresh_state` | bool | `--fresh-state`: the command and its `--oracle` tuned children ran on new, empty selection state, removed at exit. |
 | `fast` | bool | `--fast`. Do not compare the numbers of a `--fast` run with a run without it; see [usage.md](usage.md#fast-mode---fast). |
+| `hipdnn_default` | bool | `true` for unforced hipDNN selection. Absent means false. |
+| `pytorch_stock_env` | bool | `true` when the tool leaves the experimental AOTriton and NHWC switches unset. Absent means false. |
+| `raw_samples` | bool | `true` when `kernel.samples_ms` and `host.samples_ms` retain samples in measurement order. Absent means false. Each entry is milliseconds per launch, or `null` for a non-finite sample. |
 | `pytorch_sdpa_backend` | string or null | `--pytorch-sdpa-backend`. `null` unless `--runtime pytorch` or `--validate pytorch`. |
 | `pytorch_rocm_fa_library` | string or null | `--pytorch-rocm-fa-library`. `null` unless PyTorch is selected. |
 | `pytorch_dispatch` | bool or null | `true` when PyTorch runs as a runtime or reference provider. `null` otherwise. Older files can use `false` or omit this key. |
@@ -295,6 +298,7 @@ search wall time, including builds and checks), and `search_timing_mode`.
 | `flush_bytes` | int or null | Bytes swept per iteration (`cold`) or total bytes across the rotated buffer ring (`rotate`); `null` in `warm` mode. |
 | `rotated_buffers` | int | Number of independent I/O buffer sets rotated during timing (`1` when not rotating). |
 | `timed_work_notes` | array of string or null | Non-core work included in the timed callback when known (for example `output_allocated`, `head_padding`, `triton_buffer_fills`, `split_kv_scratch`, `varlen_per_batch_copy`). |
+| `sample_window_ns` | array of two integers | With `--raw-samples` in staged or events mode, host `time.monotonic_ns()` before the first retained iteration and after the last synchronized iteration. Includes inter-sample gaps and cache flushes. Absent in block mode because warmups repeat between blocks. |
 
 The cache mode and the launches per sample apply to the whole run, so they
 are in `run.config` (`cache_mode`, `rotate_buffers`, `timing_block`). See
@@ -309,6 +313,7 @@ sample count `n` is the plan's `timing.samples`.
 | `p25_ms` | 25th percentile. |
 | `median_ms` | Upper median, `sorted(samples)[n // 2]` (the rocKE / Solera definition; always an observed sample). This is the headline value. |
 | `p75_ms` | 75th percentile. |
+| `samples_ms` | Every sample in measurement order, at full precision. Present only with `--raw-samples`. |
 
 Percentiles use linear interpolation (`numpy.percentile`). The tool does not
 remove outliers. The interquartile range (IQR) is `p75_ms - p25_ms`;
@@ -353,7 +358,7 @@ gives the reason.
 
 ### dispatch
 
-The tool records one untimed launch after the timed loop. hipDNN, cuDNN
+The tool records one untimed launch after the timed loop. hipDNN, cuDNN, AITER
 and PyTorch plans record GPU kernels by default. Only PyTorch plans record
 `sdpa_backend` and `fa_library`.
 With `--fast`, the tool skips capture and sets `ootb.dispatch` to `null`

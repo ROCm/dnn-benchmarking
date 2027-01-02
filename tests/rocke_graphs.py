@@ -81,3 +81,36 @@ def sdpa_graph(
             }
         ],
     }
+
+
+def sdpa_training_graph(backward=False, **shape):
+    """:func:`sdpa_graph` with a ``stats`` output, or the backward that reads it."""
+    graph = sdpa_graph(generate_stats=True, **shape)
+    node = graph["nodes"][0]
+    b, h, s, _ = graph["tensors"][0]["dims"]
+    graph["tensors"].append(
+        dict(
+            uid=5,
+            name="stats",
+            data_type="float",
+            virtual=False,
+            dims=[b, h, s, 1],
+            strides=[h * s, s, 1, 1],
+        )
+    )
+    node["outputs"]["stats_tensor_uid"] = 5
+    if backward:
+        node["type"] = "SdpaBackwardAttributes"
+        del node["attributes"]["generate_stats"]
+        node["inputs"].update(o_tensor_uid=4, stats_tensor_uid=5, do_tensor_uid=6)
+        node["outputs"] = dict(dq_tensor_uid=7, dk_tensor_uid=8, dv_tensor_uid=9)
+        for uid, role, source in (
+            (6, "do", 4),
+            (7, "dq", 1),
+            (8, "dk", 2),
+            (9, "dv", 3),
+        ):
+            graph["tensors"].append(
+                dict(graph["tensors"][source - 1], uid=uid, name=role)
+            )
+    return graph

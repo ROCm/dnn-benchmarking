@@ -22,9 +22,9 @@ from ....graph.varlen import (
 )
 from ....metrics.analytical.sdpa import alibi_slopes, sdpa_band
 from ...pytorch_dispatch import (
+    MANUAL_FORWARD_NOTE,
     MATH_BACKWARD_NOTE,
     MATH_FORWARD_NOTE,
-    MANUAL_FORWARD_NOTE,
 )
 from ...sdpa_dropout import SdpaDropout, read_dropout
 from ...sdpa_graph import FP8_SDPA_DTYPES, FP8_SDPA_INPUTS, FP8_SDPA_OUTPUTS
@@ -1162,11 +1162,10 @@ def _note_stats_fallback(tensors: Dict[int, torch.Tensor]) -> None:
     user computes it. Under any other selection the fallback adds a score
     matmul and a logsumexp to the timed region, so say so on the row.
     """
-    if (
-        isinstance(tensors, ReplayTensors)
-        and strict_sdpa_selection() is not PyTorchSdpaBackendName.MATH
-    ):
-        tensors.note(_STATS_FALLBACK_WARNING)
+    if isinstance(tensors, ReplayTensors):
+        tensors.timed_work_note("stats_recomputed")
+        if strict_sdpa_selection() is not PyTorchSdpaBackendName.MATH:
+            tensors.note(_STATS_FALLBACK_WARNING)
 
 
 def _sink_attention(
@@ -2255,6 +2254,8 @@ def compile_sdpa(
 
         if is_paged:
             paged = setup(tensors, "paged", lambda: prepare_paged(tensors, q, k, v))
+            if isinstance(tensors, ReplayTensors):
+                tensors.timed_work_note("paged_output_assembly")
 
             def q_slice(t: torch.Tensor, s: _PagedSegment) -> torch.Tensor:
                 if s.batch is not None:
@@ -2455,7 +2456,7 @@ def _check_backward_dropout(
 class _FusedBackward(NamedTuple):
     """A fused SDPA backward kernel call, built once from a forward probe.
 
-    ``call(do)`` returns ``(dq, dk, dv)``, and the score-shaped bias gradient
+    ``call()`` returns ``(dq, dk, dv)``, and the score-shaped bias gradient
     after them when it was bound with ``dbias``; dK and dV have ``rep_k`` and
     ``rep_v`` times the graph's K/V head count. The other arguments (Q, K/V
     as the kernel takes them, the graph's O and stats in the layouts of the
@@ -2463,10 +2464,9 @@ class _FusedBackward(NamedTuple):
     are bound in ``call``.
     """
 
-    call: Callable[[torch.Tensor], Tuple[torch.Tensor, ...]]
+    call: Callable[[], Tuple[torch.Tensor, ...]]
     rep_k: int
     rep_v: int
-    pads_grad_output: bool
 
 
 def _saved(grad_fn: Any, *names: str) -> Any:
@@ -2482,6 +2482,7 @@ def _prepare_fused_backward(
     k: torch.Tensor,
     v: torch.Tensor,
     o: torch.Tensor,
+    do: torch.Tensor,
     stats: torch.Tensor,
     attn_mask: Optional[torch.Tensor],
     is_causal: bool,
@@ -2532,7 +2533,6 @@ def _prepare_fused_backward(
         name = grad_fn.name() if grad_fn is not None else ""
     if enable_gqa:
         rep_k = rep_v = 1
-    pad_do = 0
     if "FlashAttentionBackward" in name:
         aten = torch.ops.aten._scaled_dot_product_flash_attention_backward
         lse_saved = _saved(grad_fn, "_saved_logsumexp")
@@ -2553,14 +2553,14 @@ def _prepare_fused_backward(
         pad_qk = q_saved.shape[-1] - d_qk
         pad_v = out.shape[-1] - d_v
         pad_do = out.shape[-1] - o.shape[-1]
+        if pad_do:
+            do = torch.nn.functional.pad(do, (0, pad_do))
         if pad_qk or pad_v or pad_do:
             q_saved = q_saved.detach()
             k_saved = _saved(grad_fn, "_saved_key").detach()
             v_saved = _saved(grad_fn, "_saved_value").detach()
 
             def kernel(do, o, lse):
-                if pad_do:
-                    do = torch.nn.functional.pad(do, (0, pad_do))
                 dq, dk, dv = aten(
                     do, q_saved, k_saved, v_saved, o, lse, *args, scale=scale
                 )
@@ -2622,11 +2622,11 @@ def _prepare_fused_backward(
         o_kernel.copy_(o)
     del out, grad_fn
 
-    def call(do: torch.Tensor) -> Tuple[torch.Tensor, ...]:
+    def call() -> Tuple[torch.Tensor, ...]:
         with native_sdpa_call():
             return kernel(do, o_kernel, lse)
 
-    return _FusedBackward(call, rep_k, rep_v, pad_do > 0)
+    return _FusedBackward(call, rep_k, rep_v)
 
 
 def _backward_probe(
@@ -2853,6 +2853,7 @@ def compile_sdpa_backward(
             k_uid,
             v_uid,
             o_uid,
+            do_uid,
             stats_uid,
             plan.mask_uid,
             plan.scale_uid,
@@ -2891,7 +2892,7 @@ def compile_sdpa_backward(
         )
         return attn_mask, causal, float(scale), rep_k, rep_v
 
-    def fused(tensors, q, k, v, o, stats) -> Optional[_FusedBackward]:
+    def fused(tensors, q, k, v, o, do, stats) -> Optional[_FusedBackward]:
         if computed_inputs and isinstance(tensors, ReplayTensors):
             raise UnsupportedGraphError(
                 f"SDPA backward inputs {computed_inputs} are computed inside the "
@@ -2923,6 +2924,7 @@ def compile_sdpa_backward(
             k,
             v,
             o,
+            do,
             stats,
             attn_mask,
             causal,
@@ -2931,12 +2933,9 @@ def compile_sdpa_backward(
             rep_v,
             dbias_uid is not None,
         )
-        if (
-            kernel is not None
-            and kernel.pads_grad_output
-            and isinstance(tensors, ReplayTensors)
-        ):
-            tensors.timed_work_note("head_padding")
+        if kernel is not None and isinstance(tensors, ReplayTensors):
+            if kernel.rep_k > 1 or kernel.rep_v > 1:
+                tensors.timed_work_note("head_group_reduction")
         return kernel
 
     def run(tensors: Dict[int, torch.Tensor]) -> None:
@@ -2961,10 +2960,12 @@ def compile_sdpa_backward(
                     "cannot read the graph's saved stats"
                 )
             kernel = _replay_constant(
-                tensors, ("sdpa_bwd", dq_uid), lambda: fused(tensors, q, k, v, o, stats)
+                tensors,
+                ("sdpa_bwd", dq_uid),
+                lambda: fused(tensors, q, k, v, o, do, stats),
             )
             if kernel is not None:
-                dq, dk, dv, *dbias_full = kernel.call(do)
+                dq, dk, dv, *dbias_full = kernel.call()
                 _store_tensor(tensors, dq_uid, dq)
                 _store_tensor(tensors, dk_uid, _sum_head_groups(dk, kernel.rep_k))
                 _store_tensor(tensors, dv_uid, _sum_head_groups(dv, kernel.rep_v))
@@ -2975,6 +2976,7 @@ def compile_sdpa_backward(
                 return
             if isinstance(tensors, ReplayTensors):
                 tensors.note(MATH_BACKWARD_NOTE)
+                tensors.timed_work_note("manual_backward")
 
         attn_mask, is_causal, scale_value, rep_k, rep_v = _replay_constant(
             tensors, ("sdpa_bwd_bounds", dq_uid), lambda: resolve(tensors, q, k, v)

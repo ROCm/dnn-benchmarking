@@ -20,7 +20,7 @@ from dnn_benchmarking.execution.aiter_sdpa import (
     is_causal,
 )
 from dnn_benchmarking.graph.loader import GraphLoader
-from tests.rocke_graphs import sdpa_graph
+from tests.rocke_graphs import sdpa_graph, sdpa_training_graph
 
 GFX942 = AiterDevice(arch="gfx942", num_cus=304, gluon=False)
 GFX950 = AiterDevice(arch="gfx950", num_cus=256, gluon=True)
@@ -33,6 +33,55 @@ def _problem(graph):
 
 def _rows(device, **graph):
     return [b.name for b in backend_rows(_problem(sdpa_graph(**graph)), device)]
+
+
+def _training_graph(backward=False, d=64):
+    return sdpa_training_graph(backward, b=2, hq=4, hkv=2, s=16, d=d)
+
+
+@pytest.mark.parametrize("backward", [False, True])
+def test_training_rows(backward):
+    problem = _problem(_training_graph(backward))
+    assert problem.stats_uid == 5
+    assert problem.do_uid == (6 if backward else None)
+    for device in (GFX90A, GFX942, GFX950):
+        assert [b.name for b in backend_rows(problem, device)] == ["auto", "ck"]
+        assert [b.name for b in backend_rows(problem, device, auto_only=True)] == [
+            "auto"
+        ]
+    with pytest.raises(UnsupportedGraphError, match="head sizes"):
+        backend_rows(_problem(_training_graph(backward, d=63)), GFX942)
+
+
+@pytest.mark.parametrize("role", ["do", "dq", "dk", "dv", "stats"])
+def test_backward_requires_exact_packed_operands(role):
+    graph = _training_graph(True)
+    operand = next(t for t in graph["tensors"] if t["name"] == role)
+    operand["strides"] = [1, 1, 1, 1]
+    with pytest.raises(UnsupportedGraphError, match=role):
+        _problem(graph)
+
+
+@pytest.mark.parametrize("port", ["dbias_tensor_uid", "dropout_scale_inv_tensor_uid"])
+def test_backward_rejects_extra_operands(port):
+    graph = _training_graph(True)
+    graph["nodes"][0]["inputs"][port] = 4
+    with pytest.raises(UnsupportedGraphError, match=port):
+        _problem(graph)
+
+
+def test_training_requires_float_stats_and_matching_flag():
+    graph = _training_graph()
+    graph["nodes"][0]["attributes"]["generate_stats"] = False
+    with pytest.raises(UnsupportedGraphError, match="generate_stats"):
+        _problem(graph)
+    graph = _training_graph(True)
+    graph["tensors"][4]["data_type"] = "half"
+    with pytest.raises(UnsupportedGraphError, match="float32 stats"):
+        _problem(graph)
+    del graph["nodes"][0]["inputs"]["stats_tensor_uid"]
+    with pytest.raises(UnsupportedGraphError, match="no stats"):
+        _problem(graph)
 
 
 def test_problem_reads_both_head_sizes_and_the_kv_length() -> None:

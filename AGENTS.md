@@ -22,10 +22,11 @@ rocKE Python packages: each hipDNN-shipped `Gfx950AttentionDense` variant
 that applies, plus rocKE's auto-dispatched kernel. It shares the same timed
 loop and result schema, and compares with the hipDNN rows of the same graphs.
 
-`--runtime aiter` launches AITER SDPA forward kernels directly through the
-pinned `aiter` submodule: `aiter.flash_attn_func` (AITER's own selection)
-plus one row for each AITER backend that runs the graph. It shares the same
-timed loop and result schema.
+`--runtime aiter` launches AITER SDPA kernels directly through the pinned
+`aiter` submodule: `aiter.flash_attn_func` (AITER's own selection) plus one
+row for each AITER backend that runs the graph. Training graphs (forward with
+`stats`, and backward) run only AITER's own selection and CK. It shares the
+same timed loop and result schema.
 
 `--runtime` takes a comma list (default `hipdnn`). Each runtime is a planner
 (`suite_runner.GraphPlanner`) that turns a graph into a `RuntimePlan`: its
@@ -103,7 +104,7 @@ src/dnn_benchmarking/
 │   ├── timing.py             # measure(): the one timed loop (staged / events)
 │   ├── executor.py           # hipDNN engine executor
 │   ├── pytorch_executor.py   # PyTorch executor
-│   ├── sdpa_graph.py         # rocKE and AITER runtimes: read one dense SDPA forward graph
+│   ├── sdpa_graph.py         # rocKE and AITER runtimes: read one dense SDPA graph
 │   ├── rocke_sdpa.py         # rocKE runtime: SDPA problem, shipped-variant catalog, auto kernel
 │   ├── rocke_executor.py     # rocKE runtime: load and launch one rocKE kernel
 │   ├── kpack.py              # rocKE runtime: read hipDNN's code objects (librocm_kpack)

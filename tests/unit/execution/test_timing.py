@@ -157,6 +157,24 @@ def test_warmups_run_the_timed_path_and_are_discarded(monkeypatch) -> None:
     assert m.cache_mode == "cold"
 
 
+@pytest.mark.parametrize("raw", ["0", "1"])
+def test_telemetry_bounds_exclude_warmups(monkeypatch, raw):
+    from dnn_benchmarking.reporting.statistics import TimingInfo
+
+    log = []
+    _install_fake_hip(monkeypatch, log)
+    monkeypatch.setenv("DNN_BENCH_RAW_SAMPLES", raw)
+    monkeypatch.setattr(
+        timing_module.time, "monotonic_ns", lambda: log.count("enqueue")
+    )
+    m = measure(_enqueue(log), stream=7, policy=TimingPolicy(warmup_iters=3, iters=2))
+    timing = TimingInfo.from_measurement(m).to_dict()
+    if raw == "1":
+        assert timing["sample_window_ns"] == [3, 5]
+    else:
+        assert "sample_window_ns" not in timing
+
+
 def test_warm_mode_never_flushes(monkeypatch) -> None:
     log: List[str] = []
     _install_fake_hip(monkeypatch, log)
@@ -165,6 +183,29 @@ def test_warm_mode_never_flushes(monkeypatch) -> None:
 
     assert "flush" not in log
     assert not any(e.startswith("alloc") for e in log)
+
+
+@pytest.mark.parametrize(
+    "ms,minimum,warmups,samples",
+    [(1, 0, 200, 500), (40, 0, 51, 50), (250, 0, 10, 30), (100, 4000, 21, 40)],
+)
+def test_iteration_budget(monkeypatch, ms, minimum, warmups, samples):
+    log = []
+    _install_fake_hip(monkeypatch, log, kernel_ms=ms)
+    policy = TimingPolicy(
+        warmup_iters=200, iters=500, min_time_ms=minimum, iteration_budget_ms=2000
+    )
+    m = measure(_enqueue(log), stream=7, policy=policy)
+    assert m.requested_warmup_iters == 200
+    assert m.warmup_iters == warmups
+    assert log.count("enqueue") == warmups + samples
+    assert len(m.host_ms) == len(m.kernel_ms) == samples
+    assert not m.capped
+
+
+def test_iteration_budget_rejects_blocks():
+    with pytest.raises(ValueError, match="--timing-block 1"):
+        TimingPolicy(iteration_budget_ms=100, timing_block=4)
 
 
 def test_min_time_extends_sample_count(monkeypatch) -> None:

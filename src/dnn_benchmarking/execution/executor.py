@@ -15,7 +15,6 @@ from .pytorch_dispatch import capture_plan_kernels, try_capture_dispatch
 from .sdpa_dropout import rng_dump_pass
 from .timing import Measurement, StallFallbackError, Timer, device_sync, measure
 
-
 GRAPH_CAPTURE_NOT_ADVERTISED = (
     "engine does not advertise SUPPORTS_GRAPH_CAPTURE; GPU times may include "
     "host launch gaps and are not directly comparable with stall-gated times"
@@ -156,7 +155,7 @@ class Executor:
         except RuntimeError as e:
             raise UnsupportedGraphError(str(e)) from e
 
-    def prime(self, handle: Any, engine_id: int) -> None:
+    def prime(self, handle: Any, engine_id: Optional[int]) -> None:
         """Build this engine's OOTB plan once, untimed, and discard it.
 
         The first plan build of an engine in a process also pays one-time
@@ -230,7 +229,9 @@ class Executor:
             self._validated_knobs = None
             result = self._graph.create_execution_plans()
             if result.is_bad():
-                raise ExecutionError(
+                # No applicable engine is a skip, as in discover_engines().
+                unsupported = result.get_code() == hipdnn.ErrorCode.GRAPH_NOT_SUPPORTED
+                raise (UnsupportedGraphError if unsupported else ExecutionError)(
                     f"Failed to create execution plans: {result.get_message()}"
                 )
 
@@ -269,7 +270,8 @@ class Executor:
         Raises:
             ValueError: If ``knobs`` is given without ``engine_id``.
             ExecutionError: If graph building fails.
-            UnsupportedGraphError: If strict knob validation or support fails.
+            UnsupportedGraphError: If no engine applies, or strict knob
+                validation or support fails.
         """
         if knobs and engine_id is None:
             raise ValueError("knobs require an explicit engine_id")
@@ -301,6 +303,14 @@ class Executor:
             raise ExecutionError("Graph not prepared. Call prepare() first.")
         return [str(k.knob_id) for k in self._graph.get_knobs_for_engine(engine_id)]
 
+    @property
+    def active_engine_id(self) -> int:
+        """Read the built plan's engine, never the first ranked candidate."""
+        try:
+            return int(self._graph.get_execution_plan_engine_id())
+        except (AttributeError, RuntimeError, TypeError, ValueError) as e:
+            raise ExecutionError(f"Cannot identify active hipDNN engine: {e}") from e
+
     def _check_selected_engine(self, requested_engine_id: Optional[int]) -> None:
         """Reject a plan backed by an engine other than the forced one.
 
@@ -311,7 +321,7 @@ class Executor:
         """
         if requested_engine_id is None:
             return
-        actual = int(self._graph.get_execution_plan_engine_id())
+        actual = self.active_engine_id
         if actual != requested_engine_id:
             raise UnsupportedGraphError(
                 f"Forced engine {engine_id_hex(requested_engine_id)} was not "
@@ -364,12 +374,11 @@ class Executor:
         try:
             from hipdnn_frontend import BehaviorNote
 
-            engine_id = self._graph.get_execution_plan_engine_id()
-            notes = self._graph.get_behavior_notes_for_engine(engine_id)
+            notes = self._graph.get_behavior_notes_for_engine(self.active_engine_id)
             if BehaviorNote.SUPPORTS_GRAPH_CAPTURE not in notes:
                 return GRAPH_CAPTURE_NOT_ADVERTISED
             return None
-        except (ImportError, AttributeError, RuntimeError) as e:
+        except (ImportError, AttributeError, RuntimeError, ExecutionError) as e:
             return f"{GRAPH_CAPTURE_QUERY_FAILED_PREFIX} ({e})"
 
     def benchmark(

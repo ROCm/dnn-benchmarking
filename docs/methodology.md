@@ -243,7 +243,7 @@ Autograd cannot do this, because it keeps its own saved output and log-sum-exp.
    nightly on gfx90a gives wrong dK and dV (ALMIOPEN-3256). A training step also passes
    the forward output in this layout.
 
-Setup reads Q, K, V, O, `stats` and the mask once. If an earlier node of the graph
+Setup reads Q, K, V, O, dO, `stats` and the mask once. If an earlier node of the graph
 computes one of these inputs, the row does not run. Its setup could not stay outside
 the timed region.
 
@@ -252,8 +252,7 @@ dK and dV at the K/V head count. With expanded K and V, the iteration also sums 
 over each head group.
 
 For Flash, PyTorch pads the Q, K and V head dims to multiples of 8. Setup reuses the padded
-tensors of the forward probe and pads O to match. Each timed call pads dO when necessary,
-as a PyTorch training step does, and the timing record then lists `head_padding`. The
+tensors of the forward probe and pads O and dO once per input set before timing. The
 gradients are sliced back as views, with no added kernel launch.
 
 - Default selection: the backward kernel is the one the forward dispatches to. If
@@ -404,7 +403,15 @@ The loop stops when both conditions hold:
 - Sample count is `--iters` or more (default 100).
 - Sum of kernel times is `--min-time-ms` or more (default 0).
 
-With `--min-time-ms 0`, the loop runs exactly `--iters` iterations. A hard cap of
+With `--iteration-budget-ms MS` above zero, the count requirement can end early
+after 30 samples and MS of summed device time. The minimum time still applies.
+Warmup gets a separate MS budget and can end early after 10 total launches.
+Priming counts as warmup but its duration does not consume the budget. Neither
+phase uses host setup time. Block timing does not support this option.
+The run records `iteration_budget_ms` when enabled. Compare actual sample counts
+and spread: slower engines can have fewer observations.
+
+With both time settings at zero, the loop runs exactly `--iters` iterations. A hard cap of
 `max(10000, --iters)` samples (`TimingPolicy.max_iters`) stops the loop in all cases.
 If the cap ends the loop before the time budget, `timing.capped` is `true` and the row
 gets the warning `capped at max_iters`.
@@ -552,7 +559,7 @@ warning `throttled` when either the post-loop `throttle_status` is nonzero or
 
 ## Dispatch record
 
-hipDNN, cuDNN and PyTorch plans record their GPU kernel names by default in the plan's
+hipDNN, cuDNN, AITER and PyTorch plans record their GPU kernel names by default in the plan's
 `dispatch` object (see [results-schema.md](results-schema.md#dispatch)). PyTorch plans also
 record the SDPA backend and the Flash Attention library. `--fast` records nothing and does
 not load PyTorch. If PyTorch cannot use the GPU, hipDNN still runs and the row gets a

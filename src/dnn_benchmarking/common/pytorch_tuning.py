@@ -45,7 +45,7 @@ ENV_NAMES = tuple(_DEFAULT_ENV)
 
 
 def apply_pytorch_environment(
-    *, tuned: bool = False
+    *, tuned: bool = False, stock: bool = False
 ) -> Tuple[Dict[str, str], Dict[str, str]]:
     """Set the always-on PyTorch ROCm controls.
 
@@ -53,13 +53,25 @@ def apply_pytorch_environment(
     from the shell cannot change what PyTorch rows measure. When ``tuned`` is
     True (inside ``cli.pytorch_tuned_child``), TunableOp variables set by
     :func:`tuned_subprocess_env` are preserved rather than forced to ``0``.
+    When ``stock`` is True, only TunableOp is forced off, and the layout and
+    AOTriton switches stay unset.
     Must run before the first conv or SDPA call, because PyTorch caches these.
 
     Returns:
         The settings in effect, and the inherited value of each setting
         whose inherited value was different and is now replaced.
+
+    Raises:
+        ValueError: ``stock`` is True and the environment sets one of the
+            layout and AOTriton switches.
     """
-    target = _BASE_ENV if tuned else _DEFAULT_ENV
+    if stock:
+        for name in _BASE_ENV:
+            if name in os.environ:
+                raise ValueError(f"unset {name} before using --pytorch-stock-env")
+        target = _OOTB_ONLY_ENV
+    else:
+        target = _BASE_ENV if tuned else _DEFAULT_ENV
     replaced = {
         name: os.environ[name]
         for name, value in target.items()

@@ -57,7 +57,13 @@ Defaults and rules. Run `--help` for descriptions.
 
 - `--warmup` default 10. The first launch is timed as `first_call_ms`. Other warmup launches are discarded. At least one launch runs.
 - `--iters` default 100, minimum applies.
-- `--min-time-ms` 0 gives exactly `--iters` samples. The cap is `max(10000, --iters)`.
+- `--min-time-ms` sets a minimum summed GPU time (default 0). The cap is `max(10000, --iters)`.
+- `--iteration-budget-ms` optionally shortens long runs (`0` disables it; requires `--timing-block 1`).
+  For example, `--warmup 200 --iters 500 --min-time-ms 100 --iteration-budget-ms 2000`
+  budgets two seconds of GPU time each for warmup after priming and for sampling.
+  Early stopping requires at least 10 total warmups or 30 retained samples in the respective
+  phase. Smaller requested counts are not increased by this option. `--min-time-ms` still applies.
+  This is not a wall-clock timeout. Check actual counts in each row's `timing`.
 - `--cache-mode {warm,cold,rotate}`, default `warm`.
   - `cold`: a calibrated read-only capacity sweep runs before each warmup and each timed iteration.
   - `rotate`: cycles I/O buffer sets within a 60 % free-VRAM budget. Works with `--timing-block`.
@@ -152,6 +158,7 @@ The tensor shapes must agree with `normalized_dim_count`.
 ## PyTorch runtime
 
 - `--runtime pytorch` runs the whole graph through PyTorch on ROCm or CUDA.
+- Use `--pytorch-stock-env` in a fresh process for default PyTorch dispatch without the two layout and experimental overrides below. Unset both variables first. TunableOp stays disabled. Do not combine this with `--oracle`, a forced backend or a Flash library preference.
 - `--pytorch-sdpa-backend {default,flash,math,efficient,cudnn,overrideable}`, default `default`.
   - A non-default value is strict. The run fails if that backend cannot run the graph.
   - GQA/MQA `enable_gqa` applies to `default` and `flash` only. Other backends expand K/V once before timing.
@@ -163,7 +170,17 @@ The tensor shapes must agree with `normalized_dim_count`.
 
 ### Dispatch record
 
-hipDNN, cuDNN, and PyTorch rows record their GPU kernel names in `ootb.dispatch` and `oracle.dispatch`. PyTorch rows also record the SDPA backend. `--pytorch-dispatch` has no effect. See [methodology.md#dispatch-record](methodology.md#dispatch-record).
+hipDNN, cuDNN, AITER and PyTorch rows record GPU kernel names in `ootb.dispatch` and, where applicable, `oracle.dispatch`. PyTorch rows also record the SDPA backend. A library preference is not proof of dispatch. `--pytorch-dispatch` has no effect. See [methodology.md#dispatch-record](methodology.md#dispatch-record).
+
+Use `--runtime hipdnn --hipdnn-default` to time one unforced plan and record the selected engine after build. Do not combine this with engine filters, knobs, tuning, `--oracle` or `--fast`. Without the flag, the tool still benchmarks individual engines.
+
+Use `--raw-samples` to retain device and host samples in launch order. Compare staged device spans with the same cache policy. Exclude first-call time, build time and validation. Check `timed_work_notes` and the kernel list before interpreting a span as attention alone. An empty note list does not prove that only one kernel ran.
+
+For isolated validation, invoke the CLI once per graph with `--fresh-state`, a fixed seed and a distinct output file. `--fresh-state` alone does not reset the process allocator between graphs. Keep failed runs when checking order dependence. Do not change the allocator for timing.
+
+For a separate numerical check, set `DNN_BENCH_SDPA_BWD_FP64=1` on a validation run. For supported dense packed BSHD attention, the tool reports maximum absolute error and relative L2 error for dQ, dK and dV in row warnings. It evaluates the backward formula in float64 using the supplied O and log-sum-exp. This tests backward arithmetic, not forward accuracy. The executor and the PyTorch validation reference can differ. Unsupported cases report a skip. The diagnostic does not change tolerances or verdicts. It can add substantial work and change allocator state, so leave it off for performance runs.
+
+To correlate power and clocks with samples, run a separate sampler on the same host and physical GPU. Use `time.monotonic_ns()` and `--raw-samples --timing-block 1`. Match readings to each plan's `timing.sample_window_ns`. This interval excludes setup and warmup but is not device latency. A counter change across a boundary cannot be attributed to the kernel. Treat missing readings as unknown.
 
 ### PyTorch kernel selection
 
@@ -234,7 +251,11 @@ dnn-benchmark -g s3://therock-dvc/dnn-benchmarking-graphs/ --tag source=rocke --
 
 ## AITER runtime
 
-`--runtime aiter` launches AITER SDPA forward kernels without hipDNN and without PyTorch SDPA dispatch. The rows use the same inputs, timed loop, FLOP count, and result schema as hipDNN rows. AITER comes from the `aiter` submodule, at its pinned commit.
+`--runtime aiter` launches AITER SDPA without hipDNN or PyTorch SDPA dispatch. AITER comes from the pinned `aiter` submodule.
+
+Dense training uses `aiter:auto` and `aiter:ck` only. It requires packed BSHD data, packed float32 statistics and CK-compatible head sizes. Forward returns output and log-sum-exp. Backward consumes the graph's saved output, statistics and output gradient without timing a forward pass. The dispatcher or CK can still allocate scratch, clear accumulators or reduce gradients. These are API spans, not isolated kernel timings. AITER's CK is not an independent upstream FlashAttention build.
+
+The table describes inference forward.
 
 Rows per graph (`runtime = "aiter"`; the row name is also `engine.id`):
 

@@ -17,13 +17,13 @@ from ..common.engine_ids import engine_name_id
 from ..config.benchmark_config import (
     CACHE_MODE_CHOICES,
     INPUT_RECIPE_CHOICES,
-    RUNTIME_VARIANTS,
-    RuntimeName,
-    MetricsConfig,
     PMC_SET_CHOICES,
+    RUNTIME_VARIANTS,
+    MetricsConfig,
     PyTorchSdpaBackendName,
-    ReferenceProviderName,
     ReferencePrecision,
+    ReferenceProviderName,
+    RuntimeName,
     SuiteConfig,
     ValidationConfig,
     parse_runtimes,
@@ -336,7 +336,7 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(int, 1),
         default=_default(SuiteConfig, "benchmark_iters"),
         metavar="N",
-        help="minimum timed iterations per engine",
+        help="minimum timed iterations unless --iteration-budget-ms shortens the loop",
         config_key="iters",
         config_kind=ConfigKind.SCALAR,
         config_type=int,
@@ -348,10 +348,23 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         parser_type=_at_least(float, 0),
         default=_default(SuiteConfig, "min_time_ms"),
         metavar="MS",
-        help="keep timing until summed kernel time reaches MS (0 = exactly --iters)",
+        help="keep timing until summed kernel time reaches MS (0 = no minimum time)",
         config_key="min_time_ms",
         config_kind=ConfigKind.SCALAR,
         config_type=float,
+    ),
+    CliOption(
+        flags=("--iteration-budget-ms",),
+        dest="iteration_budget_ms",
+        group="Run",
+        parser_type=_at_least(int, 0),
+        default=_default(SuiteConfig, "iteration_budget_ms"),
+        metavar="MS",
+        help="shorten long warmup and sampling phases separately after MS of GPU "
+        "time (0 = off; early stop after at least 10 warmups or 30 samples, block 1)",
+        config_key="iteration_budget_ms",
+        config_kind=ConfigKind.SCALAR,
+        config_type=int,
     ),
     _choice_option(
         ("--cache-mode",),
@@ -423,8 +436,9 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         + ": hipdnn runs engine plugins; pytorch runs the graph through PyTorch; "
         "cudnn runs one cuDNN Frontend plan on NVIDIA CUDA; "
         "rocke launches rocKE kernels directly (SDPA forward today); "
-        "aiter launches AITER SDPA forward kernels directly: the aiter:auto row "
-        "(AITER's own backend selection) and one row per backend; aiter:auto "
+        "aiter launches AITER SDPA kernels directly: the aiter:auto row "
+        "(AITER's own backend selection) and one row per backend (training "
+        "graphs: aiter:ck only); aiter:auto "
         "runs only the aiter:auto row. Several runtimes add their rows to each "
         "graph, for example hipdnn,rocke. synthetic runs built-in FP32 kernels "
         "without graph files and cannot be combined with other runtimes",
@@ -519,6 +533,14 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         config_kind=ConfigKind.PATH_OR_PATH_LIST,
     ),
     _bool_option(
+        ("--hipdnn-default",),
+        "hipdnn_default",
+        "Runtime/Selection",
+        SuiteConfig,
+        "hipdnn_default",
+        "run one backend-selected hipDNN plan instead of forcing each ranked engine",
+    ),
+    _bool_option(
         ("--autotune",),
         "autotune",
         "Runtime/Selection",
@@ -540,6 +562,22 @@ CLI_OPTIONS: tuple[CliOption, ...] = (
         "else <tmp>/dnn-benchmark-<user>/work)",
         config_key="benchmark_work_dir",
         config_kind=ConfigKind.PATH,
+    ),
+    _bool_option(
+        ("--raw-samples",),
+        "raw_samples",
+        "Runtime/Selection",
+        SuiteConfig,
+        "raw_samples",
+        "include ordered kernel and host samples in result JSON",
+    ),
+    _bool_option(
+        ("--pytorch-stock-env",),
+        "pytorch_stock_env",
+        "Runtime/Selection",
+        SuiteConfig,
+        "pytorch_stock_env",
+        "leave PyTorch layout and experimental AOTriton switches unset",
     ),
     _bool_option(
         ("--fresh-state",),

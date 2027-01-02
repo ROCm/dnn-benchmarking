@@ -10,15 +10,15 @@ import sys
 from pathlib import Path
 
 import pytest
-from dnn_benchmarking.common.exceptions import InvalidKnobError
-from dnn_benchmarking.config.benchmark_config import TimingPolicy
 
+from dnn_benchmarking.common.exceptions import InvalidKnobError
 from dnn_benchmarking.config import (
-    RuntimeName,
     MetricsConfig,
     PyTorchSdpaBackendName,
+    RuntimeName,
     SuiteConfig,
 )
+from dnn_benchmarking.config.benchmark_config import TimingPolicy
 from dnn_benchmarking.execution import Executor
 from dnn_benchmarking.execution.suite_runner import (
     hipdnn_planner,
@@ -400,7 +400,7 @@ def test_pytorch_flash_ck_backward_matches_reference_with_unaligned_heads(
         dispatch = executor.capture_dispatch()
         assert (dispatch["sdpa_backend"], dispatch["fa_library"]) == ("flash", "ck")
         assert dispatch["kernels"]
-        assert "head_padding" in measurement.timed_work_notes
+        assert "head_padding" not in (measurement.timed_work_notes or [])
         executor.execute_once(buffers.get_tensors())
         for uid in graph["nodes"][0]["outputs"].values():
             if uid is not None:

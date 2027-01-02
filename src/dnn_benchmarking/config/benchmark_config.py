@@ -46,6 +46,7 @@ class RuntimeName(str, Enum):
 RUNTIME_OPTIONS: Dict[RuntimeName, frozenset] = {
     RuntimeName.HIPDNN: frozenset(
         {
+            "--hipdnn-default",
             "--engine",
             "--exclude-engine",
             "--knob",
@@ -182,9 +183,10 @@ class TimingPolicy:
     Attributes:
         warmup_iters: Untimed enqueues before the loop. The loop always runs
             at least one untimed enqueue (priming) even when this is 0.
-        iters: Minimum number of timed iterations.
+        iters: Minimum timed count unless the iteration budget shortens it.
+        iteration_budget_ms: Soft device-time limit per phase (0 disables it).
         min_time_ms: Keep sampling until the summed device time reaches this
-            budget (0 disables the time budget; the loop is then fixed-count).
+            minimum (0 disables the minimum).
         max_iters: Hard cap on timed iterations.
         cache_mode: ``warm`` reuses caches between iterations; ``cold``
             flushes L2/MALL before every timed iteration.
@@ -208,6 +210,7 @@ class TimingPolicy:
     stall_gate: bool = True
     stall_fallback_reason: Optional[str] = None
     rotate_buffers: int = 0
+    iteration_budget_ms: int = 0
 
     def __post_init__(self) -> None:
         """Validate loop bounds and the cache mode; messages name CLI flags."""
@@ -217,6 +220,10 @@ class TimingPolicy:
             raise ValueError("--iters must be >= 1")
         if self.min_time_ms < 0:
             raise ValueError("--min-time-ms must be >= 0")
+        if self.iteration_budget_ms < 0:
+            raise ValueError("--iteration-budget-ms must be >= 0")
+        if self.iteration_budget_ms and self.timing_block != 1:
+            raise ValueError("--iteration-budget-ms requires --timing-block 1")
         if self.max_iters < self.iters:
             raise ValueError("max_iters must be >= iters")
         if self.cache_mode not in CACHE_MODE_CHOICES:
@@ -441,8 +448,8 @@ class SuiteConfig:
             (``hipdnn`` runs discovered engine plugins, ``pytorch`` runs the
             graph through the PyTorch executor as a single engine row,
             ``rocke`` launches rocKE kernels directly (SDPA forward today),
-            one row per kernel; ``aiter`` launches AITER SDPA forward
-            kernels directly, one row per backend, and ``aiter:auto`` only
+            one row per kernel; ``aiter`` launches AITER SDPA kernels
+            directly, one row per backend, and ``aiter:auto`` only
             AITER's own selection). Several runtimes add
             their rows to the same graph. After ``__post_init__`` it holds
             the first runtime and ``runtimes`` holds all of them.
@@ -478,6 +485,8 @@ class SuiteConfig:
     #: Run this command on a new, empty selection state in the system
     #: temporary directory instead of a kept one (``common.work_dir``).
     fresh_state: bool = False
+    raw_samples: bool = False
+    pytorch_stock_env: bool = False
     #: Wall-clock limit per tuned child or OOTB PyTorch request. Zero disables it.
     oracle_timeout_s: int = 1800
     #: Benchmark one engine on a warm handle. Needs one ``--engine`` and a
@@ -515,6 +524,7 @@ class SuiteConfig:
     #: option: the tuned-PyTorch child gets the parent's value through the
     #: hidden ``--no-stall-gate`` flag, so both plans use one timing mode.
     stall_gate: bool = True
+    iteration_budget_ms: int = 0
     tuned_child_input_spec: Optional[Path] = field(default=None, init=False, repr=False)
     tuned_worker: bool = field(default=False, init=False, repr=False)
     #: Timing loop policy built from the fields above in ``__post_init__``.
@@ -526,6 +536,7 @@ class SuiteConfig:
     aiter_rows: AiterRows = field(init=False)
     synthetic_op: Tuple[str, ...] = ()
     synthetic_size: Tuple[str, ...] = ()
+    hipdnn_default: bool = False
 
     @classmethod
     def from_namespace(cls, args: argparse.Namespace) -> "SuiteConfig":
@@ -547,11 +558,13 @@ class SuiteConfig:
             warmup_iters=args.warmup,
             benchmark_iters=args.iters,
             min_time_ms=args.min_time_ms,
+            iteration_budget_ms=getattr(args, "iteration_budget_ms", 0),
             cache_mode=args.cache_mode,
             rotate_buffers=getattr(args, "rotate_buffers", 0),
             timing_block=args.timing_block,
             seed=args.seed,
             input_recipe=getattr(args, "input_recipe", "centered"),
+            hipdnn_default=getattr(args, "hipdnn_default", False),
             engine_filter=args.engine,
             excluded_engines=getattr(args, "exclude_engine", None),
             knobs=getattr(args, "knob", None),
@@ -587,6 +600,8 @@ class SuiteConfig:
                 str(args.benchmark_work_dir) if args.benchmark_work_dir else None
             ),
             fresh_state=args.fresh_state,
+            raw_samples=args.raw_samples,
+            pytorch_stock_env=args.pytorch_stock_env,
             oracle_timeout_s=args.oracle_timeout,
             fast=args.fast,
             stall_gate=args.stall_gate,
@@ -606,12 +621,26 @@ class SuiteConfig:
             warmup_iters=self.warmup_iters,
             iters=self.benchmark_iters,
             min_time_ms=self.min_time_ms,
+            iteration_budget_ms=self.iteration_budget_ms,
             max_iters=max(TimingPolicy.max_iters, self.benchmark_iters),
             cache_mode=self.cache_mode,
             timing_block=self.timing_block,
             stall_gate=self.stall_gate,
             rotate_buffers=self.rotate_buffers,
         )
+        if self.hipdnn_default:
+            for flag, active in (
+                ("--engine", self.engine_filter is not None),
+                ("--exclude-engine", self.excluded_engines),
+                ("--knob", self.knobs or self.engine_knobs),
+                ("--sweep-knobs", self.sweep_knobs),
+                ("--knob-candidates", self.knob_candidates),
+                ("--autotune", self.autotune),
+                ("--oracle", self.oracle),
+                ("--fast", self.fast),
+            ):
+                if active:
+                    raise ValueError(f"--hipdnn-default cannot be combined with {flag}")
         if self.engine_filter is not None and len(self.engine_filter) == 0:
             raise ValueError("--engine must list at least one engine")
         if self.excluded_engines is not None:
@@ -644,6 +673,16 @@ class SuiteConfig:
         except ValueError as e:
             raise ValueError(f"--runtime {e}") from e
         self.runtime = self.runtimes[0]
+        if self.pytorch_stock_env and (
+            self.pytorch_rocm_fa_library is not None
+            or self.pytorch_sdpa_backend != PyTorchSdpaBackendName.DEFAULT
+            or self.oracle
+            or RuntimeName.PYTORCH not in self.runtimes
+        ):
+            raise ValueError(
+                "--pytorch-stock-env requires the pytorch runtime with default "
+                "dispatch, no FA library override and no --oracle"
+            )
         if RuntimeName.SYNTHETIC in self.runtimes:
             if len(self.runtimes) != 1:
                 raise ValueError(
@@ -705,6 +744,7 @@ class SuiteConfig:
         if self.knob_candidates is not None and not self.sweep_knobs:
             raise ValueError("--knob-candidates requires --sweep-knobs")
         runtime_options = [
+            ("--hipdnn-default", self.hipdnn_default),
             ("--engine", self.engine_filter is not None),
             ("--exclude-engine", bool(self.excluded_engines)),
             ("--knob", bool(self.knobs)),

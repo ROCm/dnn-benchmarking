@@ -22,7 +22,8 @@ graphs = [
 # --- Run ---------------------------------------------------------------------
 warmup = 10          # untimed warmup launches per engine
 iters = 100          # minimum timed iterations per engine
-min_time_ms = 0.0    # keep timing until summed kernel time reaches this (0 = exactly iters)
+min_time_ms = 0.0    # minimum summed kernel time
+iteration_budget_ms = 0  # soft GPU time limit per phase (0 = off, timing_block = 1)
 cache_mode = "warm"  # "warm", "cold" (read-only sweep), or "rotate" (I/O buffer ring)
 rotate_buffers = 0   # buffer copies for cache_mode = "rotate" (0 = auto, or >= 2)
 timing_block = 1     # launches per timed sample; N > 1 = rocKE block timing (warm or rotate)
@@ -30,6 +31,9 @@ seed = 0             # random seed for input data
 input_recipe = "centered"  # centered, llm, heavy_tail, legacy, zeros
 # --- Runtime / selection -----------------------------------------------------
 runtime = "hipdnn"
+hipdnn_default = false
+raw_samples = false
+pytorch_stock_env = false
 exclude_engine = []
 # Case-sensitive glob example: exclude_engine = ["hipkernel:flydsl_rmsnorm*"]
 

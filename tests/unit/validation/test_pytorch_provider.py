@@ -2648,16 +2648,16 @@ class TestPyTorchProviderNewOps:
         )
 
         def fake_prepare_fused_backward(
-            q, k, v, o, stats, attn_mask, is_causal, scale, rep_k, rep_v, dbias
+            q, k, v, o, do, stats, attn_mask, is_causal, scale, rep_k, rep_v, dbias
         ):
-            def call(do):
+            def call():
                 return (
                     torch.from_numpy(wrong_dq.astype(np.float32)),
                     torch.from_numpy(wrong_dk.astype(np.float32)),
                     torch.from_numpy(wrong_dv.astype(np.float32)),
                 )
 
-            return sdpa_mod._FusedBackward(call, 1, 1, False)
+            return sdpa_mod._FusedBackward(call, 1, 1)
 
         monkeypatch.setattr(
             sdpa_mod, "_prepare_fused_backward", fake_prepare_fused_backward

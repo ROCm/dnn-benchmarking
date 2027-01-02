@@ -25,6 +25,16 @@ def _tuning_vars() -> dict:
     return {k: v for k, v in os.environ.items() if k.startswith(_TUNING_PREFIXES)}
 
 
+def test_stock_environment_does_not_opt_in_to_experimental_kernels(monkeypatch):
+    effective, _ = pytorch_tuning.apply_pytorch_environment(stock=True)
+    assert effective["PYTORCH_TUNABLEOP_ENABLED"] == "0"
+    assert "TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL" not in os.environ
+    assert "PYTORCH_MIOPEN_SUGGEST_NHWC" not in os.environ
+    monkeypatch.setenv("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
+    with pytest.raises(ValueError, match="unset TORCH_ROCM_AOTRITON"):
+        pytorch_tuning.apply_pytorch_environment(stock=True)
+
+
 def test_defaults_enable_nhwc_and_aotriton() -> None:
     effective, replaced = pytorch_tuning.apply_pytorch_environment()
     assert replaced == {}

@@ -747,6 +747,21 @@ def _run_pytorch(tmp_path, config=None, node_type="ConvolutionFwdAttributes"):
     return row
 
 
+def test_pytorch_child_retains_raw_samples(child, tmp_path, monkeypatch):
+    monkeypatch.setenv("DNN_BENCH_RAW_SAMPLES", "1")
+    child.result["graphs"][0]["results"] = [_child_row(kernel_ms=[0.3, 0.1, 0.2])]
+    row = _run_pytorch(
+        tmp_path, _pytorch_config(raw_samples=True, iteration_budget_ms=2000)
+    )
+    # The child CLI resets the inherited variable from its own arguments.
+    args = create_parser().parse_args(child.argv[3:])
+    config = SuiteConfig.from_namespace(args)
+    assert config.raw_samples
+    assert config.timing_policy.iteration_budget_ms == 2000
+    assert row.oracle.gpu_kernel_stats.samples_ms == [0.3, 0.1, 0.2]
+    assert row.oracle.host_stats.samples_ms == [0.5, 0.5, 0.5]
+
+
 @pytest.mark.parametrize("stall_gate", [True, False])
 def test_pytorch_child_runs_one_untuned_oracle_off_row_with_the_run_timing(
     child, tmp_path, stall_gate

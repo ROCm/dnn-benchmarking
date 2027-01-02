@@ -672,6 +672,43 @@ def test_a_failed_prime_is_retried_on_the_next_graph(fake, monkeypatch):
     assert calls.count("prime") == 1  # graph 2 primed; graph 3 found it warm
 
 
+def test_hipdnn_default_reports_executed_engine_after_stall_retry(fake, monkeypatch):
+    fake.stall = {None}
+    monkeypatch.setattr(
+        suite_runner.Executor,
+        "active_engine_id",
+        property(lambda self: 1 if self.policy.stall_gate else 2),
+        raising=False,
+    )
+    graph, _ = _run(hipdnn_default=True)
+    assert "discover" not in fake.events
+    assert [e for e in fake.events if isinstance(e, tuple)] == [
+        ("benchmark", None, True),
+        ("benchmark", None, False),
+    ]
+    (row,) = graph.results
+    assert graph.engine_ids == [2]
+    assert (row.engine_id, row.engine_name, row.engine_version) == (2, "ENG_B", "2.1")
+    assert row.ootb.timing.mode == "events"
+
+
+@pytest.mark.parametrize(
+    "error,status",
+    [
+        (UnsupportedGraphError("unsupported"), "no_engines"),
+        (RuntimeError("bad"), "error"),
+    ],
+)
+def test_hipdnn_default_build_failure_has_no_invented_engine(fake, error, status):
+    fake.prepare_errors[None] = error
+    graph, _ = _run(hipdnn_default=True)
+    assert graph.status == status
+    assert graph.engine_ids == []
+    (row,) = graph.results
+    assert row.engine_id is None
+    assert str(error) in (graph.message or graph.error)
+
+
 def test_one_hipdnn_row_per_engine_named_from_engine_info(fake):
     graph, progress = _run()
 
@@ -1537,6 +1574,7 @@ def test_profiled_runs_keep_float64_reference_on_device_and_free_before_profilin
     (matching unprofiled runs), then releases device references and clears the
     torch cache before launching profiling children."""
     import torch
+
     from dnn_benchmarking.metrics import profiling_orchestrator
 
     events = []
@@ -2519,6 +2557,32 @@ def test_synthetic_dump_that_cannot_be_validated_keeps_timings(
     assert "execute_once" not in fake_torch.events
 
 
+def test_hipdnn_default_validates_a_synthetic_dump_on_the_timed_engine(
+    fake_torch, monkeypatch
+):
+    from dnn_benchmarking.common import torch_support
+
+    monkeypatch.setattr(torch_support, "gpu_available", lambda: False)
+    monkeypatch.setattr(
+        suite_runner.Executor,
+        "active_engine_id",
+        property(lambda self: 2),
+        raising=False,
+    )
+    replayed = []
+
+    def dump_pass(graph, infos, inputs, uids, policy, handle, engine_id, *_, **__):
+        replayed.append(engine_id)
+        raise UnsupportedGraphError("stop after selection")
+
+    monkeypatch.setattr(suite_runner, "hipdnn_rng_dump_pass", dump_pass)
+    graph_json, tensors = _philox_graph(rng_dump=False)
+    graph, _ = _validate(graph=graph_json, tensors=tensors, hipdnn_default=True)
+
+    assert graph.engine_ids == [2]
+    assert replayed == [2]
+
+
 def _philox_engines(fake, dumps):
     """Each engine writes its own dump and the O that dump gives."""
     for engine_id, dump in dumps.items():
@@ -2936,6 +3000,9 @@ def fake_aiter(fake_torch, monkeypatch):
         def benchmark(self):
             return _stall_aware(fake, self.name, self.policy)
 
+        def capture_dispatch(self):
+            return {"kernels": [self.name], "sdpa_backend": None, "fa_library": None}
+
         def execute_once(self):
             fake.torch_outputs_written = self.name not in fake.wrong
 
@@ -2973,6 +3040,7 @@ def test_aiter_rows_are_auto_then_each_backend(fake_aiter):
         ("aiter", "aiter:triton", "passed"),
     ]
     assert graph.results[2].engine_id == "aiter:ck"
+    assert graph.results[2].ootb.dispatch["kernels"] == ["aiter:ck"]
     assert graph.results[2].engine_version == "0.1"
     assert graph.results[2].ootb.cpu_build_time_ms == 2.5
 

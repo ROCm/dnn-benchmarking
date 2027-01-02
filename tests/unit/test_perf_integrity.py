@@ -1822,7 +1822,9 @@ def test_aiter_and_rocke_executors_rotate_ring_without_repreparing(monkeypatch) 
     monkeypatch.setattr(aiter_executor, "measure", fake_aiter_measure)
     aex = aiter_executor.AiterExecutor.__new__(aiter_executor.AiterExecutor)
     aex._backend = types.SimpleNamespace(name="ck")
-    aex._problem = types.SimpleNamespace(head_size_qk=128, head_size_v=128)
+    aex._problem = types.SimpleNamespace(
+        head_size_qk=128, head_size_v=128, stats_uid=None, do_uid=None
+    )
     aex._device = "cuda:0"
     aex._stream = types.SimpleNamespace(cuda_stream=7, synchronize=lambda: None)
     aex._policy = TimingPolicy(cache_mode="rotate")

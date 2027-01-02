@@ -1,7 +1,7 @@
 # Copyright © Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier:  MIT
 
-"""AITER executor: launch one AITER SDPA forward backend without hipDNN.
+"""AITER executor: launch one AITER SDPA backend without hipDNN.
 
 AITER launches on torch's current stream. The executor makes that the torch
 default stream and times through ``timing.measure`` like the other
@@ -22,12 +22,14 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
+
 import torch
 
 from ..common import torch_support
 from ..common.exceptions import ExecutionError
 from ..config.benchmark_config import TimingPolicy
 from .aiter_sdpa import AITER_ARCHES, AiterBackend, AiterDevice, backend_rows, is_causal
+from .pytorch_dispatch import capture_plan_kernels
 from .sdpa_graph import DenseSdpa
 from .timing import Measurement, Timer, is_hip_available, measure
 
@@ -162,9 +164,16 @@ def _launch_for(
     scale = problem.scale
     causal = is_causal(problem)
     name = backend.name
+    return_lse = problem.stats_uid is not None
     if name == "auto":
         return lambda: mha.flash_attn_func(
-            q, k, v, dropout_p=0.0, softmax_scale=scale, causal=causal
+            q,
+            k,
+            v,
+            dropout_p=0.0,
+            softmax_scale=scale,
+            causal=causal,
+            return_lse=return_lse,
         )
     if name == "ck":
         # The public mha.mha_fwd runs FlyDSL instead of CK on gfx950.
@@ -178,7 +187,7 @@ def _launch_for(
             window_size_left=-1,
             window_size_right=-1,
             sink_size=0,
-            return_softmax_lse=False,
+            return_softmax_lse=return_lse,
             return_dropout_randval=False,
             out=o,
         )
@@ -234,6 +243,79 @@ def _launch_for(
     raise ExecutionError(f"unknown AITER backend {name!r}")
 
 
+def _backward_launch(
+    backend: AiterBackend,
+    p: DenseSdpa,
+    tensors: Dict[int, torch.Tensor],
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    lse: torch.Tensor,
+) -> Launch:
+    from aiter.ops import mha
+
+    do, dq, dk, dv = (
+        tensors[uid].permute(0, 2, 1, 3)
+        for uid in (p.do_uid, p.dq_uid, p.dk_uid, p.dv_uid)
+    )
+    for grad, source in ((do, o), (dq, q), (dk, k), (dv, v)):
+        if (
+            not grad.is_contiguous()
+            or grad.shape != source.shape
+            or grad.dtype != source.dtype
+        ):
+            raise ExecutionError("AITER needs matching packed BSHD dO/dQ/dK/dV")
+    causal = is_causal(p)
+    # Match FlashAttnFunc.backward, including flash_attn_func's deterministic
+    # default. The dispatcher writes the supplied gradients and returns delta.
+    if backend.name == "auto":
+        use_flydsl = mha._use_dense_flydsl()
+        # The gfx950 assembly kernel reads this pointer even without dropout.
+        rng_state = q.new_empty((2,), dtype=torch.int64)
+        return lambda: mha._flash_attn_backward(
+            do,
+            q,
+            k,
+            v,
+            o,
+            lse,
+            dq,
+            dk,
+            dv,
+            dbias=None,
+            dropout_p=0.0,
+            softmax_scale=p.scale,
+            causal=causal,
+            window_size_left=-1,
+            window_size_right=-1,
+            bias=None,
+            alibi_slopes=None,
+            deterministic=True,
+            rng_state=rng_state,
+            use_flydsl=use_flydsl,
+        )
+    if backend.name == "ck":
+        return lambda: mha._mha_bwd_ck(
+            do,
+            q,
+            k,
+            v,
+            o,
+            lse,
+            dropout_p=0.0,
+            softmax_scale=p.scale,
+            is_causal=causal,
+            window_size_left=-1,
+            window_size_right=-1,
+            deterministic=True,
+            dq=dq,
+            dk=dk,
+            dv=dv,
+        )
+    raise ExecutionError(f"unsupported AITER backward backend {backend.name!r}")
+
+
 class AiterExecutor:
     """Launch one AITER backend on graph tensors."""
 
@@ -255,12 +337,12 @@ class AiterExecutor:
         )
         self._stream = torch.cuda.default_stream(self._device)
         self._launch: Optional[Launch] = None
-        self._o: Optional[torch.Tensor] = None
+        self._outputs: Tuple[torch.Tensor, ...] = ()
         self.build_time_ms: Optional[float] = None
 
     def _bind_tensors(
         self, tensors: Dict[int, torch.Tensor]
-    ) -> Tuple[Launch, torch.Tensor]:
+    ) -> Tuple[Launch, Tuple[torch.Tensor, ...]]:
         """Validate packed BSHD views and bind this backend to ``tensors``."""
         p = self._problem
         # Graph order is [B, H, S, D] over packed BSHD memory; the permuted
@@ -271,7 +353,20 @@ class AiterExecutor:
         )
         if not all(t.is_contiguous() for t in (q, k, v, o)):
             raise ExecutionError("AITER runtime needs packed BSHD Q/K/V/O tensors")
-        return _launch_for(self._backend, p, q, k, v, o), o
+        outputs = (o,)
+        if p.stats_uid is not None:
+            stats = tensors[p.stats_uid]
+            if (
+                stats.dtype != torch.float32
+                or stats.shape != (p.batch, p.num_query_heads, p.seqlen_q, 1)
+                or not stats.is_contiguous()
+            ):
+                raise ExecutionError("AITER needs packed float32 stats [B,H,S,1]")
+            lse = stats.squeeze(-1)
+            if p.do_uid is not None:
+                return _backward_launch(self._backend, p, tensors, q, k, v, o, lse), ()
+            outputs = (o, lse)
+        return _launch_for(self._backend, p, q, k, v, o), outputs
 
     def prepare(self, tensors: Dict[int, torch.Tensor]) -> None:
         """Bind the backend to the graph tensors and launch it once.
@@ -282,9 +377,9 @@ class AiterExecutor:
         """
         try:
             with _aiter_asm_dir():
-                launch, o = self._bind_tensors(tensors)
+                launch, outputs = self._bind_tensors(tensors)
                 with Timer() as t:
-                    self._run_once(launch, o)
+                    self._run_once(launch, outputs)
         except ExecutionError:
             raise
         except Exception as e:
@@ -292,24 +387,51 @@ class AiterExecutor:
                 f"AITER {self._backend.name} failed: {type(e).__name__}: {e}"
             ) from e
         self.build_time_ms = t.elapsed_ms
-        self._launch, self._o = launch, o
+        self._launch, self._outputs = launch, outputs
 
     def execute_once(self) -> None:
-        """Launch the backend once, write the graph's O tensor and wait."""
+        """Launch once, materialize the graph outputs and wait."""
         launch = self._require_prepared()
-        assert self._o is not None
         with _aiter_asm_dir():
-            self._run_once(launch, self._o)
+            self._run_once(launch, self._outputs)
 
-    def _run_once(self, launch: Launch, o: torch.Tensor) -> None:
+    def capture_dispatch(self) -> Dict[str, Any]:
+        """Profile one prepared launch without graph output copies."""
+        launch = self._require_prepared()
+        with (
+            _aiter_asm_dir(),
+            torch.no_grad(),
+            torch.cuda.device(self._device),
+            torch.cuda.stream(self._stream),
+        ):
+            return capture_plan_kernels(launch, torch.cuda.synchronize)
+
+    def _run_once(self, launch: Launch, outputs: Tuple[torch.Tensor, ...]) -> None:
         with (
             torch.no_grad(),
             torch.cuda.device(self._device),
             torch.cuda.stream(self._stream),
         ):
-            out = launch()
-            if self._backend.name in _ALLOCATES_OUTPUT:
-                o.copy_(out)
+            result = launch()
+            if len(outputs) == 2:
+                # Auto returns (O, LSE); CK returns (O, LSE, P, RNG) with O
+                # already in graph memory. Never let copy_ broadcast bad LSE.
+                if not isinstance(result, (tuple, list)) or len(result) < 2:
+                    raise ExecutionError(
+                        "AITER training forward did not return O and LSE"
+                    )
+                for dst, src in zip(outputs, result):
+                    if (
+                        not isinstance(src, torch.Tensor)
+                        or src.shape != dst.shape
+                        or src.dtype != dst.dtype
+                        or src.device != dst.device
+                    ):
+                        raise ExecutionError("AITER returned invalid training O or LSE")
+                    if src.data_ptr() != dst.data_ptr():
+                        dst.copy_(src)
+            elif outputs and self._backend.name in _ALLOCATES_OUTPUT:
+                outputs[0].copy_(result)
             self._stream.synchronize()
 
     def _timed_work_notes(self) -> list[str]:
@@ -317,6 +439,15 @@ class AiterExecutor:
         notes: list[str] = []
         name = self._backend.name
         p = self._problem
+        if p.do_uid is not None:
+            # The pinned dispatch can zero dQ or its accumulation workspace.
+            notes.append("backward_scratch")
+            notes.append("backward_may_zero_accumulators")
+            if p.num_query_heads != p.num_kv_heads:
+                notes.append("gqa_kv_gradient_reduction")
+            return notes
+        if p.stats_uid is not None:
+            notes.append("lse_allocated")
         if name in _ALLOCATES_OUTPUT:
             notes.append("output_allocated")
         if name in ("auto", "flydsl", "triton", "gluon") and (
